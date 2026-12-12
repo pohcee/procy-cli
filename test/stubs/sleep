@@ -1,0 +1,4 @@
+#!/bin/bash
+# sleep stub: logs "sleep <seconds>" to $STUB_LOG_DIR/sleep.log and returns at once.
+echo "sleep $*" >>"${STUB_LOG_DIR:-/dev/null}/sleep.log" 2>/dev/null || true
+exit 0

@@ -47,11 +47,12 @@ main() {
     mkdir -p "${BIN_DIR}"
     echo
 
-    # 3. Install the scripts by creating symbolic links: the procy-* commands, then the deprecated rport-*
-    # compatibility names (thin wrappers that exec the procy-* command), so existing callers keep working.
+    # 3. Install the scripts by creating symbolic links: procy (the one command), the procy-* commands, then the
+    # deprecated rport-* compatibility names (thin wrappers that exec the procy-* command), so existing callers
+    # keep working.
     info "Installing scripts..."
     local script_path
-    for script_path in "${SRC_DIR}"/procy-*.sh "${SRC_DIR}"/rport-*.sh; do
+    for script_path in "${SRC_DIR}"/procy.sh "${SRC_DIR}"/procy-*.sh "${SRC_DIR}"/rport-*.sh; do
         if [ -f "${script_path}" ]; then
             local script_filename
             script_filename=$(basename "${script_path}")
@@ -101,9 +102,11 @@ main() {
         echo "    export PATH=\"${BIN_DIR}:\$PATH\""
     fi
     if [ -z "${PROCY_HOST:-${RPORT_HOST:-}}" ] || [ -z "${PROCY_CREDENTIALS:-${RPORT_CREDENTIALS:-}}" ]; then
-        echo "  - Set the Procy environment variables in your shell profile:"
+        echo "  - Sign in (opens or prints a page to approve in your browser):"
+        echo "    procy login --host procy.yourcompany.com"
+        echo "    For automation, use an API token instead, in your shell profile or CI settings:"
         echo "    export PROCY_HOST=procy.yourcompany.com"
-        echo "    export PROCY_CREDENTIALS=youruser:yourpassword"
+        echo "    export PROCY_CREDENTIALS=youruser:yourapitoken"
     elif [ -z "${PROCY_HOST:-}" ] || [ -z "${PROCY_CREDENTIALS:-}" ]; then
         echo "  - RPORT_HOST / RPORT_CREDENTIALS still work, but consider renaming them in your shell profile"
         echo "    to PROCY_HOST / PROCY_CREDENTIALS."

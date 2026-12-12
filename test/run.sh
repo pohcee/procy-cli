@@ -32,7 +32,12 @@ assert_not_contains() {
 # Fresh stub log per run.
 run() {
     : >"${WORK}/curl.log"
+    : >"${WORK}/curl.argv"
+    : >"${WORK}/curl.body"
+    : >"${WORK}/jq.argv"
     : >"${WORK}/ssh.log"
+    : >"${WORK}/sleep.log"
+    rm -f "${WORK}/login.count"
     local envs=()
     while [[ "${1:-}" == *=* ]]; do envs+=("$1"); shift; done
     env -i PATH="${STUBS}:/usr/local/bin:/usr/bin:/bin" HOME="${WORK}/home" STUB_LOG_DIR="${WORK}" \
@@ -41,7 +46,11 @@ run() {
     OUT="$(cat "${WORK}/out")"
     ERR="$(cat "${WORK}/err")"
     CURL_LOG="$(cat "${WORK}/curl.log")"
+    CURL_ARGV="$(cat "${WORK}/curl.argv")"
+    CURL_BODY="$(cat "${WORK}/curl.body")"
+    ARGV="${CURL_ARGV}$(cat "${WORK}/jq.argv")"
     SSH_LOG="$(cat "${WORK}/ssh.log")"
+    SLEEP_LOG="$(cat "${WORK}/sleep.log")"
 }
 
 NEW=(PROCY_HOST=new.example PROCY_CREDENTIALS=newuser:newpass)
@@ -54,6 +63,7 @@ assert_eq "procy-clients --json exits 0 with PROCY_*" 0 "$RC"
 assert_eq "procy-clients --json prints the API body" "$(cat "${ROOT}/test/fixtures/clients.json")" "$OUT"
 assert_contains "procy-clients uses PROCY_CREDENTIALS" "$CURL_LOG" "-u newuser:newpass"
 assert_contains "procy-clients uses PROCY_HOST" "$CURL_LOG" "https://new.example/api/v1/clients"
+assert_not_contains "PROCY_CREDENTIALS is not on curl's command line" "$CURL_ARGV" "newpass"
 NEW_JSON_OUT="$(cat "${WORK}/out")"
 
 run "${OLD[@]}" "${ROOT}/rport-clients.sh" --json
@@ -202,12 +212,291 @@ comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     done
 ' _ "${ROOT}/completion.sh")"
 assert_not_contains "completion is registered for both names" "$comp_out" "missing:"
+
 assert_contains "procy-ssh completes client names" "$comp_out" "procy-ssh:dev1 dev2"
 assert_contains "rport-ssh completes client names" "$comp_out" "rport-ssh:dev1 dev2"
 assert_contains "procy-scp stops after a remote arg" "$comp_out" "procy-scp:none"
 assert_contains "rport-scp stops after a remote arg" "$comp_out" "rport-scp:none"
 assert_contains "procy-sshfs completes only the first arg" "$comp_out" "procy-sshfs:none"
 assert_contains "rport-sshfs completes only the first arg" "$comp_out" "rport-sshfs:none"
+CHOME="${WORK}/chome"
+mkdir -p "${CHOME}/.config/procy"
+echo '{"host":"h","token":"t","organizations":[{"id":"o1","name":"Acme"},{"id":"o2","name":"Beta"}]}' >"${CHOME}/.config/procy/session.json"
+printf '[ci]\ncredentials=a:b\n[ops]\ncredentials=c:d\n' >"${CHOME}/.config/procy/credentials"
+pcomp_out="$(HOME="${CHOME}" PATH="${STUBS}:/usr/bin:/bin" bash -c '
+    source "$1"
+    complete -p procy >/dev/null 2>&1 || echo "missing:procy"
+    _procy_get_clients() { printf "dev1\ndev2\nother\n"; echo "org=${_PROCY_COMP_ORG:-}" >&2; }
+    c() { COMP_WORDS=("$@"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); _procy_main_completion; echo "${COMP_WORDS[*]}=>${COMPREPLY[*]:-none}"; }
+    c procy ss
+    c procy --org Beta ssh de
+    c procy --org ""
+    c procy --profile ""
+    c procy org use B
+    c procy --org=Acme scp dev1:/x de
+    c procy help tu
+' _ "${ROOT}/completion.sh" 2>&1)"
+assert_not_contains "completion is registered for procy" "$pcomp_out" "missing:procy"
+assert_contains "procy completes commands" "$pcomp_out" "procy ss=>ssh sshfs"
+assert_contains "procy ssh completes client names" "$pcomp_out" "procy --org Beta ssh de=>dev1 dev2"
+assert_contains "procy ssh completion lists the clients of --org" "$pcomp_out" "org=Beta"
+assert_contains "procy --org completes organizations" "$pcomp_out" "procy --org =>Acme o1 Beta o2"
+assert_contains "procy --profile completes profiles" "$pcomp_out" "procy --profile =>ci ops"
+assert_contains "procy org use completes organizations" "$pcomp_out" "procy org use B=>Beta"
+assert_contains "procy scp stops after a remote arg" "$pcomp_out" "procy --org=Acme scp dev1:/x de=>none"
+assert_contains "procy help completes commands" "$pcomp_out" "procy help tu=>tunnel"
+
+echo "# procy dispatcher"
+P="${ROOT}/procy.sh"
+run "${NEW[@]}" "$P" clients --json
+assert_eq "procy clients --json exits 0" 0 "$RC"
+assert_eq "procy clients --json prints what procy-clients prints" "$NEW_JSON_OUT" "$OUT"
+assert_contains "procy clients uses PROCY_CREDENTIALS" "$CURL_LOG" "-u newuser:newpass"
+run "${NEW[@]}" "$P" status
+assert_eq "procy status prints .data" '{"version":"0.16.1"}' "$(jq -c . <<<"$OUT")"
+run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "$P" ssh dev1 uptime
+assert_contains "procy ssh connects through the tunnel" "$SSH_LOG" "ssh://admin@node2.example:20001 uptime"
+run "$P" help
+assert_eq "procy help exits 0" 0 "$RC"
+for c in login logout whoami orgs "org use" clients ssh scp rsync sshfs tunnel status metadata; do
+    assert_contains "procy help lists ${c}" "$OUT" "  ${c}"
+done
+run "$P" help tunnel
+assert_contains "procy help tunnel shows procy-tunnel's help" "$OUT" "Create or reuse a tunnel"
+run "$P" frobnicate
+assert_eq "procy with an unknown command exits 1" 1 "$RC"
+assert_contains "procy names the unknown command" "$ERR" "Unknown command: frobnicate"
+run "$P"
+assert_eq "procy without a command exits 1" 1 "$RC"
+
+echo "# PROCY_TOKEN and precedence"
+run PROCY_HOST=new.example PROCY_TOKEN=bearer-secret "${ROOT}/procy-clients.sh" --json
+assert_eq "PROCY_TOKEN works" 0 "$RC"
+assert_contains "PROCY_TOKEN is sent as a bearer token" "$CURL_LOG" "GET https://new.example/api/v1/clients -H Bearer bearer-secret"
+assert_not_contains "PROCY_TOKEN is not on curl's command line" "$CURL_ARGV" "bearer-secret"
+run PROCY_HOST=new.example PROCY_TOKEN=bearer-secret STUB_HTTP_CODE=401 "${ROOT}/procy-clients.sh" --json
+assert_contains "HTTP 401 with PROCY_TOKEN names PROCY_TOKEN" "$ERR" "Check PROCY_TOKEN"
+run "${NEW[@]}" PROCY_TOKEN=bearer-secret "${ROOT}/procy-clients.sh" --json
+assert_contains "PROCY_CREDENTIALS wins over PROCY_TOKEN" "$CURL_LOG" "-u newuser:newpass"
+run "${NEW[@]}" PROCY_ORG=o2 "${ROOT}/procy-clients.sh" --json
+assert_eq "PROCY_ORG with PROCY_CREDENTIALS is refused" 1 "$RC"
+assert_contains "the refusal says an API token is bound to one organization" "$ERR" "PROCY_CREDENTIALS is an API token bound to one organization"
+assert_eq "the refusal sends no request" "" "$CURL_LOG"
+run "${NEW[@]}" "$P" --org o2 clients --json
+assert_eq "procy --org with PROCY_CREDENTIALS is refused" 1 "$RC"
+
+echo "# profiles"
+CFG="${WORK}/home/.config/procy"
+mkdir -p "${CFG}"
+cat >"${CFG}/credentials" <<'EOF'
+# automation tokens
+[ci]
+host = ci.example
+credentials = ciuser:ci=secret
+
+[nohost]
+credentials=nh:pw
+EOF
+chmod 600 "${CFG}/credentials"
+run "$P" --profile ci clients --json
+assert_eq "procy --profile exits 0" 0 "$RC"
+assert_contains "the profile's credentials are used (values may contain =)" "$CURL_LOG" "GET https://ci.example/api/v1/clients -u ciuser:ci=secret"
+assert_not_contains "profile credentials are not on curl's command line" "$CURL_ARGV" "ci=secret"
+assert_eq "a 0600 credentials file gives no warning" "" "$ERR"
+run PROCY_PROFILE=ci "${ROOT}/procy-clients.sh" --json
+assert_contains "PROCY_PROFILE works for procy-* commands" "$CURL_LOG" "https://ci.example/api/v1/clients -u ciuser:ci=secret"
+run PROCY_HOST=env.example "$P" --profile ci --host other.example clients --json
+assert_contains "procy --host wins over the profile's host" "$CURL_LOG" "https://other.example/api/v1/clients -u ciuser:ci=secret"
+run PROCY_HOST=env.example "$P" --profile nohost clients --json
+assert_contains "a profile without host= uses PROCY_HOST" "$CURL_LOG" "https://env.example/api/v1/clients -u nh:pw"
+run "$P" --profile nope clients --json
+assert_eq "an unknown profile exits 1" 1 "$RC"
+assert_contains "an unknown profile is named" "$ERR" "Profile 'nope' not found"
+run "${NEW[@]}" PROCY_PROFILE=ci "${ROOT}/procy-clients.sh" --json
+assert_contains "PROCY_CREDENTIALS wins over a profile" "$CURL_LOG" "-u newuser:newpass"
+assert_contains "the ignored profile is reported" "$ERR" "used instead of profile 'ci'"
+run PROCY_HOST=new.example PROCY_TOKEN=t1 PROCY_PROFILE=ci "${ROOT}/procy-clients.sh" --json
+assert_contains "PROCY_TOKEN wins over a profile" "$CURL_LOG" "-H Bearer t1"
+run PROCY_PROFILE=ci PROCY_ORG=o2 "${ROOT}/procy-clients.sh" --json
+assert_eq "PROCY_ORG with a profile is refused" 1 "$RC"
+chmod 644 "${CFG}/credentials"
+run "$P" --profile ci clients --json
+assert_contains "a world-readable credentials file is warned about" "$ERR" "readable by other users"
+chmod 600 "${CFG}/credentials"
+
+echo "# login"
+SESSION="${CFG}/session.json"
+run STUB_LOGIN_SEQ=denied "$P" login --host srv.example
+assert_eq "a denied login exits 1" 1 "$RC"
+assert_contains "a denied login says so" "$ERR" "The sign-in was denied in the browser."
+assert_eq "a denied login stores no session" no "$([ -e "${SESSION}" ] && echo yes || echo no)"
+run STUB_LOGIN_SEQ=pending,expired "$P" login --host srv.example
+assert_eq "an expired login exits 1" 1 "$RC"
+assert_contains "an expired login says so" "$ERR" "The sign-in code expired before it was approved"
+assert_eq "an expired login stores no session" no "$([ -e "${SESSION}" ] && echo yes || echo no)"
+run "$P" login
+assert_eq "login without a host exits 1" 1 "$RC"
+assert_contains "login without a host asks for one" "$ERR" "procy login --host"
+
+run STUB_LOGIN_SEQ=pending,slow_down,ok "$P" login --host srv.example --lifetime 7d
+assert_eq "login exits 0 after pending, slow_down, approval" 0 "$RC"
+assert_eq "login waits the interval, and 5 s longer after slow_down" "$(printf 'sleep 5\nsleep 5\nsleep 10')" "$SLEEP_LOG"
+assert_contains "login prints the verification URL" "$ERR" "https://ui.example/cli-login?code=ABCD-EFGH"
+assert_contains "login prints the code" "$ERR" "ABCD-EFGH"
+assert_contains "login reports who signed in" "$ERR" "Signed in to srv.example as alice@example.com in organization Acme (o1)."
+assert_contains "login names this computer as the client" "$CURL_BODY" '"client_name":"procy-cli on '
+assert_contains "login polls with the device code and the lifetime in seconds" "$CURL_BODY" '{"device_code":"dc-secret","token_lifetime":604800}'
+assert_not_contains "the device code is on no command line (curl, jq)" "$ARGV" "dc-secret"
+assert_not_contains "the session token is on no command line (curl, jq)" "$ARGV" "sess-tok"
+assert_not_contains "login prints no token" "$OUT$ERR" "sess-tok"
+assert_eq "no browser is opened without a display" "" "$SSH_LOG"
+assert_eq "session.json is 0600" 600 "$(stat -c %a "${SESSION}")"
+assert_eq "the procy config directory is 0700" 700 "$(stat -c %a "${CFG}")"
+assert_eq "the session stores host, user, token, organization and expiry" \
+    '{"host":"srv.example","username":"alice@example.com","token":"sess-tok","organization":"o1","default_organization":"o1","expires":4070908800}' \
+    "$(jq -c '{host, username, token, organization, default_organization, expires}' "${SESSION}")"
+SESSION_SAVED="$(cat "${SESSION}")"
+
+jq '.token = "old-tok" | .org_tokens = {"o2": {"token": "old-o2-tok", "expires": 4070908800}}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+run DISPLAY=:0 "$P" login --host srv.example
+for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q xdg-open "${WORK}/ssh.log" && break; /bin/sleep 0.2; done
+assert_contains "login opens the browser when there is a display" "$(cat "${WORK}/ssh.log")" "xdg-open https://ui.example/cli-login?code=ABCD-EFGH"
+assert_contains "a new login revokes the session it replaces" "$CURL_LOG" "DELETE https://srv.example/api/v1/logout -H Bearer old-tok"
+assert_contains "a new login revokes the replaced session's organization tokens" "$CURL_LOG" "DELETE https://srv.example/api/v1/logout -H Bearer old-o2-tok"
+run DISPLAY=:0 "$P" login --host srv.example --no-browser
+/bin/sleep 0.3
+assert_not_contains "login --no-browser opens no browser" "$(cat "${WORK}/ssh.log")" "xdg-open"
+
+XDG="${WORK}/xdg"
+run XDG_CONFIG_HOME="${XDG}" "$P" login --host srv.example
+assert_eq "login respects XDG_CONFIG_HOME" 600 "$(stat -c %a "${XDG}/procy/session.json" 2>/dev/null)"
+run "${NEW[@]}" "$P" login --host srv.example
+assert_contains "login warns when PROCY_CREDENTIALS will take precedence" "$ERR" "PROCY_CREDENTIALS is set and takes precedence"
+printf '%s\n' "${SESSION_SAVED}" >"${SESSION}"
+
+echo "# session and organizations"
+run "${ROOT}/procy-clients.sh" --json
+assert_eq "procy-clients works with the stored session" 0 "$RC"
+assert_contains "the session token is sent as a bearer token to the session's host" "$CURL_LOG" "GET https://srv.example/api/v1/clients -H Bearer sess-tok"
+assert_not_contains "the session token is not on curl's command line" "$CURL_ARGV" "sess-tok"
+run PROCY_HOST=elsewhere.example "${ROOT}/procy-clients.sh" --json
+assert_contains "a PROCY_HOST left in the environment doesn't redirect the session" "$CURL_LOG" "https://srv.example/api/v1/clients"
+run "$P" --host elsewhere.example clients --json
+assert_eq "procy --host for a server not signed in to exits 1" 1 "$RC"
+assert_contains "it names the server signed in to" "$ERR" "Signed in to srv.example, not elsewhere.example"
+run "$P" --profile ci clients --json
+assert_contains "a profile wins over the session" "$CURL_LOG" "-u ciuser:ci=secret"
+
+run "$P" orgs
+assert_eq "procy orgs lists the organizations, * on the default" \
+    "$(printf '  ID  NAME\n* o1  Acme\n  o2  Beta\n  o3  Gamma')" "$OUT"
+run "$P" orgs --json
+assert_eq "procy orgs --json marks the default" '[true,false,false]' "$(jq -c 'map(.default)' <<<"$OUT")"
+
+run "$P" --org Beta clients --json
+assert_eq "procy --org NAME exits 0" 0 "$RC"
+assert_contains "--org mints an organization token with the session token" "$CURL_LOG" "POST https://srv.example/api/v1/me/organization?token-lifetime="
+assert_contains "--org asks for the organization's id" "$CURL_BODY" '{"organization":"o2"}'
+assert_contains "--org uses the minted token" "$CURL_LOG" "GET https://srv.example/api/v1/clients -H Bearer orgtok-o2-"
+assert_eq "the minted token is cached in the session" "1" "$(jq '.org_tokens | length' "${SESSION}")"
+assert_not_contains "organization tokens are on no command line (curl, jq)" "$ARGV" "orgtok-"
+assert_not_contains "the session token is on no command line while switching" "$ARGV" "sess-tok"
+O2_TOKEN="$(jq -r '.org_tokens.o2.token' "${SESSION}")"
+run "$P" --org o2 clients --json
+assert_not_contains "a cached organization token is reused (by id too)" "$CURL_LOG" "MINT"
+assert_contains "the cached token is sent" "$CURL_LOG" "-H Bearer ${O2_TOKEN}"
+run PROCY_ORG=beta "${ROOT}/procy-clients.sh" --json
+assert_contains "PROCY_ORG works for procy-* commands (names match case-insensitively)" "$CURL_LOG" "-H Bearer ${O2_TOKEN}"
+jq --argjson e "$(($(date +%s) + 100))" '.org_tokens.o2.expires = $e' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+run "$P" --org o2 clients --json
+assert_contains "a token near its expiry is minted again" "$CURL_LOG" "MINT o2"
+assert_not_contains "the token near expiry is not sent" "$CURL_LOG" "-H Bearer ${O2_TOKEN}"
+run "$P" --org Nope clients --json
+assert_eq "an organization the login isn't in exits 1" 1 "$RC"
+assert_contains "it says so" "$ERR" "You are not a member of an organization 'Nope'"
+run STUB_MINT_DENY=o3 "$P" --org Gamma clients --json
+assert_eq "a refused organization switch exits 1" 1 "$RC"
+assert_contains "the refusal shows the server's message" "$ERR" "Cannot use organization o3: HTTP 403 - you are not a member of an active organization"
+
+run "$P" org use Gamma
+assert_eq "procy org use exits 0" 0 "$RC"
+assert_eq "procy org use stores the default organization's id" o3 "$(jq -r .default_organization "${SESSION}")"
+run "$P" org
+assert_eq "procy org shows the default organization" "Gamma (o3)" "$OUT"
+run "${ROOT}/procy-clients.sh" --json
+assert_contains "commands use the default organization" "$CURL_LOG" "-H Bearer orgtok-o3-"
+run "$P" whoami
+assert_contains "procy whoami shows the host" "$OUT" "host:         srv.example"
+assert_contains "procy whoami shows the user" "$OUT" "user:         alice@example.com"
+assert_contains "procy whoami shows the organization" "$OUT" "organization: Gamma (o3)"
+assert_contains "procy whoami shows the session" "$OUT" "credentials:  session (procy login), expires 2099-01-01T00:00:00Z"
+run "${NEW[@]}" "$P" whoami
+assert_contains "procy whoami with PROCY_CREDENTIALS names them" "$OUT" "credentials:  PROCY_CREDENTIALS (API token)"
+assert_contains "procy whoami with PROCY_CREDENTIALS shows its user" "$OUT" "user:         newuser"
+run "$P" org use o1
+
+echo "# cross-organization client lookup"
+run "$P" tunnel far2
+assert_eq "a client only in another organization is found" 0 "$RC"
+assert_eq "procy tunnel prints its usual output" "admin|srv.example|20001" "$OUT"
+assert_contains "the organization it was found in is reported on stderr" "$ERR" "client 'far2' is in organization Beta (o2); using it."
+assert_contains "the rest of the command runs in that organization" "$CURL_LOG" "GET https://srv.example/api/v1/clients/c1 -H Bearer orgtok-o2-"
+assert_not_contains "no organization token is on a command line during the lookup" "$ARGV" "orgtok-"
+assert_not_contains "the session token is not on a command line during the lookup" "$ARGV" "sess-tok"
+assert_not_contains "nothing else runs with the default organization's token" "$CURL_LOG" "clients/c1 -H Bearer sess-tok"
+run "$P" ssh far2 uptime
+assert_contains "procy ssh to a client in another organization connects" "$SSH_LOG" "ssh://admin@srv.example:20001 uptime"
+assert_contains "procy ssh passes the organization note on" "$ERR" "client 'far2' is in organization Beta (o2)"
+run "${ROOT}/procy-metadata.sh" far2
+assert_eq "procy-metadata finds a client in another organization" '{"ssh-user":"admin"}' "$(jq -c . <<<"$OUT")"
+run "$P" tunnel dup
+assert_eq "a client in several other organizations exits 1" 1 "$RC"
+assert_contains "the error names the organizations" "$ERR" "Client 'dup' is in several organizations: Beta (o2), Gamma (o3). Choose one with --org"
+run "$P" --org Acme tunnel far2
+assert_eq "with --org, other organizations are not searched" 1 "$RC"
+assert_contains "with --org, the usual not-found error" "$ERR" "Unable to find exact match for client: far2"
+run "$P" tunnel dev1
+assert_not_contains "a client in the default organization needs no search" "$CURL_LOG" "/me/organizations"
+run "${NEW[@]}" "${ROOT}/procy-tunnel.sh" far2
+assert_eq "API tokens don't search other organizations" 1 "$RC"
+
+echo "# expired session and logout"
+jq '.expires = 1000' "${SESSION}" >"${WORK}/s" && cp "${WORK}/s" "${WORK}/expired.json"
+cp "${WORK}/expired.json" "${SESSION}"
+run "${ROOT}/procy-clients.sh" --json
+assert_eq "an expired session exits 1" 1 "$RC"
+assert_contains "an expired session says to log in" "$ERR" "has expired: run 'procy login'"
+assert_eq "an expired session sends nothing" "" "$CURL_LOG"
+printf '%s\n' "${SESSION_SAVED}" >"${SESSION}"
+run "$P" --org Beta clients --json
+run STUB_HTTP_CODE=401 "$P" clients --json
+assert_contains "HTTP 401 with a session says to log in again" "$ERR" "Run 'procy login'"
+run STUB_HTTP_CODE=401 "$P" --org Beta clients --json
+assert_contains "HTTP 401 with an organization token says it was revoked" "$ERR" "its token was revoked"
+assert_eq "the revoked organization token is dropped from the session" null "$(jq -c '.org_tokens.o2' "${SESSION}")"
+run "$P" --org Beta clients --json
+assert_contains "the next command mints a new organization token" "$CURL_LOG" "MINT o2"
+run "$P" logout
+assert_eq "procy logout exits 0" 0 "$RC"
+assert_contains "logout revokes the session token" "$CURL_LOG" "DELETE https://srv.example/api/v1/logout -H Bearer sess-tok"
+assert_contains "logout revokes the organization tokens" "$CURL_LOG" "DELETE https://srv.example/api/v1/logout -H Bearer orgtok-o2-"
+assert_eq "logout deletes the session" no "$([ -e "${SESSION}" ] && echo yes || echo no)"
+assert_not_contains "logout prints no token" "$OUT$ERR" "tok"
+assert_not_contains "logout puts no session token on a command line" "$ARGV" "sess-tok"
+assert_not_contains "logout puts no organization token on a command line" "$ARGV" "orgtok-"
+run "$P" logout
+assert_contains "logout when signed out says so" "$ERR" "Not signed in."
+run "${ROOT}/procy-clients.sh" --json
+assert_contains "signed out with nothing set suggests procy login" "$ERR" "procy login"
+
+echo "# login against a server without organizations"
+run STUB_NO_ORGS=1 "$P" login --host srv.example
+assert_eq "login works when the server has no organizations" 0 "$RC"
+run STUB_NO_ORGS=1 "$P" orgs
+assert_eq "procy orgs then lists the session's own" "* o1  o1" "$(tail -n1 <<<"$OUT")"
+run STUB_NO_ORGS=1 "$P" tunnel far2
+assert_contains "no cross-organization match without organizations" "$ERR" "Unable to find exact match for client: far2"
+rm -f "${SESSION}"
 
 echo "# install / uninstall into a temp HOME"
 IHOME="${WORK}/ihome"
@@ -222,7 +511,8 @@ for x in clients ssh scp rsync sshfs tunnel status metadata; do
         [ -x "${IHOME}/.local/bin/${p}-${x}" ] || missing+=" ${p}-${x}"
     done
 done
-assert_eq "install.sh installs procy-* and rport-* commands" "" "${missing}"
+[ -x "${IHOME}/.local/bin/procy" ] || missing+=" procy"
+assert_eq "install.sh installs procy, procy-* and rport-* commands" "" "${missing}"
 utils_installed=no
 if [ -e "${IHOME}/.local/bin/procy-utils" ] || [ -e "${IHOME}/.local/bin/rport-utils" ]; then utils_installed=yes; fi
 assert_eq "install.sh does not install the utils library as a command" no "${utils_installed}"
@@ -235,6 +525,8 @@ run "${NEW[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" procy-tunnel d
 assert_eq "installed procy-tunnel resolves and runs" "admin|new.example|20001" "$OUT"
 run "${NEW[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" rport-ssh dev1 true
 assert_contains "installed rport-ssh resolves and runs" "$SSH_LOG" "ssh://admin@new.example:20001 true"
+run "${NEW[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" procy tunnel dev1
+assert_eq "installed procy runs its subcommands" "admin|new.example|20001" "$OUT"
 "${inst_env[@]}" bash "${ROOT}/uninstall.sh" >"${WORK}/uninstall.out" 2>&1
 assert_eq "uninstall.sh exits 0" 0 "$?"
 left="$(find "${IHOME}/.local/bin" -mindepth 1 2>/dev/null)"
