@@ -5,7 +5,8 @@
 # Knobs: STUB_HTTP_CODE (default 200), STUB_CLIENT_STATE (default connected), STUB_NO_TUNNELS=1 (client has no
 # tunnels), STUB_TUNNEL_HOST (tunnel_host on tunnels; "null" for JSON null; unset to omit the field).
 # Sign-in and organizations: STUB_LOGIN_SEQ (comma list of pending|slow_down|ok|denied|expired, one per token
-# poll; default ok), STUB_NO_ORGS=1 (GET /me/organizations 404), STUB_MINT_DENY (org id POST /me/organization
+# poll; default ok), STUB_VERIFY_URI / STUB_VERIFY_URI_COMPLETE / STUB_USER_CODE / STUB_EXPIRES_IN / STUB_INTERVAL
+# (the sign-in start answer; JSON values for the last two), STUB_NO_ORGS=1 (GET /me/organizations 404), STUB_MINT_DENY (org id POST /me/organization
 # refuses). Organizations: o1 "Acme" (the session token's), o2 "Beta", o3 "Gamma". Bearer "sess-tok" and any
 # other token are o1, "orgtok-<org>-<n>" are <org>. Clients by name: dev1 in o1 (and for basic auth); far2 in
 # o2 only; dup in o2 and o3.
@@ -89,7 +90,12 @@ case "${method} ${path}" in
     "GET /vault/7") body='{"data":{"value":"admin"}}' ;;
     "GET /status") body='{"data":{"version":"0.16.1"}}' ;;
     "POST /cli-login")
-        body='{"data":{"device_code":"dc-secret","user_code":"ABCD-EFGH","verification_uri":"https://ui.example/cli-login","verification_uri_complete":"https://ui.example/cli-login?code=ABCD-EFGH","expires_in":600,"interval":5}}' ;;
+        h="${url#https://}"; h="${h%%/*}"
+        vu="${STUB_VERIFY_URI:-https://${h}/cli-login}"
+        vc="${STUB_VERIFY_URI_COMPLETE:-${vu}?code=ABCD-EFGH}"
+        body="$(STUB_LOG_DIR='' jq -nc --arg vu "$vu" --arg vc "$vc" --arg uc "${STUB_USER_CODE:-ABCD-EFGH}" \
+            --argjson ei "${STUB_EXPIRES_IN:-600}" --argjson iv "${STUB_INTERVAL:-5}" \
+            '{data: {device_code: "dc-secret", user_code: $uc, verification_uri: $vu, verification_uri_complete: $vc, expires_in: $ei, interval: $iv}}')" ;;
     "POST /cli-login/token")
         n=$(($(cat "${LOG}/login.count" 2>/dev/null || echo 0) + 1))
         echo "$n" >"${LOG}/login.count"
@@ -109,8 +115,8 @@ case "${method} ${path}" in
         fi
         ;;
     "GET /me/organization") body='{"data":{"id":"o1","name":"Acme"}}' ;;
-    "POST /me/organization?"*)
-        target="$(jq -r .organization <<<"$body_in")"
+    "POST /me/organization"|"POST /me/organization?"*)
+        target="$(STUB_LOG_DIR='' jq -r .organization <<<"$body_in")"
         if [ -n "$creds" ]; then err 403 "" "switching organizations needs a session token"
         elif [ "$target" == "${STUB_MINT_DENY:-}" ]; then err 403 "" "you are not a member of an active organization"
         else

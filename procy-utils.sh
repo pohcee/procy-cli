@@ -230,6 +230,23 @@ procy_profile_names() {
     sed -n 's/^[[:space:]]*\[[[:space:]]*\([^]]*[^][:space:]]\)[[:space:]]*\][[:space:]]*$/\1/p' "$file"
 }
 
+# procy_uint VALUE DEFAULT [MIN MAX]: VALUE if it is a plain decimal integer (clamped to MIN..MAX), else DEFAULT.
+# Every number that comes from the server or a file goes through it before $(( )) or [[ -lt ]], which would
+# evaluate an expression such as a[$(cmd)].
+procy_uint() {
+    local v="$1" min="${3:-}" max="${4:-}"
+    [[ "$v" =~ ^[0-9]{1,15}$ ]] || v="$2"
+    v=$((10#$v))
+    [ -n "$min" ] && [ "$v" -lt "$min" ] && v="$min"
+    [ -n "$max" ] && [ "$v" -gt "$max" ] && v="$max"
+    printf '%s' "$v"
+}
+
+# Strip control characters (terminal escapes) from server text before it is printed.
+procy_printable() {
+    printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
+}
+
 # --- Session (procy login) ---
 #
 # session.json (0600, in a 0700 directory):
@@ -262,14 +279,38 @@ procy_session_write() {
     fi
 }
 
-# procy_session_update JQ_FILTER [jq args...]: transform the stored session.
+# procy_session_locked CMD [args...]: run CMD holding the session lock (flock on .session.lock in the config
+# directory), so concurrent procy commands don't lose each other's changes. Without flock(1) CMD runs unlocked.
+procy_session_locked() {
+    local dir
+    dir="$(procy_config_dir)"
+    (umask 077 && mkdir -p "$dir") || fail "Cannot create ${dir}."
+    if ! command -v flock >/dev/null 2>&1; then
+        "$@"
+        return
+    fi
+    (
+        flock -w 10 9 || printf >&2 "procy: warning: could not lock %s; going on without the lock.\n" "${dir}/.session.lock"
+        "$@"
+    ) 9>>"${dir}/.session.lock"
+}
+
+# procy_session_update JQ_FILTER [jq args...]: transform the stored session (read-modify-write under the lock).
 procy_session_update() {
+    procy_session_locked procy_session_update_unlocked "$@"
+}
+procy_session_update_unlocked() {
     local filter="$1"
     shift
     local s
     s="$(procy_session_read)"
     s="$(jq -c "$@" "$filter" <<<"$s")" || fail "Cannot update the session."
     procy_session_write "$s"
+}
+
+# The session's expiry in epoch seconds (0 when missing or not a number).
+procy_session_expires() {
+    procy_uint "$(procy_session_get .expires)" 0
 }
 
 procy_session_get() {
@@ -299,8 +340,8 @@ procy_session_use() {
 
 procy_session_check_expiry() {
     local expires
-    expires="$(procy_session_get .expires)"
-    if [ -n "$expires" ] && [ "$expires" -le "$(($(procy_now) + 60))" ]; then
+    expires="$(procy_session_expires)"
+    if [ "$expires" -le "$(($(procy_now) + 60))" ]; then
         fail "Your session for $(procy_session_get .host) has expired: run 'procy login'."
     fi
     return 0
@@ -319,44 +360,66 @@ procy_session_select_org() {
     PROCY_AUTH_ORG="$org"
 }
 
-# procy_session_org_token ORG_ID [soft]: a token for an organization, cached in the session until it has less
-# than PROCY_TOKEN_MIN_SECONDS left, else minted with POST /me/organization for the rest of the session's lifetime.
-# With "soft", prints nothing and returns 1 when the server refuses (no membership, sign-in policy).
+# procy_session_org_token ORG_ID: a token for an organization, cached in the session until it has less than
+# PROCY_TOKEN_MIN_SECONDS left, else minted with POST /me/organization for the rest of the session's lifetime.
 procy_session_org_token() {
-    local org="$1" soft="${2:-}" now cached
+    local org="$1" now cached
     now="$(procy_now)"
-    cached="$(procy_session_read | jq -r --arg o "$org" --argjson min "$((now + PROCY_TOKEN_MIN_SECONDS))" \
-        '.org_tokens[$o] // empty | select(.expires > $min) | .token')"
+    cached="$(procy_session_cached_org_token "$org")"
     if [ -n "$cached" ]; then
         printf '%s' "$cached"
         return 0
     fi
-    local expires lifetime host session_token
-    expires="$(procy_session_get .expires)"
-    lifetime=$((${expires:-0} - now))
+    local lifetime
+    lifetime=$(($(procy_session_expires) - now))
     [ "$lifetime" -gt "$PROCY_TOKEN_MAX_SECONDS" ] && lifetime="$PROCY_TOKEN_MAX_SECONDS"
     [ "$lifetime" -lt 60 ] && fail "Your session for $(procy_session_get .host) has expired: run 'procy login'."
+    local token
+    token="$(procy_session_mint_org_token "$org" "$lifetime")"
+    procy_session_cache_org_token "$org" "$token" "$((now + lifetime))"
+    printf '%s' "$token"
+}
+
+# A cached token for ORG_ID with more than PROCY_TOKEN_MIN_SECONDS left, or nothing.
+procy_session_cached_org_token() {
+    local now
+    now="$(procy_now)"
+    procy_session_read | jq -r --arg o "$1" --argjson min "$((now + PROCY_TOKEN_MIN_SECONDS))" \
+        '.org_tokens[$o] // empty | select((.expires | type) == "number" and .expires > $min) | .token | strings'
+}
+
+# procy_session_cache_org_token ORG_ID TOKEN EXPIRES
+procy_session_cache_org_token() {
+    # shellcheck disable=SC2016 # a jq filter: $o is a jq variable
+    # the token reaches jq through its environment, not its command line
+    PROCY_JQ_TOKEN="$2" procy_session_update '.org_tokens[$o] = {token: $ENV.PROCY_JQ_TOKEN, expires: $e}' \
+        --arg o "$1" --argjson e "$(procy_uint "$3" 0)"
+}
+
+# procy_session_mint_org_token ORG_ID [LIFETIME] [soft]: a new token for an organization (not cached). Without
+# LIFETIME the server's default (short) lifetime. With "soft", prints nothing and returns 1 when the server
+# refuses (no membership, sign-in policy).
+procy_session_mint_org_token() {
+    local org="$1" lifetime="${2:-}" soft="${3:-}"
+    local host session_token query=""
     host="$(procy_session_get .host)"
     session_token="$(procy_session_get .token)"
+    [ -n "$lifetime" ] && query="?token-lifetime=$(procy_uint "$lifetime" 0)"
     local response code body
-    response="$(procy_curl POST "$(procy_api_root "$host")/me/organization?token-lifetime=${lifetime}" bearer "$session_token" \
+    response="$(procy_curl POST "$(procy_api_root "$host")/me/organization${query}" bearer "$session_token" \
         "$(jq -nc --arg o "$org" '{organization: $o}')")"
-    code="$(tail -n1 <<<"$response")"
+    code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     body="$(sed '$ d' <<<"$response")"
     case "$code" in
         401) fail "Your session for ${host} has expired or was revoked: run 'procy login'." ;;
         429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
     esac
     local token
-    token="$(jq -r '(.data // .).token // empty' <<<"$body" 2>/dev/null || true)"
+    token="$(jq -r '(.data // .).token // empty | strings' <<<"$body" 2>/dev/null || true)"
     if [[ "$code" -lt 200 || "$code" -ge 300 || -z "$token" ]]; then
         [ -n "$soft" ] && return 1
-        fail "Cannot use organization ${org}: HTTP ${code} - $(procy_error_text "$body")"
+        fail "Cannot use organization ${org}: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")"
     fi
-    # shellcheck disable=SC2016 # a jq filter: $o is a jq variable
-    # the token reaches jq through its environment, not its command line
-    PROCY_JQ_TOKEN="$token" procy_session_update '.org_tokens[$o] = {token: $ENV.PROCY_JQ_TOKEN, expires: $e}' \
-        --arg o "$org" --argjson e "$((now + lifetime))"
     printf '%s' "$token"
 }
 
@@ -367,7 +430,7 @@ procy_session_fetch_orgs() {
     host="$(procy_session_get .host)"
     token="$(procy_session_get .token)"
     response="$(procy_curl GET "$(procy_api_root "$host")/me/organizations" bearer "$token")"
-    code="$(tail -n1 <<<"$response")"
+    code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     body="$(sed '$ d' <<<"$response")"
     case "$code" in
         401) fail "Your session for ${host} has expired or was revoked: run 'procy login'." ;;
@@ -417,7 +480,7 @@ procy_org_label() {
 # Revoke a bearer token (DELETE /logout). Best effort: returns 1 when the server did not confirm.
 procy_revoke_token() {
     local host="$1" token="$2" code
-    code="$(procy_curl DELETE "$(procy_api_root "$host")/logout" bearer "$token" | tail -n1)"
+    code="$(procy_uint "$(procy_curl DELETE "$(procy_api_root "$host")/logout" bearer "$token" | tail -n1)" 0)"
     [[ "$code" -ge 200 && "$code" -lt 300 ]]
 }
 
@@ -462,13 +525,13 @@ procy_api() {
     local response
     response=$(procy_curl "$method" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}")
     local http_code
-    http_code=$(tail -n1 <<<"$response")
+    http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
     local body
     body=$(sed '$ d' <<<"$response")
     procy_check_fatal_status "$http_code"
     if [[ "$http_code" -lt 200 || "$http_code" -ge 300 ]]; then
         local err_msg
-        err_msg=$(procy_error_text "$body")
+        err_msg=$(procy_printable "$(procy_error_text "$body")")
         fail "API request failed for ${endpoint}: HTTP ${http_code} - ${err_msg}"
     fi
     echo "$body"
@@ -484,14 +547,14 @@ procy_api_raw() {
     local endpoint="$2"
     local response
     response=$(procy_curl "$method" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}")
-    procy_check_fatal_status "$(tail -n1 <<<"$response")"
+    procy_check_fatal_status "$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     echo "$response"
 }
 
 # Resolve an exact client name to its id in PROCY_CLIENT_ID. Call it in the script's own shell, not in $(...):
 # with a session and no organization asked for, a client not found in the default organization is looked for in
-# the login's other organizations; exactly one match switches the credentials to its organization (reported on
-# stderr), several are an error naming them.
+# the login's other organizations. One match is used only when confirmed at a terminal (else the command stops and
+# names the organization, to pass with --org); several are an error naming them.
 procy_resolve_client() {
     local client_name="$1"
     local endpoint
@@ -499,7 +562,7 @@ procy_resolve_client() {
 
     local clients_json count
     clients_json=$(procy_api "GET" "$endpoint")
-    count="$(echo "${clients_json}" | jq -r '.data | length')"
+    count="$(procy_uint "$(echo "${clients_json}" | jq -r '.data | length')" 0)"
     if [ "$count" -eq 1 ]; then
         PROCY_CLIENT_ID="$(echo "${clients_json}" | jq -r '.data[0].id')"
         return 0
@@ -510,44 +573,75 @@ procy_resolve_client() {
     fail "Unable to find exact match for client: ${client_name}"
 }
 
+# Whether the user can be asked: stdin is a terminal and the controlling terminal can be opened (procy-ssh and
+# friends capture procy-tunnel's stderr, so the question goes to /dev/tty).
+procy_can_ask() {
+    [ -t 0 ] && { : >/dev/tty; } 2>/dev/null
+}
+
 procy_find_client_in_other_orgs() {
     local client_name="$1" endpoint="$2"
-    local orgs org token response code body
-    local -a match_orgs=() match_ids=()
+    local orgs org token response code body minted
+    local -a match_orgs=() match_ids=() match_tokens=() match_minted=()
     orgs="$(procy_session_fetch_orgs)"
     while IFS= read -r org; do
         [ -z "$org" ] && continue
         [ "$org" == "${PROCY_AUTH_ORG}" ] && continue
+        minted=""
         if [ "$org" == "$(procy_session_get .organization)" ]; then
             token="$(procy_session_get .token)"
         else
-            token="$(procy_session_org_token "$org" soft)" || continue
+            token="$(procy_session_cached_org_token "$org")"
+            if [ -z "$token" ]; then
+                # short-lived (the server's default lifetime) and not cached unless this organization is chosen
+                token="$(procy_session_mint_org_token "$org" "" soft)" || continue
+                minted=1
+            fi
         fi
         response="$(procy_curl GET "${PROCY_URL_ROOT}${endpoint}" bearer "$token")"
-        code="$(tail -n1 <<<"$response")"
+        code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
         body="$(sed '$ d' <<<"$response")"
         case "$code" in
             401|429) procy_check_fatal_status "$code" ;;
         esac
         [[ "$code" -ge 200 && "$code" -lt 300 ]] || continue
-        if [ "$(jq -r '.data | length' <<<"$body")" -eq 1 ]; then
+        if [ "$(procy_uint "$(jq -r '.data | length' <<<"$body")" 0)" -eq 1 ]; then
             match_orgs+=("$org")
             match_ids+=("$(jq -r '.data[0].id' <<<"$body")")
+            match_tokens+=("$token")
+            match_minted+=("$minted")
         fi
     done < <(jq -r '.[].id' <<<"$orgs")
 
+    local default_label
+    default_label="$(procy_org_label "${PROCY_AUTH_ORG}")"
     case "${#match_orgs[@]}" in
         0) return 1 ;;
         1)
-            procy_session_select_org "${match_orgs[0]}"
+            local label answer=""
+            label="$(procy_org_label "${match_orgs[0]}")"
+            if ! procy_can_ask; then
+                fail "Client '${client_name}' is not in ${default_label}; it is in ${label}. To use it, pass --org ${match_orgs[0]} (or PROCY_ORG=${match_orgs[0]})."
+            fi
+            printf "procy: '%s' is not in %s; use the one in %s? [y/N] " "$client_name" "$default_label" "$label" >/dev/tty
+            IFS= read -r answer </dev/tty || answer=""
+            case "$answer" in
+                y|Y|yes|YES|Yes) ;;
+                *) fail "Not using '${client_name}' in ${label}. Pass --org to choose an organization." ;;
+            esac
+            if [ -n "${match_minted[0]}" ]; then
+                # the chosen organization's search token is kept (the server's default lifetime: 10 minutes)
+                procy_session_cache_org_token "${match_orgs[0]}" "${match_tokens[0]}" "$(($(procy_now) + 600))"
+            fi
+            PROCY_AUTH_SECRET="${match_tokens[0]}"
+            PROCY_AUTH_ORG="${match_orgs[0]}"
             PROCY_CLIENT_ID="${match_ids[0]}"
-            printf >&2 "procy: client '%s' is in organization %s; using it.\n" "$client_name" "$(procy_org_label "${match_orgs[0]}")"
             return 0
             ;;
         *)
             local labels="" o
             for o in "${match_orgs[@]}"; do labels+="${labels:+, }$(procy_org_label "$o")"; done
-            fail "Client '${client_name}' is in several organizations: ${labels}. Choose one with --org ORG (or PROCY_ORG)."
+            fail "Client '${client_name}' is not in ${default_label}; it is in several organizations: ${labels}. Choose one with --org ORG (or PROCY_ORG)."
             ;;
     esac
 }

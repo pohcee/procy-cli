@@ -82,7 +82,8 @@ is_subcommand() {
 parse_lifetime() {
     local value="$1" n unit
     [[ "$value" =~ ^([0-9]+)([smhd]?)$ ]] || fail "Invalid --lifetime '${value}': use e.g. 30d, 12h, 90m or seconds."
-    n="${BASH_REMATCH[1]}"
+    [ "${#BASH_REMATCH[1]}" -le 9 ] || fail "Invalid --lifetime '${value}': too long."
+    n=$((10#${BASH_REMATCH[1]}))
     unit="${BASH_REMATCH[2]}"
     case "$unit" in
         d) n=$((n * 86400)) ;;
@@ -102,6 +103,16 @@ rfc3339_epoch() {
             (.[0:19] + "Z" | fromdateiso8601)
               - ((if .[19:20] == "-" then -1 else 1 end) * ((.[20:22] | tonumber) * 3600 + (.[23:25] | tonumber) * 60))
           else empty end' 2>/dev/null || true
+}
+
+# Whether URI (from the server) is a sign-in page we may print and open: on https://HOST/, or a local
+# development server (http://127.0.0.1 or http://localhost, any port). No control characters or spaces.
+verification_uri_ok() {
+    local uri="$1" host="$2"
+    [ -n "$uri" ] || return 1
+    [[ "$uri" =~ [[:cntrl:][:space:]] ]] && return 1
+    [[ "$uri" == "https://${host}/"* ]] && return 0
+    [[ "$uri" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?/ ]]
 }
 
 # Open URL in a browser when this computer has one; never required (a headless box over SSH prints the URL).
@@ -161,14 +172,14 @@ EOF
     client_name="${client_name:0:64}"
     local response code body
     response="$(procy_curl POST "${root}/cli-login" none "" "$(jq -nc --arg n "$client_name" '{client_name: $n}')")"
-    code="$(tail -n1 <<<"$response")"
+    code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     body="$(sed '$ d' <<<"$response")"
     case "$code" in
         2??) ;;
         000) fail "Cannot reach ${host}." ;;
         404|405) fail "${host} does not support 'procy login' (it needs a newer Procy server). Use an API token: PROCY_CREDENTIALS or a profile." ;;
         429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
-        *) fail "Cannot start the sign-in: HTTP ${code} - $(procy_error_text "$body")" ;;
+        *) fail "Cannot start the sign-in: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")" ;;
     esac
     local data device_code user_code uri uri_complete expires_in interval
     data="$(jq -c '.data // .' <<<"$body")"
@@ -176,20 +187,30 @@ EOF
     user_code="$(jq -r '.user_code // empty' <<<"$data")"
     uri="$(jq -r '.verification_uri // empty' <<<"$data")"
     uri_complete="$(jq -r '.verification_uri_complete // empty' <<<"$data")"
-    expires_in="$(jq -r '.expires_in // 600' <<<"$data")"
-    interval="$(jq -r '.interval // 5' <<<"$data")"
+    # numbers from the server are checked before any arithmetic; text is stripped of control characters
+    expires_in="$(procy_uint "$(jq -r '.expires_in // 600' <<<"$data")" 600 60 1800)"
+    interval="$(procy_uint "$(jq -r '.interval // 5' <<<"$data")" 5 1 60)"
+    user_code="$(procy_printable "$user_code")"
     [ -n "$device_code" ] && [ -n "$user_code" ] && [ -n "$uri" ] || fail "Unexpected answer from ${host}/api/v1/cli-login."
+    local page=""
+    if verification_uri_ok "$uri_complete" "$host"; then
+        page="$(procy_printable "$uri_complete")"
+    elif verification_uri_ok "$uri" "$host"; then
+        page="$(procy_printable "$uri")"
+    else
+        fail "${host} sent a sign-in page that is not on https://${host}/ ('$(procy_printable "${uri_complete:-$uri}")'); not opening it."
+    fi
 
     {
         echo "To sign in, open this page in a browser (on this or any other device):"
         echo
-        echo "    ${uri_complete:-$uri}"
+        echo "    ${page}"
         echo
         echo "and check that it shows the code: ${user_code}"
         echo
         echo "Waiting for approval (the code expires in $((expires_in / 60)) minutes; Ctrl-C to cancel)..."
     } >&2
-    open_browser "${uri_complete:-$uri}"
+    open_browser "${page}"
 
     local deadline
     deadline=$(($(procy_now) + expires_in))
@@ -200,7 +221,7 @@ EOF
         sleep "$interval"
         [ "$(procy_now)" -gt "$deadline" ] && fail "The sign-in code expired before it was approved. Run 'procy login' again."
         response="$(procy_curl POST "${root}/cli-login/token" none "" "$poll_body")"
-        code="$(tail -n1 <<<"$response")"
+        code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
         body="$(sed '$ d' <<<"$response")"
         case "$code" in
             2??) break ;;
@@ -209,10 +230,10 @@ EOF
         esac
         case "$(procy_error_code "$body")" in
             authorization_pending) ;;
-            slow_down) interval=$((interval + 5)) ;;
+            slow_down) interval="$(procy_uint "$((interval + 5))" 60 1 60)" ;;
             expired_token) fail "The sign-in code expired before it was approved. Run 'procy login' again." ;;
             access_denied) fail "The sign-in was denied in the browser." ;;
-            *) fail "Sign-in failed: HTTP ${code} - $(procy_error_text "$body")" ;;
+            *) fail "Sign-in failed: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")" ;;
         esac
     done
 
@@ -224,6 +245,7 @@ EOF
     expires_at="$(jq -r '.expires_at // empty' <<<"$data")"
     [ -n "$token" ] || fail "Unexpected answer from ${host}/api/v1/cli-login/token."
     expires="$(rfc3339_epoch "$expires_at")"
+    [[ "$expires" =~ ^[0-9]{1,15}$ ]] || expires=""
     [ -z "$expires" ] && expires=$(($(procy_now) + lifetime))
 
     # Revoke the session this one replaces (best effort).
@@ -232,7 +254,7 @@ EOF
         old="$(cat "$(procy_session_file)" 2>/dev/null || true)"
     fi
 
-    procy_session_write "$(PROCY_JQ_TOKEN="$token" jq -nc --arg h "$host" --arg u "$username" --arg o "$org" \
+    procy_session_locked procy_session_write "$(PROCY_JQ_TOKEN="$token" jq -nc --arg h "$host" --arg u "$username" --arg o "$org" \
         --arg ea "$expires_at" --argjson e "$expires" \
         '{version: 1, host: $h, username: $u, token: $ENV.PROCY_JQ_TOKEN, organization: $o, expires: $e, expires_at: $ea,
           default_organization: $o, org_tokens: {}}')"
@@ -303,12 +325,12 @@ cmd_whoami() {
     case "${PROCY_AUTH_SOURCE}" in
         session)
             echo "organization: $(procy_org_label "${PROCY_AUTH_ORG}")"
-            echo "credentials:  session (procy login), expires $(jq -rn --argjson e "$(procy_session_get .expires)" '$e | todate')"
+            echo "credentials:  session (procy login), expires $(jq -rn --argjson e "$(procy_session_expires)" '$e | todate')"
             ;;
         *)
             local raw code org
             raw="$(procy_api_raw GET /me/organization)"
-            code="$(tail -n1 <<<"$raw")"
+            code="$(procy_uint "$(tail -n1 <<<"$raw")" 0)"
             if [[ "$code" -ge 200 && "$code" -lt 300 ]]; then
                 org="$(sed '$ d' <<<"$raw" | jq -r '.data | if .name and .name != .id then "\(.name) (\(.id))" else .id end')"
                 echo "organization: ${org}"

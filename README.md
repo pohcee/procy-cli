@@ -22,7 +22,8 @@ procy login --host procy.yourcompany.com
 
 ### procy login
 
-`procy login` signs this computer in the way the web UI does: it prints a page and a code, you open the page in a
+`procy login` signs this computer in the way the web UI does: it prints a page (only one on
+`https://<the server>/`) and a code, you open the page in a
 browser (on this computer or any other, e.g. your laptop when this is a server you reached over SSH), check that it
 shows the same code and approve. A browser is opened for you when this computer has one; it is never required.
 
@@ -65,9 +66,12 @@ For each organization other than the session's own, the CLI gets a token from th
 membership and that organization's sign-in rules) and keeps it with the session until shortly before it expires.
 
 Client names are looked up across organizations: with a session and no `--org` / `PROCY_ORG`, a client that is not in
-your default organization is searched for in your other organizations. If exactly one has it, that one is used and
-named on stderr (`procy: client 'client-01' is in organization Example Labs (org-2); using it.`); if several have
-it, the command stops and names them, so pick one with `--org`.
+your default organization is searched for in your other organizations (with short-lived tokens that are not kept).
+A client found there is never used silently:
+
+- at a terminal, procy asks: `procy: 'client-01' is not in Example (org-1); use the one in Example Labs (org-2)? [y/N]`;
+- otherwise (scripts, CI) the command stops and names the organization to pass with `--org`;
+- if several organizations have it, the command stops and names them.
 
 ### API tokens and profiles (automation)
 
@@ -111,7 +115,7 @@ it must be the host you signed in to.
 
 `~/.config/procy/` (or `$XDG_CONFIG_HOME/procy/`, mode 0700):
 
-- `session.json` (0600): the server, user, session token and its expiry, the default organization, the cached
+- `session.json` (0600, changes serialized with `flock` on `.session.lock` where flock(1) exists): the server, user, session token and its expiry, the default organization, the cached
   list of your organizations and the per-organization tokens. Written by `procy login`, `procy org use` and when an
   organization token is made; deleted by `procy logout`.
 - `credentials` (yours to write, 0600): the profiles.

@@ -341,7 +341,7 @@ assert_contains "login without a host asks for one" "$ERR" "procy login --host"
 run STUB_LOGIN_SEQ=pending,slow_down,ok "$P" login --host srv.example --lifetime 7d
 assert_eq "login exits 0 after pending, slow_down, approval" 0 "$RC"
 assert_eq "login waits the interval, and 5 s longer after slow_down" "$(printf 'sleep 5\nsleep 5\nsleep 10')" "$SLEEP_LOG"
-assert_contains "login prints the verification URL" "$ERR" "https://ui.example/cli-login?code=ABCD-EFGH"
+assert_contains "login prints the verification URL" "$ERR" "https://srv.example/cli-login?code=ABCD-EFGH"
 assert_contains "login prints the code" "$ERR" "ABCD-EFGH"
 assert_contains "login reports who signed in" "$ERR" "Signed in to srv.example as alice@example.com in organization Acme (o1)."
 assert_contains "login names this computer as the client" "$CURL_BODY" '"client_name":"procy-cli on '
@@ -360,12 +360,46 @@ SESSION_SAVED="$(cat "${SESSION}")"
 jq '.token = "old-tok" | .org_tokens = {"o2": {"token": "old-o2-tok", "expires": 4070908800}}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
 run DISPLAY=:0 "$P" login --host srv.example
 for _ in 1 2 3 4 5 6 7 8 9 10; do grep -q xdg-open "${WORK}/ssh.log" && break; /bin/sleep 0.2; done
-assert_contains "login opens the browser when there is a display" "$(cat "${WORK}/ssh.log")" "xdg-open https://ui.example/cli-login?code=ABCD-EFGH"
+assert_contains "login opens the browser when there is a display" "$(cat "${WORK}/ssh.log")" "xdg-open https://srv.example/cli-login?code=ABCD-EFGH"
 assert_contains "a new login revokes the session it replaces" "$CURL_LOG" "DELETE https://srv.example/api/v1/logout -H Bearer old-tok"
 assert_contains "a new login revokes the replaced session's organization tokens" "$CURL_LOG" "DELETE https://srv.example/api/v1/logout -H Bearer old-o2-tok"
 run DISPLAY=:0 "$P" login --host srv.example --no-browser
 /bin/sleep 0.3
 assert_not_contains "login --no-browser opens no browser" "$(cat "${WORK}/ssh.log")" "xdg-open"
+
+PWNED="${WORK}/pwned"
+run STUB_EXPIRES_IN="\"a[\$(touch ${PWNED})]\"" STUB_INTERVAL="\"a[\$(touch ${PWNED}2)]\"" "$P" login --host srv.example
+assert_eq "login with non-numeric expires_in/interval from the server exits 0" 0 "$RC"
+assert_eq "server numbers are never evaluated as shell arithmetic" no "$([ -e "${PWNED}" ] || [ -e "${PWNED}2" ] && echo yes || echo no)"
+assert_eq "a non-numeric interval falls back to 5 s" "sleep 5" "$SLEEP_LOG"
+run STUB_INTERVAL=1000 STUB_EXPIRES_IN=99999 STUB_LOGIN_SEQ=slow_down,ok "$P" login --host srv.example
+assert_eq "the interval is clamped to 60 s, slow_down included" "$(printf 'sleep 60\nsleep 60')" "$SLEEP_LOG"
+assert_contains "expires_in is clamped to 30 minutes" "$ERR" "expires in 30 minutes"
+run STUB_INTERVAL=0 "$P" login --host srv.example
+assert_eq "the interval is at least 1 s" "sleep 1" "$SLEEP_LOG"
+run STUB_VERIFY_URI=https://evil.example/cli-login "$P" login --host srv.example
+assert_eq "a sign-in page on another host is refused" 1 "$RC"
+assert_contains "the refusal says why" "$ERR" "sent a sign-in page that is not on https://srv.example/"
+assert_not_contains "a refused sign-in page is not polled" "$CURL_LOG" "cli-login/token"
+run DISPLAY=:0 STUB_VERIFY_URI_COMPLETE=https://srv.example.evil.example/x "$P" login --host srv.example --no-browser
+assert_contains "a bad verification_uri_complete falls back to verification_uri" "$ERR" "    https://srv.example/cli-login"
+assert_not_contains "the bad one is not shown" "$ERR" "evil"
+run STUB_VERIFY_URI=http://localhost:8080/cli-login "$P" login --host srv.example
+assert_contains "a local development page (http://localhost) is allowed" "$ERR" "    http://localhost:8080/cli-login?code=ABCD-EFGH"
+run STUB_USER_CODE=$'AB\e]0;x\aCD-EF\e[31mGH' "$P" login --host srv.example
+assert_contains "control characters are stripped from the code" "$ERR" "the code: AB]0;xCD-EF[31mGH"
+assert_not_contains "no escape character reaches the terminal" "$ERR" $'\e'
+printf '%s\n' "${SESSION_SAVED}" >"${SESSION}"
+jq --arg x "a[\$(touch ${PWNED}3)]" '.expires = $x' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+run "${ROOT}/procy-clients.sh" --json
+assert_eq "a non-numeric session expiry counts as expired" 1 "$RC"
+assert_eq "a session expiry is never evaluated as shell arithmetic" no "$([ -e "${PWNED}3" ] && echo yes || echo no)"
+printf '%s\n' "${SESSION_SAVED}" >"${SESSION}"
+jq --arg x "a[\$(touch ${PWNED}4)]" '.org_tokens.o2 = {token: "orgtok-o2-99", expires: $x}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+run "$P" --org o2 clients --json
+assert_contains "a cached token with a non-numeric expiry is minted again" "$CURL_LOG" "MINT o2"
+assert_eq "a cached token expiry is never evaluated as shell arithmetic" no "$([ -e "${PWNED}4" ] && echo yes || echo no)"
+printf '%s\n' "${SESSION_SAVED}" >"${SESSION}"
 
 XDG="${WORK}/xdg"
 run XDG_CONFIG_HOME="${XDG}" "$P" login --host srv.example
@@ -435,23 +469,70 @@ assert_contains "procy whoami with PROCY_CREDENTIALS names them" "$OUT" "credent
 assert_contains "procy whoami with PROCY_CREDENTIALS shows its user" "$OUT" "user:         newuser"
 run "$P" org use o1
 
+echo "# concurrent commands"
+jq '.org_tokens = {}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+mkdir -p "${WORK}/par"
+for _ in 1 2 3 4 5 6; do
+    env -i PATH="${STUBS}:/usr/local/bin:/usr/bin:/bin" HOME="${WORK}/home" STUB_LOG_DIR="${WORK}/par" "$P" --org Beta clients --json >/dev/null 2>&1 &
+    env -i PATH="${STUBS}:/usr/local/bin:/usr/bin:/bin" HOME="${WORK}/home" STUB_LOG_DIR="${WORK}/par" "$P" --org Gamma clients --json >/dev/null 2>&1 &
+done
+wait
+assert_eq "concurrent commands keep each other's organization tokens (session lock)" '["o2","o3"]' "$(jq -c '.org_tokens | keys' "${SESSION}")"
+assert_eq "the session is still valid JSON with its token after concurrent writes" sess-tok "$(jq -r .token "${SESSION}")"
+
 echo "# cross-organization client lookup"
+# run_tty INPUT [VAR=value...] CMD [args...]: like run, with the command on a terminal (script(1)) and INPUT typed
+# into it. stdout and stderr both land in $OUT.
+run_tty() {
+    local input="$1"
+    shift
+    : >"${WORK}/curl.log"
+    : >"${WORK}/ssh.log"
+    local envs=()
+    while [[ "${1:-}" == *=* ]]; do envs+=("$1"); shift; done
+    local cmd
+    cmd="$(printf '%q ' "$@")"
+    OUT="$( (/bin/sleep 1; printf '%s\n' "$input") | env -i PATH="${STUBS}:/usr/local/bin:/usr/bin:/bin" HOME="${WORK}/home" \
+        STUB_LOG_DIR="${WORK}" "${envs[@]}" script -qec "${cmd}" /dev/null 2>&1 | tr -d '\r')"
+    CURL_LOG="$(cat "${WORK}/curl.log")"
+    SSH_LOG="$(cat "${WORK}/ssh.log")"
+}
+jq '.org_tokens = {}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
 run "$P" tunnel far2
-assert_eq "a client only in another organization is found" 0 "$RC"
-assert_eq "procy tunnel prints its usual output" "admin|srv.example|20001" "$OUT"
-assert_contains "the organization it was found in is reported on stderr" "$ERR" "client 'far2' is in organization Beta (o2); using it."
-assert_contains "the rest of the command runs in that organization" "$CURL_LOG" "GET https://srv.example/api/v1/clients/c1 -H Bearer orgtok-o2-"
+assert_eq "without a terminal, a client only in another organization is not used" 1 "$RC"
+assert_contains "the error names the organization and --org" "$ERR" "Client 'far2' is not in Acme (o1); it is in Beta (o2). To use it, pass --org o2"
+assert_not_contains "nothing runs on the client in the other organization" "$CURL_LOG" "clients/c1"
+assert_contains "search tokens are minted with the server's default (short) lifetime" "$CURL_LOG" "POST https://srv.example/api/v1/me/organization -H Bearer sess-tok"
+assert_not_contains "search tokens ask for no long lifetime" "$CURL_LOG" "token-lifetime"
+assert_eq "search tokens are not cached" '{}' "$(jq -c '.org_tokens' "${SESSION}")"
 assert_not_contains "no organization token is on a command line during the lookup" "$ARGV" "orgtok-"
 assert_not_contains "the session token is not on a command line during the lookup" "$ARGV" "sess-tok"
-assert_not_contains "nothing else runs with the default organization's token" "$CURL_LOG" "clients/c1 -H Bearer sess-tok"
-run "$P" ssh far2 uptime
-assert_contains "procy ssh to a client in another organization connects" "$SSH_LOG" "ssh://admin@srv.example:20001 uptime"
-assert_contains "procy ssh passes the organization note on" "$ERR" "client 'far2' is in organization Beta (o2)"
 run "${ROOT}/procy-metadata.sh" far2
-assert_eq "procy-metadata finds a client in another organization" '{"ssh-user":"admin"}' "$(jq -c . <<<"$OUT")"
+assert_eq "procy-metadata without a terminal doesn't use another organization's client" 1 "$RC"
+run "$P" ssh far2 uptime
+assert_eq "procy ssh without a terminal doesn't connect to another organization's client" "" "$SSH_LOG"
+assert_contains "procy ssh shows why" "$OUT" "To use it, pass --org o2"
+if command -v script >/dev/null 2>&1; then
+    run_tty n "$P" tunnel far2
+    assert_contains "at a terminal, procy asks before using another organization's client" "$OUT" "'far2' is not in Acme (o1); use the one in Beta (o2)? [y/N]"
+    assert_contains "answering no stops" "$OUT" "Not using 'far2' in Beta (o2)"
+    assert_not_contains "answering no runs nothing on the client" "$CURL_LOG" "clients/c1"
+    run_tty y "$P" tunnel far2
+    assert_contains "answering yes uses it" "$OUT" "admin|srv.example|20001"
+    assert_contains "the rest of the command runs in that organization" "$CURL_LOG" "GET https://srv.example/api/v1/clients/c1 -H Bearer orgtok-o2-"
+    assert_not_contains "nothing else runs with the default organization's token" "$CURL_LOG" "clients/c1 -H Bearer sess-tok"
+    assert_eq "only the chosen organization's token is cached" '["o2"]' "$(jq -c '.org_tokens | keys' "${SESSION}")"
+    exp="$(jq '.org_tokens.o2.expires' "${SESSION}")"
+    now="$(date +%s)"
+    assert_eq "the cached search token keeps its short lifetime" yes "$([ "$exp" -le $((now + 600)) ] && [ "$exp" -gt $((now + 500)) ] && echo yes || echo no)"
+    run_tty y "$P" ssh far2 uptime
+    assert_contains "procy ssh asks at a terminal (through procy-tunnel) and connects" "$SSH_LOG" "ssh://admin@srv.example:20001 uptime"
+else
+    echo "skip interactive cross-organization tests (no script(1))"
+fi
 run "$P" tunnel dup
 assert_eq "a client in several other organizations exits 1" 1 "$RC"
-assert_contains "the error names the organizations" "$ERR" "Client 'dup' is in several organizations: Beta (o2), Gamma (o3). Choose one with --org"
+assert_contains "the error names the organizations" "$ERR" "Client 'dup' is not in Acme (o1); it is in several organizations: Beta (o2), Gamma (o3). Choose one with --org"
 run "$P" --org Acme tunnel far2
 assert_eq "with --org, other organizations are not searched" 1 "$RC"
 assert_contains "with --org, the usual not-found error" "$ERR" "Unable to find exact match for client: far2"
