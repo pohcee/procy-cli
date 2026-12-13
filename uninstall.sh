@@ -30,7 +30,7 @@ main() {
     # 1. Remove symbolic links from BIN_DIR
     info "Removing script symlinks from '${BIN_DIR}'..."
     local script_path
-    for script_path in "${SRC_DIR}"/procy-*.sh "${SRC_DIR}"/rport-*.sh; do
+    for script_path in "${SRC_DIR}"/procy.sh "${SRC_DIR}"/procy-*.sh "${SRC_DIR}"/rport-*.sh; do
         if [ -f "${script_path}" ]; then
             local command_name
             command_name=$(basename "${script_path}" .sh)
@@ -89,6 +89,13 @@ main() {
     echo
     warn "Please perform the following manual steps:"
     echo "  - Remove the Procy environment variables (PROCY_HOST, PROCY_CREDENTIALS, or the legacy RPORT_HOST, RPORT_CREDENTIALS) from your shell profile."
+    local config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/procy"
+    if [ -f "${config_dir}/session.json" ]; then
+        echo "  - You are still signed in: ${config_dir}/session.json holds your session. To revoke it, run"
+        echo "    '${SRC_DIR}/procy.sh logout' (before deleting this directory), then remove ${config_dir}."
+    elif [ -f "${config_dir}/credentials" ]; then
+        echo "  - ${config_dir}/credentials holds your profiles' API tokens; remove it if you no longer need them."
+    fi
     echo "  - For all changes to take effect, start a new shell or run: source ${shell_profile:-~/.bashrc}"
     echo
 }

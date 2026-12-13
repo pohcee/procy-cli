@@ -1,0 +1,12 @@
+#!/bin/bash
+# jq pass-through for the tests: logs its command line to $STUB_LOG_DIR/jq.argv (to check no secret is passed
+# as an argument), then runs the real jq (the first one on PATH outside this directory).
+[ -n "${STUB_LOG_DIR:-}" ] && printf '%s\n' "$*" >>"${STUB_LOG_DIR}/jq.argv"
+self="$(cd "$(dirname "$0")" && pwd)"
+IFS=':' read -r -a dirs <<<"${PATH}"
+for d in "${dirs[@]}"; do
+    [ "$(cd "$d" 2>/dev/null && pwd)" == "$self" ] && continue
+    [ -x "$d/jq" ] && exec "$d/jq" "$@"
+done
+echo "jq stub: no real jq on PATH" >&2
+exit 127

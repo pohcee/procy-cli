@@ -10,16 +10,120 @@ Simply run the installer. It will check for prerequisites and guide you through 
 ./install.sh
 ```
 
-It links the `procy-*` commands into `~/.local/bin` and adds shell completion. Then set, in your shell profile:
+It links `procy` and the `procy-*` commands into `~/.local/bin` and adds shell completion (bash). Then sign in:
+
+```bash
+procy login --host procy.yourcompany.com
+```
+
+`./uninstall.sh` removes the commands and the completion again (run `procy logout` first to revoke your session).
+
+## Signing in
+
+### procy login
+
+`procy login` signs this computer in the way the web UI does: it prints a page (only one on
+`https://<the server>/`) and a code, you open the page in a
+browser (on this computer or any other, e.g. your laptop when this is a server you reached over SSH), check that it
+shows the same code and approve. A browser is opened for you when this computer has one; it is never required.
+
+```
+$ procy login --host procy.example.com
+To sign in, open this page in a browser (on this or any other device):
+
+    https://procy.example.com/cli-login?code=ABCD-EFGH
+
+and check that it shows the code: ABCD-EFGH
+
+Waiting for approval (the code expires in 10 minutes; Ctrl-C to cancel)...
+Signed in to procy.example.com as you@example.com in organization Example (org-1).
+```
+
+- `--lifetime 30d` sets how long the session lasts (default 30 days; `12h`, `90m` or seconds work too; the server
+  may cap it). `--no-browser` (or `PROCY_NO_BROWSER=1`) never opens a browser.
+- The session is approved in the organization you are signed in to in the browser. It follows that organization's
+  sign-in rules (for example Google-only sign-in) and is listed with your other sessions in the web UI, where you can
+  revoke it.
+- `procy logout` revokes the session on the server (and the organization tokens made from it) and deletes it.
+- `procy whoami` shows the server, user, organization and credentials in use.
+
+### Organizations
+
+If you belong to several organizations, one session works in all of them:
+
+```
+$ procy orgs
+  ID     NAME
+* org-1  Example
+  org-2  Example Labs
+
+$ procy org use "Example Labs"           # the default for later commands (id or name)
+$ procy --org org-1 clients              # one command in another organization
+$ PROCY_ORG=org-1 procy-ssh client-01    # the same for the procy-* commands
+```
+
+For each organization other than the session's own, the CLI gets a token from the server (the server checks your
+membership and that organization's sign-in rules) and keeps it with the session until shortly before it expires.
+
+Client names are looked up across organizations: with a session and no `--org` / `PROCY_ORG`, a client that is not in
+your default organization is searched for in your other organizations (with short-lived tokens that are not kept).
+A client found there is never used silently:
+
+- at a terminal, procy asks: `procy: 'client-01' is not in Example (org-1); use the one in Example Labs (org-2)? [y/N]`;
+- otherwise (scripts, CI) the command stops and names the organization to pass with `--org`;
+- if several organizations have it, the command stops and names them.
+
+### API tokens and profiles (automation)
+
+Scripts, CI and servers that run unattended keep using API tokens. An API token belongs to one organization.
 
 ```bash
 export PROCY_HOST=procy.yourcompany.com        # the Procy server (API at https://$PROCY_HOST/api/v1)
-export PROCY_CREDENTIALS=youruser:yourtoken    # API user and password or token
+export PROCY_CREDENTIALS=youruser:yourtoken    # API user and token (or password), sent as HTTP basic auth
+# or, for a bearer token:
+export PROCY_TOKEN=yourbearertoken
 ```
 
-`./uninstall.sh` removes the commands and the completion again.
+Or keep several as named profiles in `~/.config/procy/credentials` (make it `chmod 600`; the CLI warns otherwise):
 
-### Renamed from rport-scripts
+```ini
+[ci]
+host = procy.yourcompany.com
+credentials = ci-user:ci-api-token
+
+[lab]
+host = procy-lab.yourcompany.com
+credentials = lab-user:lab-api-token
+```
+
+and pick one with `procy --profile ci clients` or `PROCY_PROFILE=ci procy-clients`.
+
+### Which credentials are used
+
+First match wins:
+
+1. `PROCY_CREDENTIALS` (legacy `RPORT_CREDENTIALS`), with `PROCY_HOST`: HTTP basic, exactly as before.
+2. `PROCY_TOKEN`, with `PROCY_HOST`: a bearer token.
+3. `--profile NAME` / `PROCY_PROFILE`: a profile from `~/.config/procy/credentials`.
+4. The session of `procy login`, in `--org` / `PROCY_ORG` if given, else the default organization.
+
+`--org` / `PROCY_ORG` needs a session: with an API token (1-3) it is refused rather than ignored, since the token
+can only reach its own organization. `procy --host HOST` overrides `PROCY_HOST` and a profile's host; with a session
+it must be the host you signed in to.
+
+### Files
+
+`~/.config/procy/` (or `$XDG_CONFIG_HOME/procy/`, mode 0700):
+
+- `session.json` (0600, changes serialized with `flock` on `.session.lock` where flock(1) exists): the server, user, session token and its expiry, the default organization, the cached
+  list of your organizations and the per-organization tokens. Written by `procy login`, `procy org use` and when an
+  organization token is made; deleted by `procy logout`.
+- `credentials` (yours to write, 0600): the profiles.
+
+Tokens are never printed and never put on a command line (where other users could see them in the process list):
+curl reads them from a config file on a file descriptor.
+
+## Renamed from rport-scripts
 
 These scripts used to be called `rport-*` (repository `rport-scripts`). The old names keep working:
 
@@ -29,10 +133,20 @@ These scripts used to be called `rport-*` (repository `rport-scripts`). The old 
   stderr is not a terminal (scripts, CI) they print nothing extra.
 - `RPORT_HOST` and `RPORT_CREDENTIALS` are still read when `PROCY_HOST` / `PROCY_CREDENTIALS` are not set.
   `PROCY_*` wins when both are set.
+- The `rport-*` wrappers run the `procy-*` commands, so they also work with `procy login`, profiles and `PROCY_ORG`.
 
 Please move scripts and profiles to the new names; the old ones will be removed in a future major release.
 
 ## Usage
+
+### procy
+
+`procy` is one command for all of the CLI: `procy [--org ORG] [--profile NAME] [--host HOST] <command> [args]`.
+Besides `login`, `logout`, `whoami`, `orgs` and `org use`, every `procy-*` command below is a subcommand with the
+same arguments and output: `procy clients`, `procy ssh client-01`, `procy scp ...`, `procy rsync ...`,
+`procy sshfs ...`, `procy tunnel ...`, `procy status`, `procy metadata ...`. `procy help [command]` shows the help.
+The `procy-*` commands keep working on their own and use the same credentials (`PROCY_ORG` and `PROCY_PROFILE`
+select an organization or profile for them).
 
 ### procy-clients
 
@@ -150,7 +264,8 @@ $ procy-tunnel client-01 104 192.168.1.50
 npm test        # or: bash test/run.sh
 ```
 
-The tests stub `curl`, `ssh` and friends, so they need no server; they need `bash` and `jq`.
+The tests stub `curl`, `ssh`, `sleep` and friends, so they need no server; they need `bash` and `jq`. They cover
+the sign-in flow, organizations, profiles and credential precedence against a stubbed API as well.
 
 ## Contributing
 

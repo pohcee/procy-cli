@@ -1,25 +1,68 @@
 #!/bin/bash
-# curl stub for the tests: logs "<METHOD> <URL> -u <credentials>" to $STUB_LOG_DIR/curl.log and answers from fixtures.
+# curl stub for the tests: logs "<METHOD> <URL> -u <credentials>" (basic) or "<METHOD> <URL> -H Bearer <token>"
+# (bearer) to $STUB_LOG_DIR/curl.log, its own command line to curl.argv, request bodies to curl.body, and answers
+# from fixtures. Credentials are read from the -K config file, as procy_curl passes them.
 # Knobs: STUB_HTTP_CODE (default 200), STUB_CLIENT_STATE (default connected), STUB_NO_TUNNELS=1 (client has no
 # tunnels), STUB_TUNNEL_HOST (tunnel_host on tunnels; "null" for JSON null; unset to omit the field).
+# Sign-in and organizations: STUB_LOGIN_SEQ (comma list of pending|slow_down|ok|denied|expired, one per token
+# poll; default ok), STUB_VERIFY_URI / STUB_VERIFY_URI_COMPLETE / STUB_USER_CODE / STUB_EXPIRES_IN / STUB_INTERVAL
+# (the sign-in start answer; JSON values for the last two), STUB_NO_ORGS=1 (GET /me/organizations 404), STUB_MINT_DENY (org id POST /me/organization
+# refuses). Organizations: o1 "Acme" (the session token's), o2 "Beta", o3 "Gamma". Bearer "sess-tok" and any
+# other token are o1, "orgtok-<org>-<n>" are <org>. Clients by name: dev1 in o1 (and for basic auth); far2 in
+# o2 only; dup in o2 and o3.
 FIXTURES="$(dirname "$(readlink -f "$0")")/../fixtures"
-method=GET creds="" url="" want_code=0
+LOG="${STUB_LOG_DIR}"
+printf '%s\n' "$*" >>"${LOG}/curl.argv"
+method=GET creds="" bearer="" url="" want_code=0 body_in=""
+unquote() {
+    local v="$1"
+    v="${v#\"}"
+    v="${v%\"}"
+    v="${v//\\\"/\"}"
+    v="${v//\\\\/\\}"
+    printf '%s' "$v"
+}
 while [ $# -gt 0 ]; do
     case "$1" in
         -X) method="$2"; shift ;;
         -u) creds="$2"; shift ;;
         -w) want_code=1; shift ;;
+        -H) shift ;;
+        -K)
+            while IFS= read -r line; do
+                case "$line" in
+                    'user = '*) creds="$(unquote "${line#user = }")" ;;
+                    'header = '*)
+                        h="$(unquote "${line#header = }")"
+                        [[ "$h" == "Authorization: Bearer "* ]] && bearer="${h#Authorization: Bearer }"
+                        ;;
+                esac
+            done <"$2"
+            shift
+            ;;
+        --data-binary) [ "$2" == "@-" ] && body_in="$(cat)"; shift ;;
         -s) ;;
         *) url="$1" ;;
     esac
     shift
 done
-echo "${method} ${url} -u ${creds}" >>"${STUB_LOG_DIR}/curl.log"
+if [ -n "$bearer" ]; then
+    echo "${method} ${url} -H Bearer ${bearer}" >>"${LOG}/curl.log"
+else
+    echo "${method} ${url} -u ${creds}" >>"${LOG}/curl.log"
+fi
+[ -n "$body_in" ] && echo "${method} ${url} ${body_in}" >>"${LOG}/curl.body"
 
 if [ "${url}" == "https://checkip.amazonaws.com" ]; then
     echo "203.0.113.9"
     exit 0
 fi
+
+# The organization of the request's credentials.
+org=o1
+[[ "$bearer" == orgtok-* ]] && { org="${bearer#orgtok-}"; org="${org%%-*}"; }
+
+err() { body="{\"errors\":[{\"code\":\"$2\",\"title\":\"$3\",\"detail\":\"\"}]}"; STUB_HTTP_CODE=$1; }
 
 th=""
 if [ -n "${STUB_TUNNEL_HOST+x}" ]; then
@@ -28,7 +71,16 @@ fi
 path="${url#https://*/api/v1}"
 case "${method} ${path}" in
     "GET /clients"|"GET /clients?sort=name"*) body="$(cat "${FIXTURES}/clients.json")" ;;
-    "GET /clients?filter%5Bname%5D=dev1") body='{"data":[{"id":"c1","name":"dev1"}]}' ;;
+    "GET /clients?filter%5Bname%5D="*)
+        name="${path#*filter%5Bname%5D=}"
+        case "${org}:${name}" in
+            o1:dev1) body='{"data":[{"id":"c1","name":"dev1"}]}' ;;
+            o2:far2) body='{"data":[{"id":"c1","name":"far2"}]}' ;;
+            o2:dup) body='{"data":[{"id":"c1","name":"dup"}]}' ;;
+            o3:dup) body='{"data":[{"id":"c3","name":"dup"}]}' ;;
+            *) body='{"data":[]}' ;;
+        esac
+        ;;
     "GET /clients/c1")
         tunnels="[{\"id\":\"t1\",\"lport\":\"20001\",\"rport\":\"22\"${th}}]"
         [ -n "${STUB_NO_TUNNELS:-}" ] && tunnels="[]"
@@ -37,6 +89,48 @@ case "${method} ${path}" in
     "GET /vault?filter%5Bclient_id%5D=c1") body='{"data":[{"id":7,"key":"ssh-user"}]}' ;;
     "GET /vault/7") body='{"data":{"value":"admin"}}' ;;
     "GET /status") body='{"data":{"version":"0.16.1"}}' ;;
+    "POST /cli-login")
+        h="${url#https://}"; h="${h%%/*}"
+        vu="${STUB_VERIFY_URI:-https://${h}/cli-login}"
+        vc="${STUB_VERIFY_URI_COMPLETE:-${vu}?code=ABCD-EFGH}"
+        body="$(STUB_LOG_DIR='' jq -nc --arg vu "$vu" --arg vc "$vc" --arg uc "${STUB_USER_CODE:-ABCD-EFGH}" \
+            --argjson ei "${STUB_EXPIRES_IN:-600}" --argjson iv "${STUB_INTERVAL:-5}" \
+            '{data: {device_code: "dc-secret", user_code: $uc, verification_uri: $vu, verification_uri_complete: $vc, expires_in: $ei, interval: $iv}}')" ;;
+    "POST /cli-login/token")
+        n=$(($(cat "${LOG}/login.count" 2>/dev/null || echo 0) + 1))
+        echo "$n" >"${LOG}/login.count"
+        IFS=',' read -r -a seq <<<"${STUB_LOGIN_SEQ:-ok}"
+        step="${seq[$((n - 1))]:-${seq[-1]}}"
+        case "$step" in
+            pending) err 400 authorization_pending "authorization pending" ;;
+            slow_down) err 400 slow_down "slow down" ;;
+            denied) err 400 access_denied "denied" ;;
+            expired) err 400 expired_token "expired" ;;
+            ok) body='{"data":{"token":"sess-tok","username":"alice@example.com","organization":"o1","expires_at":"2099-01-01T00:00:00.123Z"}}' ;;
+        esac
+        ;;
+    "GET /me/organizations")
+        if [ -n "${STUB_NO_ORGS:-}" ]; then err 404 "" "not found"; else
+            body='{"data":[{"id":"o1","name":"Acme","current":true},{"id":"o2","name":"Beta","current":false},{"id":"o3","name":"Gamma","current":false}]}'
+        fi
+        ;;
+    "GET /me/organization") body='{"data":{"id":"o1","name":"Acme"}}' ;;
+    "POST /me/organization"|"POST /me/organization?"*)
+        target="$(STUB_LOG_DIR='' jq -r .organization <<<"$body_in")"
+        if [ -n "$creds" ]; then err 403 "" "switching organizations needs a session token"
+        elif [ "$target" == "${STUB_MINT_DENY:-}" ]; then err 403 "" "you are not a member of an active organization"
+        else
+            m=$(($(cat "${LOG}/mint.count" 2>/dev/null || echo 0) + 1))
+            echo "$m" >"${LOG}/mint.count"
+            echo "MINT ${target}" >>"${LOG}/curl.log"
+            body="{\"data\":{\"token\":\"orgtok-${target}-${m}\",\"organization\":\"${target}\"}}"
+        fi
+        ;;
+    "GET /me")
+        if [ -n "$creds" ]; then u="${creds%%:*}"; else u="alice@example.com"; fi
+        body="{\"data\":{\"username\":\"${u}\"}}" ;;
+    "DELETE /logout")
+        if [ "$bearer" == "revoked-tok" ]; then err 400 "" "token is invalid or expired"; else body=""; STUB_HTTP_CODE=204; fi ;;
     *) body='{"error":{"text":"not found"}}'; STUB_HTTP_CODE=404 ;;
 esac
 printf '%s' "${body}"

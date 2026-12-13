@@ -43,8 +43,8 @@ main() {
     command -v curl >/dev/null || fail "'curl' is required but not installed. Please install it."
 
 
-    local client_id
-    client_id=$(procy_get_client_id_by_name "${client_name}")
+    procy_resolve_client "${client_name}"
+    local client_id="${PROCY_CLIENT_ID}"
 
     local metadata_json
     metadata_json=$(procy_get_client_metadata_json "${client_id}")

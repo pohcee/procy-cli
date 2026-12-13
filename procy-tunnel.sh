@@ -86,8 +86,9 @@ main() {
 
 
     # 1. Get the client id from the name
-    local client_id
-    client_id=$(procy_get_client_id_by_name "${client_name}")
+    # (in this shell: with a session, a client found in another organization switches the credentials to it)
+    procy_resolve_client "${client_name}"
+    local client_id="${PROCY_CLIENT_ID}"
 
     # 2. Get client info and check connection state
     local client_info_json

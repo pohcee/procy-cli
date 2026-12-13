@@ -44,10 +44,15 @@ shift
 
 [ $VERBOSE -eq 1 ] && echo "[verbose] Getting tunnel for client: $clientName"
 
-if SSH_CONN=$("$PROCY_TUNNEL" "$clientName" 2>&1); then
-  :
+# procy-tunnel's stderr is kept apart from its user|host|port output: passed on when it succeeds (e.g. the
+# organization a client was found in), shown as the root cause when it fails.
+TUNNEL_ERR=$(mktemp)
+trap 'rm -f "$TUNNEL_ERR"' EXIT
+if SSH_CONN=$("$PROCY_TUNNEL" "$clientName" 2>"$TUNNEL_ERR"); then
+  [ -s "$TUNNEL_ERR" ] && cat "$TUNNEL_ERR" >&2
 else
   TUNNEL_EXIT_CODE=$?
+  SSH_CONN="${SSH_CONN}${SSH_CONN:+$'\n'}$(cat "$TUNNEL_ERR")"
   echo "Error: Failed to establish tunnel for client '$clientName'"
   if [ $VERBOSE -eq 1 ]; then
     echo "[verbose] procy-tunnel exit code: $TUNNEL_EXIT_CODE"
