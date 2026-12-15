@@ -4,6 +4,9 @@
 # from fixtures. Credentials are read from the -K config file, as procy_curl passes them.
 # Knobs: STUB_HTTP_CODE (default 200), STUB_CLIENT_STATE (default connected), STUB_NO_TUNNELS=1 (client has no
 # tunnels), STUB_TUNNEL_HOST (tunnel_host on tunnels; "null" for JSON null; unset to omit the field).
+# SSH username and credentials: unset, the server is an older one without these routes (plain text 404).
+# STUB_SSH_USERNAME (the answer's username; may be empty), STUB_CREDENTIALS (the JSON list), and STUB_ROUTE_ERR for both
+# routes: forbidden (403), no_device (the API's 404), method (405), server (500), down (no connection).
 # Sign-in and organizations: STUB_LOGIN_SEQ (comma list of pending|slow_down|ok|denied|expired, one per token
 # poll; default ok), STUB_VERIFY_URI / STUB_VERIFY_URI_COMPLETE / STUB_USER_CODE / STUB_EXPIRES_IN / STUB_INTERVAL
 # (the sign-in start answer; JSON values for the last two), STUB_NO_ORGS=1 (GET /me/organizations 404), STUB_MINT_DENY (org id POST /me/organization
@@ -88,6 +91,25 @@ case "${method} ${path}" in
     "PUT /clients/c1/tunnels?"*) body="{\"data\":{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"2222\"${th}}}" ;;
     "GET /vault?filter%5Bclient_id%5D=c1") body='{"data":[{"id":7,"key":"ssh-user"}]}' ;;
     "GET /vault/7") body='{"data":{"value":"admin"}}' ;;
+    "GET /clients/c1/ssh-username"|"GET /clients/c1/credentials")
+        case "${STUB_ROUTE_ERR:-}" in
+            forbidden) err 403 "" "current user should belong to one of these groups" ;;
+            no_device) err 404 "" "Client with id=c1 not found." ;;
+            method) body=""; STUB_HTTP_CODE=405 ;;
+            server) err 500 "" "internal failure" ;;
+            down) printf '\n000'; exit 7 ;;
+            *)
+                body="404 page not found"
+                if [[ "$path" == */ssh-username && -n "${STUB_SSH_USERNAME+x}" ]]; then
+                    body="$(STUB_LOG_DIR='' jq -nc --arg u "$STUB_SSH_USERNAME" '{data: {username: $u, source: (if $u == "" then "" else "credential" end)}}')"
+                elif [[ "$path" == */credentials && -n "${STUB_CREDENTIALS+x}" ]]; then
+                    body="{\"data\":${STUB_CREDENTIALS}}"
+                else
+                    STUB_HTTP_CODE=404
+                fi
+                ;;
+        esac
+        ;;
     "GET /status") body='{"data":{"version":"0.16.1"}}' ;;
     "POST /cli-login")
         h="${url#https://}"; h="${h%%/*}"
@@ -131,7 +153,7 @@ case "${method} ${path}" in
         body="{\"data\":{\"username\":\"${u}\"}}" ;;
     "DELETE /logout")
         if [ "$bearer" == "revoked-tok" ]; then err 400 "" "token is invalid or expired"; else body=""; STUB_HTTP_CODE=204; fi ;;
-    *) body='{"error":{"text":"not found"}}'; STUB_HTTP_CODE=404 ;;
+    *) body='404 page not found'; STUB_HTTP_CODE=404 ;;
 esac
 printf '%s' "${body}"
 [ "${want_code}" -eq 1 ] && printf '\n%s' "${STUB_HTTP_CODE:-200}"

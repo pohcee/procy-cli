@@ -95,10 +95,10 @@ main() {
     client_info_json=$(procy_api "GET" "/clients/${client_id}")
     [ "$(echo "${client_info_json}" | jq -r '.data.connection_state')" != "connected" ] && fail "Client ${client_name} is not connected."
 
-    # 3. Get the ssh-user from the vault (only needed when tunneling to the client itself)
+    # 3. Get the SSH username (only needed when tunneling to the client itself)
     local ssh_user=""
     if [ -z "${remote_host}" ]; then
-        ssh_user=$(procy_get_client_vault_value_by_key "${client_id}" "ssh-user")
+        ssh_user=$(procy_get_client_ssh_username "${client_id}" "${client_name}")
     fi
 
     # 4. Determine the tunnel target: the client itself (scheme=ssh) or a host

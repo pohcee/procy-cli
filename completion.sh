@@ -66,6 +66,12 @@ _procy_completion() {
         return 0
     fi
 
+    if [[ "$command" == "credentials" && "$cur" == -* ]]; then
+        # shellcheck disable=SC2207 # a fixed word
+        COMPREPLY=($(compgen -W "--json" -- "${cur}"))
+        return 0
+    fi
+
     local opts
     opts=$(_procy_get_clients)
     # shellcheck disable=SC2207 # client names contain no whitespace
@@ -78,7 +84,7 @@ _procy_main_completion() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]:-}"
-    local commands="login logout whoami orgs org help clients ssh scp rsync sshfs tunnel status metadata"
+    local commands="login logout whoami orgs org help clients ssh scp rsync sshfs tunnel status metadata credentials"
 
     # Find the command word, skipping the global options and their values.
     i=1
@@ -126,7 +132,7 @@ _procy_main_completion() {
             ;;
         login) COMPREPLY=($(compgen -W "--host --lifetime --no-browser" -- "$cur")) ;;
         orgs) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
-        ssh|scp|rsync|sshfs|tunnel|metadata)
+        ssh|scp|rsync|sshfs|tunnel|metadata|credentials)
             # The procy-<cmd> completion, on the words from the command on.
             local COMP_WORDS=("procy-${cmd}" "${COMP_WORDS[@]:cmd_index + 1}")
             local COMP_CWORD=$pos
@@ -139,5 +145,5 @@ _procy_main_completion() {
 complete -F _procy_main_completion procy procy.sh
 
 complete -F _procy_completion \
-    procy-ssh procy-scp procy-rsync procy-sshfs procy-tunnel procy-metadata \
+    procy-ssh procy-scp procy-rsync procy-sshfs procy-tunnel procy-metadata procy-credentials \
     rport-ssh rport-scp rport-rsync rport-sshfs rport-tunnel rport-metadata
