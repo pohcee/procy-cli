@@ -16,7 +16,7 @@ fi
 source "$UTILS_FILE"
 
 # The procy-* commands procy runs as subcommands.
-PROCY_SUBCOMMANDS=(clients ssh scp rsync sshfs tunnel status metadata credentials)
+PROCY_SUBCOMMANDS=(clients ssh rdp scp rsync sshfs tunnel status metadata credentials)
 
 usage() {
     local exit_code="${1:-0}"
@@ -35,6 +35,8 @@ Sign in:
 Commands (the procy-* commands, same arguments):
   clients            List clients.
   ssh CLIENT [cmd]   SSH to a client.
+  rdp CLIENT [port] [host]
+                     Open this computer's remote desktop program on a client.
   scp SRC DST        Copy files (CLIENT:path on one side).
   rsync [-d] SRC DST Sync files over SSH.
   sshfs CLIENT:path MOUNTPOINT

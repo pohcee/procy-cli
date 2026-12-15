@@ -102,12 +102,13 @@ main() {
     fi
 
     # 4. Determine the tunnel target: the client itself (scheme=ssh) or a host
-    # reachable through it (scheme=other), and the matching idle timeout.
+    # reachable through it (scheme=other, or rdp), and the matching idle timeout.
     local scheme="ssh"
     local remote_param="${remote_port}"
     local idle_timeout_minutes=5
     if [ -n "${remote_host}" ]; then
         scheme="other"
+        [ "${remote_port}" -eq 3389 ] && scheme="rdp" # so Procy offers to connect to it
         remote_param="${remote_host}:${remote_port}"
         idle_timeout_minutes=60
     fi
