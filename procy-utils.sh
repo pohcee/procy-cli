@@ -523,7 +523,8 @@ procy_api() {
     local method="$1"
     local endpoint="$2"
     local response
-    response=$(procy_curl "$method" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}")
+    response=$(procy_curl "$method" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}") ||
+        fail "Cannot reach ${PROCY_HOST} (curl error $?)."
     local http_code
     http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
     local body
@@ -546,9 +547,27 @@ procy_api_raw() {
     local method="$1"
     local endpoint="$2"
     local response
-    response=$(procy_curl "$method" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}")
+    response=$(procy_curl "$method" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}") ||
+        fail "Cannot reach ${PROCY_HOST} (curl error $?)."
     procy_check_fatal_status "$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     echo "$response"
+}
+
+# procy_route_missing HTTP_CODE BODY: whether the answer means that the server doesn't have the route (an older
+# server). The API's own errors, such as a 404 for an unknown client, have a JSON body with "errors"; the 404 for an
+# unknown route has not. A server with CORS settings answers 405 for it.
+procy_route_missing() {
+    case "$1" in
+        404) ! jq -e '.errors | arrays' >/dev/null 2>&1 <<<"$2" ;;
+        405) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Fail with the server's message for an unsuccessful answer of procy_api_raw.
+procy_fail_response() {
+    local endpoint="$1" http_code="$2" body="$3"
+    fail "API request failed for ${endpoint}: HTTP ${http_code} - $(procy_printable "$(procy_error_text "$body")")"
 }
 
 # Resolve an exact client name to its id in PROCY_CLIENT_ID. Call it in the script's own shell, not in $(...):
@@ -692,6 +711,31 @@ procy_get_client_vault_value_by_key() {
     [ -z "${value}" ] && fail "Client ${client_id}: Vault key '${key}' has no value."
 
     echo "${value}"
+}
+
+# procy_get_client_ssh_username CLIENT_ID CLIENT_NAME: the username for SSH to a client. The server picks it (the
+# default SSH credential, else the ssh-user vault entry). Only when the server is too old for that, or the user may not
+# ask it, the ssh-user vault entry is read here; every other failure stops the command.
+procy_get_client_ssh_username() {
+    local client_id="$1" client_name="$2"
+    local endpoint="/clients/${client_id}/ssh-username"
+    local response http_code body
+    response=$(procy_api_raw "GET" "$endpoint")
+    http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
+    body=$(sed '$ d' <<<"$response")
+    if [ "$http_code" -eq 403 ] || procy_route_missing "$http_code" "$body"; then
+        procy_get_client_vault_value_by_key "${client_id}" "ssh-user"
+        return
+    fi
+    [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]] || procy_fail_response "$endpoint" "$http_code" "$body"
+
+    local username
+    username=$(jq -r '.data.username // ""' <<<"$body" 2>/dev/null) || fail "Unexpected answer from ${PROCY_HOST} for ${endpoint}."
+    [ -z "$username" ] && fail "No SSH username is saved for client ${client_name}. Add an SSH credential to it in Procy."
+    # it becomes part of "user|host|port" and of ssh and scp arguments
+    [[ "$username" == -* || "$username" == *"|"* || "$username" =~ [[:cntrl:]] ]] &&
+        fail "Client ${client_name}: the SSH username '$(procy_printable "$username")' can't be used."
+    echo "$username"
 }
 
 # Build a JSON object of all vault key/value pairs for a client.

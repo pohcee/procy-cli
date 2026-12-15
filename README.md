@@ -144,7 +144,8 @@ Please move scripts and profiles to the new names; the old ones will be removed 
 `procy` is one command for all of the CLI: `procy [--org ORG] [--profile NAME] [--host HOST] <command> [args]`.
 Besides `login`, `logout`, `whoami`, `orgs` and `org use`, every `procy-*` command below is a subcommand with the
 same arguments and output: `procy clients`, `procy ssh client-01`, `procy scp ...`, `procy rsync ...`,
-`procy sshfs ...`, `procy tunnel ...`, `procy status`, `procy metadata ...`. `procy help [command]` shows the help.
+`procy sshfs ...`, `procy tunnel ...`, `procy status`, `procy metadata ...`, `procy credentials ...`.
+`procy help [command]` shows the help.
 The `procy-*` commands keep working on their own and use the same credentials (`PROCY_ORG` and `PROCY_PROFILE`
 select an organization or profile for them).
 
@@ -204,6 +205,10 @@ $ procy-ssh client-01
 $ procy-ssh client-01 "ls -l /tmp"
 ```
 
+The username is the one of the client's default SSH credential, or else its `ssh-user` vault entry (older servers have
+only the vault entry). `procy-scp`, `procy-rsync`, `procy-sshfs` and `procy-tunnel` use the same one. Only the username
+comes from the server: you sign in with the SSH keys on your machine, and saved passwords and keys are not used.
+
 ### procy-scp
 
 Securely copy files to/from a client connected to the Procy server.
@@ -235,6 +240,22 @@ $ procy-metadata client-01
   "ssh-pass": "secret"
 }
 ```
+
+### procy-credentials
+
+List the credentials saved for a client. It never shows a password or key.
+
+```
+$ procy-credentials client-01
+TYPE  USERNAME  SECRET       DEFAULT  LABEL
+ssh   ubuntu    private key  yes      Admin
+ssh   deploy    none         no
+rdp   CORP\jo   password     yes      Desktop
+```
+
+`SECRET` is what is saved with the username: `password`, `private key` or `none`. `DEFAULT` marks the one used for its
+type when none is chosen. `--json` prints the list as the API sends it. This needs a server with credentials; on an
+older one, the command says so.
 
 ### procy-sshfs
 

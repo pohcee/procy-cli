@@ -179,6 +179,107 @@ run "${NEW[@]}" "${ROOT}/procy-status.sh"
 assert_eq "procy-status prints .data" '{"version":"0.16.1"}' "$(jq -c . <<<"$OUT")"
 run "${OLD[@]}" "${ROOT}/rport-metadata.sh" dev1
 assert_eq "rport-metadata prints vault key/values" '{"ssh-user":"admin"}' "$(jq -c . <<<"$OUT")"
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu STUB_CREDENTIALS='[]' "${ROOT}/procy-metadata.sh" dev1
+assert_eq "procy-metadata prints the same on a server with credentials" '{"ssh-user":"admin"}' "$(jq -c . <<<"$OUT")"
+assert_not_contains "procy-metadata doesn't use the new routes" "$CURL_LOG" "/clients/c1/"
+
+echo "# SSH username"
+UNAME="GET https://new.example/api/v1/clients/c1/ssh-username -u newuser:newpass"
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "procy-tunnel uses the server's SSH username" "ubuntu|new.example|20001" "$OUT"
+assert_contains "it asks for it with GET /clients/{id}/ssh-username" "$CURL_LOG" "$UNAME"
+assert_not_contains "a server that knows the username is not asked for the vault" "$CURL_LOG" "/vault"
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu "${ROOT}/procy-ssh.sh" dev1 uptime
+assert_contains "procy-ssh signs in with it" "$SSH_LOG" "ssh://ubuntu@new.example:20001 uptime"
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu "${ROOT}/procy-scp.sh" "${WORK}/x" dev1:/tmp/
+assert_contains "procy-scp signs in with it" "$SSH_LOG" "ubuntu@new.example:/tmp/"
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu "${ROOT}/procy-rsync.sh" "${WORK}/x" dev1:/tmp/
+assert_contains "procy-rsync signs in with it" "$SSH_LOG" "ubuntu@new.example:/tmp/"
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu "${ROOT}/procy-sshfs.sh" dev1:/home "${WORK}/mnt"
+assert_contains "procy-sshfs signs in with it" "$SSH_LOG" "ubuntu@new.example:/home"
+run "${NEW[@]}" STUB_SSH_USERNAME='CORP\jo smith' "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a domain and spaces in the username are kept" 'CORP\jo smith|new.example|20001' "$OUT"
+
+run "${NEW[@]}" "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "on an older server (no such route) the username is the ssh-user vault entry" "admin|new.example|20001" "$OUT"
+assert_eq "an older server gets one request more than before" 5 "$(wc -l <"${WORK}/curl.log")"
+assert_eq "the fallback prints nothing on stderr" "" "$ERR"
+run "${NEW[@]}" STUB_ROUTE_ERR=method "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a 405 for the route means an older server too" "admin|new.example|20001" "$OUT"
+run "${NEW[@]}" STUB_ROUTE_ERR=forbidden "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a user who may not use the route falls back to ssh-user" "admin|new.example|20001" "$OUT"
+
+run "${NEW[@]}" STUB_ROUTE_ERR=no_device "${ROOT}/procy-ssh.sh" dev1 uptime
+assert_eq "an unknown device is an error, not an older server" 1 "$RC"
+assert_contains "it shows the server's message" "$OUT" "HTTP 404 - Client with id=c1 not found."
+assert_not_contains "it doesn't fall back to the vault" "$CURL_LOG" "/vault"
+assert_eq "it doesn't run ssh" "" "$SSH_LOG"
+run "${NEW[@]}" STUB_ROUTE_ERR=server "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a server error is an error" "1:" "$RC:$OUT"
+assert_contains "the server error is shown" "$ERR" "HTTP 500 - internal failure"
+assert_not_contains "a server error doesn't fall back to the vault" "$CURL_LOG" "/vault"
+run "${NEW[@]}" STUB_ROUTE_ERR=down "${ROOT}/procy-ssh.sh" dev1 uptime
+assert_eq "a network failure is an error" 1 "$RC"
+assert_contains "the network failure is shown" "$OUT" "Cannot reach new.example"
+assert_not_contains "a network failure doesn't fall back to the vault" "$CURL_LOG" "/vault"
+assert_eq "a network failure doesn't run ssh without a username" "" "$SSH_LOG"
+run "${NEW[@]}" STUB_SSH_USERNAME= "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a device without a username is an error" "1:" "$RC:$OUT"
+assert_contains "it says what to do" "$ERR" "No SSH username is saved for client dev1. Add an SSH credential"
+for u in '-oProxyCommand=x' 'a|b' $'a\nb'; do
+    run "${NEW[@]}" STUB_SSH_USERNAME="$u" "${ROOT}/procy-tunnel.sh" dev1
+    assert_eq "a username that would change the command is refused ($(printf %q "$u"))" "1:" "$RC:$OUT"
+done
+run "${NEW[@]}" STUB_SSH_USERNAME=ubuntu STUB_NO_TUNNELS=1 "${ROOT}/procy-tunnel.sh" dev1 104 192.168.1.50
+assert_not_contains "remote_host mode doesn't ask for a username" "$CURL_LOG" "ssh-username"
+
+echo "# credentials"
+CREDS='[{"id":1,"client_id":"c1","type":"ssh","username":"ubuntu","domain":"","label":"Admin","secret_kind":"private_key","default":true,"settings":{}},
+{"id":2,"client_id":"c1","type":"ssh","username":"deploy","domain":"","label":"","secret_kind":"none","default":false,"settings":{}},
+{"id":3,"client_id":"c1","type":"rdp","username":"jo","domain":"CORP","label":"Desk\u001b[31m","secret_kind":"password","default":true,"settings":{}}]'
+CREDS_TABLE="$(cat <<'EOF'
+TYPE  USERNAME  SECRET       DEFAULT  LABEL
+ssh   ubuntu    private key  yes      Admin
+ssh   deploy    none         no
+rdp   CORP\jo   password     yes      Desk[31m
+EOF
+)"
+run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "${ROOT}/procy-credentials.sh" dev1
+assert_eq "procy-credentials exits 0" 0 "$RC"
+assert_eq "procy-credentials lists them, without control characters" "$CREDS_TABLE" "$OUT"
+assert_contains "procy-credentials looks the device up by name" "$CURL_LOG" "GET https://new.example/api/v1/clients/c1/credentials -u newuser:newpass"
+assert_not_contains "procy-credentials never asks for a secret" "$CURL_LOG" "reveal"
+run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "$ROOT/procy.sh" credentials dev1 --json
+assert_eq "procy credentials --json prints the list" "$(jq -c . <<<"$CREDS")" "$(jq -c . <<<"$OUT")"
+run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "$ROOT/procy.sh" credentials --json dev1
+assert_eq "--json may come first" "$(jq -c . <<<"$CREDS")" "$(jq -c . <<<"$OUT")"
+run "${NEW[@]}" STUB_CREDENTIALS='[]' "${ROOT}/procy-credentials.sh" dev1
+assert_eq "no credentials exits 0 and prints nothing on stdout" "0:" "$RC:$OUT"
+assert_eq "no credentials says so" "No credentials are saved for client dev1." "$ERR"
+run "${NEW[@]}" STUB_CREDENTIALS='[]' "${ROOT}/procy-credentials.sh" dev1 --json
+assert_eq "no credentials with --json is an empty list" "[]" "$OUT"
+for args in dev1 "dev1 --json"; do
+    # shellcheck disable=SC2086 # two arguments
+    run "${NEW[@]}" "${ROOT}/procy-credentials.sh" $args
+    assert_eq "on an older server 'procy credentials ${args}' exits 1 without output" "1:" "$RC:$OUT"
+    assert_contains "it says the server is too old" "$ERR" "new.example does not support 'procy credentials' (it needs a newer Procy server)."
+done
+run "${NEW[@]}" STUB_ROUTE_ERR=no_device "${ROOT}/procy-credentials.sh" dev1
+assert_contains "a missing device is not an older server" "$ERR" "HTTP 404 - Client with id=c1 not found."
+run "${NEW[@]}" STUB_ROUTE_ERR=forbidden "${ROOT}/procy-credentials.sh" dev1
+assert_eq "without permission procy-credentials exits 1" 1 "$RC"
+assert_contains "without permission the server's reason is shown" "$ERR" "HTTP 403 - current user should belong"
+run "${NEW[@]}" STUB_ROUTE_ERR=down "${ROOT}/procy-credentials.sh" dev1
+assert_contains "procy-credentials shows a network failure" "$ERR" "Cannot reach new.example"
+run "${NEW[@]}" "${ROOT}/procy-credentials.sh" nosuch
+assert_contains "an unknown device name is an error" "$ERR" "Unable to find exact match for client: nosuch"
+run "${ROOT}/procy-credentials.sh"
+assert_eq "procy-credentials without a device exits 1" 1 "$RC"
+run "${ROOT}/procy-credentials.sh" dev1 --reveal
+assert_contains "an unknown option is refused" "$ERR" "Unknown option: --reveal"
+run "${ROOT}/procy.sh" help credentials
+assert_eq "procy help credentials exits 0" 0 "$RC"
+assert_contains "procy help credentials shows its help" "$OUT" "never shows a password or key"
 
 echo "# deprecation notice on a terminal"
 # script(1) gives the command a pty, so stderr is a terminal.
@@ -198,7 +299,7 @@ echo "# completion"
 comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     source "$1"
     _procy_get_clients() { printf "dev1\ndev2\nother\n"; }
-    for c in procy-ssh rport-ssh procy-tunnel rport-tunnel procy-scp rport-scp procy-metadata rport-metadata procy-rsync rport-rsync procy-sshfs rport-sshfs; do
+    for c in procy-ssh rport-ssh procy-tunnel rport-tunnel procy-scp rport-scp procy-metadata rport-metadata procy-credentials procy-rsync rport-rsync procy-sshfs rport-sshfs; do
         complete -p "$c" >/dev/null 2>&1 || echo "missing:$c"
     done
     for c in procy-ssh rport-ssh; do
@@ -206,6 +307,9 @@ comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     done
     for c in procy-scp rport-scp; do
         COMP_WORDS=("$c" "dev1:/tmp/x" "de"); COMP_CWORD=2; _procy_completion; echo "$c:${COMPREPLY[*]:-none}"
+    done
+    for w in de --; do
+        COMP_WORDS=(procy-credentials "$w"); COMP_CWORD=1; _procy_completion; echo "procy-credentials $w:${COMPREPLY[*]}"
     done
     for c in procy-sshfs rport-sshfs; do
         COMP_WORDS=("$c" "dev1:/x" "de"); COMP_CWORD=2; _procy_completion; echo "$c:${COMPREPLY[*]:-none}"
@@ -215,6 +319,8 @@ assert_not_contains "completion is registered for both names" "$comp_out" "missi
 
 assert_contains "procy-ssh completes client names" "$comp_out" "procy-ssh:dev1 dev2"
 assert_contains "rport-ssh completes client names" "$comp_out" "rport-ssh:dev1 dev2"
+assert_contains "procy-credentials completes client names" "$comp_out" "procy-credentials de:dev1 dev2"
+assert_contains "procy-credentials completes --json" "$comp_out" "procy-credentials --:--json"
 assert_contains "procy-scp stops after a remote arg" "$comp_out" "procy-scp:none"
 assert_contains "rport-scp stops after a remote arg" "$comp_out" "rport-scp:none"
 assert_contains "procy-sshfs completes only the first arg" "$comp_out" "procy-sshfs:none"
@@ -235,6 +341,8 @@ pcomp_out="$(HOME="${CHOME}" PATH="${STUBS}:/usr/bin:/bin" bash -c '
     c procy org use B
     c procy --org=Acme scp dev1:/x de
     c procy help tu
+    c procy cre
+    c procy credentials de
 ' _ "${ROOT}/completion.sh" 2>&1)"
 assert_not_contains "completion is registered for procy" "$pcomp_out" "missing:procy"
 assert_contains "procy completes commands" "$pcomp_out" "procy ss=>ssh sshfs"
@@ -244,6 +352,8 @@ assert_contains "procy --org completes organizations" "$pcomp_out" "procy --org 
 assert_contains "procy --profile completes profiles" "$pcomp_out" "procy --profile =>ci ops"
 assert_contains "procy org use completes organizations" "$pcomp_out" "procy org use B=>Beta"
 assert_contains "procy scp stops after a remote arg" "$pcomp_out" "procy --org=Acme scp dev1:/x de=>none"
+assert_contains "procy completes the credentials command" "$pcomp_out" "procy cre=>credentials"
+assert_contains "procy credentials completes client names" "$pcomp_out" "procy credentials de=>dev1 dev2"
 assert_contains "procy help completes commands" "$pcomp_out" "procy help tu=>tunnel"
 
 echo "# procy dispatcher"
@@ -258,7 +368,7 @@ run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "$P" ssh dev1 uptime
 assert_contains "procy ssh connects through the tunnel" "$SSH_LOG" "ssh://admin@node2.example:20001 uptime"
 run "$P" help
 assert_eq "procy help exits 0" 0 "$RC"
-for c in login logout whoami orgs "org use" clients ssh scp rsync sshfs tunnel status metadata; do
+for c in login logout whoami orgs "org use" clients ssh scp rsync sshfs tunnel status metadata credentials; do
     assert_contains "procy help lists ${c}" "$OUT" "  ${c}"
 done
 run "$P" help tunnel
@@ -592,6 +702,7 @@ for x in clients ssh scp rsync sshfs tunnel status metadata; do
         [ -x "${IHOME}/.local/bin/${p}-${x}" ] || missing+=" ${p}-${x}"
     done
 done
+[ -x "${IHOME}/.local/bin/procy-credentials" ] || missing+=" procy-credentials"
 [ -x "${IHOME}/.local/bin/procy" ] || missing+=" procy"
 assert_eq "install.sh installs procy, procy-* and rport-* commands" "" "${missing}"
 utils_installed=no

@@ -16,7 +16,7 @@ fi
 source "$UTILS_FILE"
 
 # The procy-* commands procy runs as subcommands.
-PROCY_SUBCOMMANDS=(clients ssh scp rsync sshfs tunnel status metadata)
+PROCY_SUBCOMMANDS=(clients ssh scp rsync sshfs tunnel status metadata credentials)
 
 usage() {
     local exit_code="${1:-0}"
@@ -43,6 +43,8 @@ Commands (the procy-* commands, same arguments):
                      Create or reuse a tunnel.
   status             Server status.
   metadata CLIENT    A client's metadata.
+  credentials CLIENT [--json]
+                     A client's saved credentials, without their secrets.
   help [COMMAND]     This help, or a command's.
 
 Options:
