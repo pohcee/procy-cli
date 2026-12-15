@@ -143,7 +143,7 @@ Please move scripts and profiles to the new names; the old ones will be removed 
 
 `procy` is one command for all of the CLI: `procy [--org ORG] [--profile NAME] [--host HOST] <command> [args]`.
 Besides `login`, `logout`, `whoami`, `orgs` and `org use`, every `procy-*` command below is a subcommand with the
-same arguments and output: `procy clients`, `procy ssh client-01`, `procy scp ...`, `procy rsync ...`,
+same arguments and output: `procy clients`, `procy ssh client-01`, `procy rdp client-01`, `procy scp ...`, `procy rsync ...`,
 `procy sshfs ...`, `procy tunnel ...`, `procy status`, `procy metadata ...`, `procy credentials ...`.
 `procy help [command]` shows the help.
 The `procy-*` commands keep working on their own and use the same credentials (`PROCY_ORG` and `PROCY_PROFILE`
@@ -208,6 +208,21 @@ $ procy-ssh client-01 "ls -l /tmp"
 The username is the one of the client's default SSH credential, or else its `ssh-user` vault entry (older servers have
 only the vault entry). `procy-scp`, `procy-rsync`, `procy-sshfs` and `procy-tunnel` use the same one. Only the username
 comes from the server: you sign in with the SSH keys on your machine, and saved passwords and keys are not used.
+
+### procy-rdp
+
+Open this computer's own remote desktop program on a client connected to the Procy server.
+
+```
+$ procy-rdp client-01
+$ procy-rdp -u 'CORP\jo' client-01
+$ procy-rdp client-01 3389 192.168.1.50   # another host on the client's network
+```
+
+It uses the first one it finds: Remote Desktop Connection (Windows, from Git Bash or WSL), FreeRDP, Remmina, KRDC,
+rdesktop, or the app for `.rdp` files on macOS (Windows App). Without any it says so and opens no tunnel. The username is
+the one of the client's default remote desktop credential, unless you give one with `-u`. The program asks for the
+password: saved passwords are not used.
 
 ### procy-scp
 

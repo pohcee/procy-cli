@@ -295,11 +295,66 @@ else
     echo "skip deprecation-notice tty tests (no script(1))"
 fi
 
+echo "# remote desktop"
+# rdp_bin PROGRAM [OS]: prints a bin dir with the curl stub, the needed system tools and only that remote desktop program.
+rdp_bin() {
+    local dir="${WORK}/rdp-$1" tool
+    mkdir -p "$dir"
+    for tool in basename bash cat dirname env grep head jq mktemp readlink sed tail tr wc; do
+        ln -sf "$(command -v "$tool")" "${dir}/${tool}"
+    done
+    ln -sf "${STUBS}/curl" "${dir}/curl"
+    printf '#!/bin/bash\necho "%s"\n' "${2:-Linux}" >"${dir}/uname"
+    chmod +x "${dir}/uname"
+    [ "$1" == none ] || ln -sf "${STUBS}/stub-cmd" "${dir}/$1"
+    echo "$dir"
+}
+RDP=("${NEW[@]}" STUB_NO_TUNNELS=1 STUB_TUNNEL_HOST=node2.example STUB_CREDENTIALS="$CREDS")
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "procy-rdp exits 0" 0 "$RC"
+assert_eq "procy-rdp runs FreeRDP with the saved username" 'xfreerdp /v:node2.example:20002 /dynamic-resolution +clipboard /u:CORP\jo' "$SSH_LOG"
+assert_contains "it opens a tunnel to port 3389 of the client" "$CURL_LOG" "tunnels?remote=127.0.0.1%3A3389&scheme=rdp&acl=203.0.113.9"
+assert_not_contains "it needs no SSH username" "$CURL_LOG" "ssh-username"
+assert_not_contains "it never asks for a secret" "$CURL_LOG" "reveal"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy.sh" rdp -u 'jo smith' dev1 3390
+assert_contains "procy rdp -u" "$SSH_LOG" "/u:jo smith"
+assert_contains "procy rdp with another port" "$CURL_LOG" "remote=127.0.0.1%3A3390"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1 3389 192.168.1.50
+assert_contains "another host behind the client" "$CURL_LOG" "remote=192.168.1.50%3A3389"
+assert_not_contains "the client's saved username isn't used for it" "$SSH_LOG" "/u:"
+run "${NEW[@]}" STUB_NO_TUNNELS=1 PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "an older server without credentials works, without a username" "0:xfreerdp /v:new.example:20002 /dynamic-resolution +clipboard" "$RC:$SSH_LOG"
+run "${RDP[@]}" PATH="$(rdp_bin remmina)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "Remmina gets an address with the username" 'remmina -c rdp://CORP%5Cjo@node2.example:20002' "$SSH_LOG"
+run "${RDP[@]}" PATH="$(rdp_bin rdesktop)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "rdesktop gets the username" 'rdesktop -u CORP\jo node2.example:20002' "$SSH_LOG"
+run "${RDP[@]}" PATH="$(rdp_bin mstsc.exe)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "Windows (WSL, Git Bash) opens mstsc" 'mstsc.exe /v:node2.example:20002' "$SSH_LOG"
+assert_contains "the username to type is shown" "$ERR" 'Sign in as: CORP\jo'
+run "${RDP[@]}" PATH="$(rdp_bin open Darwin)" "${ROOT}/procy-rdp.sh" dev1
+RDP_FILE="${SSH_LOG#open }"
+assert_contains "macOS opens a .rdp file" "$RDP_FILE" "/procy.rdp"
+assert_eq "it has the address and username" $'full address:s:node2.example:20002\nusername:s:CORP\\jo\nprompt for credentials:i:1' "$(tr -d '\r' <"$RDP_FILE")"
+rm -f "$RDP_FILE" && rmdir "$(dirname "$RDP_FILE")"
+run "${NEW[@]}" STUB_NO_TUNNELS=1 PATH="$(rdp_bin open Darwin)" "${ROOT}/procy-rdp.sh" dev1
+RDP_FILE="${SSH_LOG#open }"
+assert_eq "macOS without a username" $'0:full address:s:new.example:20002\nprompt for credentials:i:1' "$RC:$(tr -d '\r' <"$RDP_FILE")"
+rm -f "$RDP_FILE" && rmdir "$(dirname "$RDP_FILE")"
+run "${RDP[@]}" PATH="$(rdp_bin none)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "without a remote desktop program it fails" 1 "$RC"
+assert_contains "it says so" "$ERR" "No remote desktop program found"
+assert_eq "it opens no tunnel then" "" "$CURL_LOG"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" STUB_CLIENT_STATE=disconnected "${ROOT}/procy-rdp.sh" dev1
+assert_eq "an offline client starts nothing" "1:" "$RC:$SSH_LOG"
+assert_contains "it says the client is offline" "$ERR" "not connected"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" -u $'a\nb' dev1
+assert_eq "a username with control characters is refused" "1:" "$RC:$SSH_LOG"
+
 echo "# completion"
 comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     source "$1"
     _procy_get_clients() { printf "dev1\ndev2\nother\n"; }
-    for c in procy-ssh rport-ssh procy-tunnel rport-tunnel procy-scp rport-scp procy-metadata rport-metadata procy-credentials procy-rsync rport-rsync procy-sshfs rport-sshfs; do
+    for c in procy-ssh rport-ssh procy-rdp procy-tunnel rport-tunnel procy-scp rport-scp procy-metadata rport-metadata procy-credentials procy-rsync rport-rsync procy-sshfs rport-sshfs; do
         complete -p "$c" >/dev/null 2>&1 || echo "missing:$c"
     done
     for c in procy-ssh rport-ssh; do
@@ -368,7 +423,7 @@ run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "$P" ssh dev1 uptime
 assert_contains "procy ssh connects through the tunnel" "$SSH_LOG" "ssh://admin@node2.example:20001 uptime"
 run "$P" help
 assert_eq "procy help exits 0" 0 "$RC"
-for c in login logout whoami orgs "org use" clients ssh scp rsync sshfs tunnel status metadata credentials; do
+for c in login logout whoami orgs "org use" clients ssh rdp scp rsync sshfs tunnel status metadata credentials; do
     assert_contains "procy help lists ${c}" "$OUT" "  ${c}"
 done
 run "$P" help tunnel
@@ -703,6 +758,7 @@ for x in clients ssh scp rsync sshfs tunnel status metadata; do
     done
 done
 [ -x "${IHOME}/.local/bin/procy-credentials" ] || missing+=" procy-credentials"
+[ -x "${IHOME}/.local/bin/procy-rdp" ] || missing+=" procy-rdp"
 [ -x "${IHOME}/.local/bin/procy" ] || missing+=" procy"
 assert_eq "install.sh installs procy, procy-* and rport-* commands" "" "${missing}"
 utils_installed=no
