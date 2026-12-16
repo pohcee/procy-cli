@@ -2,10 +2,13 @@ package winfsp
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var isDriveOrRootPathRegex = regexp.MustCompile(`^[a-zA-Z]\:\\?$`)
@@ -32,4 +35,19 @@ func Mountpoint(typed string) (string, error) {
 		return "", errors.New(letter + ": is in use already, choose another letter")
 	}
 	return letter + ":", nil
+}
+
+// Installed tells whether WinFsp is there.
+func Installed() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\WinFsp`, registry.QUERY_VALUE|registry.WOW64_32KEY)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = k.Close() }()
+	dir, _, err := k.GetStringValue("InstallDir")
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, "bin"))
+	return err == nil
 }

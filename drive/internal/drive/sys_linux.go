@@ -1,0 +1,150 @@
+package drive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/pohcee/procy-cli/drive/internal/rclone/fuse"
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
+)
+
+const foldLookup = false
+
+func dataDir() (string, error) {
+	if dir := os.Getenv("XDG_DATA_HOME"); filepath.IsAbs(dir) {
+		return filepath.Join(dir, "procy", "drives"), nil
+	}
+	home, err := os.UserHomeDir()
+	return filepath.Join(home, ".local", "share", "procy", "drives"), err
+}
+
+func socketPath(dir string) string {
+	path := filepath.Join(dir, "sock")
+	if len(path) < 100 {
+		return path
+	}
+	// The name of a socket must be short, so it is told through the open folder.
+	f, err := os.Open(dir) //nolint:gosec // G304: our own folder
+	if err != nil {
+		return path
+	}
+	time.AfterFunc(time.Minute, func() { _ = f.Close() })
+	return fmt.Sprintf("/proc/self/fd/%d/sock", f.Fd())
+}
+
+func listen(dir string) (net.Listener, error) {
+	_ = os.Remove(filepath.Join(dir, "sock"))
+	old := syscall.Umask(0o177)
+	defer syscall.Umask(old)
+	return net.Listen("unix", socketPath(dir))
+}
+
+// Prepare checks where a drive is to be mounted, and returns the path in full. made tells that the folder is new.
+func Prepare(to string) (path string, made bool, _ error) {
+	if to == "" {
+		return "", false, errors.New("where to? Add a folder, as in: procy mount web-01:/var/www ~/www")
+	}
+	path, err := filepath.Abs(to)
+	if err != nil {
+		return "", false, err
+	}
+	if _, err := os.Stat(path); errors.Is(err, syscall.ENOTCONN) {
+		forceUnmount(path) // of a program that crashed
+	}
+	entries, err := os.ReadDir(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return path, true, os.MkdirAll(path, 0o700)
+	case err != nil:
+		return "", false, err
+	case isMount(path):
+		return "", false, fmt.Errorf("something is mounted at %s already", path)
+	case len(entries) > 0:
+		return "", false, fmt.Errorf("%s isn't empty; choose a folder that is new or empty", path)
+	}
+	return path, false, nil
+}
+
+func isMount(path string) bool {
+	a, err1 := os.Stat(path)
+	b, err2 := os.Stat(filepath.Dir(path))
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	x, ok1 := a.Sys().(*syscall.Stat_t)
+	y, ok2 := b.Sys().(*syscall.Stat_t)
+	return ok1 && ok2 && x.Dev != y.Dev
+}
+
+// CheckSystem tells what is missing to mount drives.
+func CheckSystem() error {
+	if _, err := exec.LookPath("fusermount3"); err != nil {
+		return fuse.ErrNoFuse
+	}
+	if f, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0); err == nil {
+		_ = f.Close()
+	} else if errors.Is(err, os.ErrNotExist) {
+		return errors.New("this system has no FUSE (/dev/fuse), as in many containers, so nothing can be mounted here")
+	}
+	return nil
+}
+
+func mount(v *vfs.VFS, s *Spec, readOnly bool) (gone <-chan error, unmount func() error, _ error) {
+	if _, err := os.Stat(s.Mount); err != nil {
+		if _, _, err := Prepare(s.Mount); err != nil {
+			return nil, nil, err
+		}
+	}
+	gone, unmount, err := fuse.Mount(v, s.Mount, fuse.Options{Name: "procy:" + s.Source, ReadOnly: readOnly})
+	if err != nil {
+		return nil, nil, fmt.Errorf("can't mount at %s: %w", s.Mount, err)
+	}
+	return gone, unmount, nil
+}
+
+func forceUnmount(path string) {
+	_ = exec.Command("fusermount3", "-u", "-z", "--", path).Run() //nolint:gosec // G204: no shell
+}
+
+// background makes a command outlive the one that starts it.
+func background(cmd *exec.Cmd) {
+	cmd.Dir = "/"
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+}
+
+func startBackground(cmd *exec.Cmd) error { return cmd.Start() }
+
+func notify(text string) {
+	if os.Getenv("DISPLAY")+os.Getenv("WAYLAND_DISPLAY")+os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		return
+	}
+	path, err := exec.LookPath("notify-send")
+	if err != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = exec.CommandContext(ctx, path, "--app-name=Procy", "--", "Procy", strings.ReplaceAll(text, "<", "‹")).Run() //nolint:gosec // G204: no shell
+	}()
+}
+
+// SamePlace tells whether two places to mount at are one.
+func SamePlace(a, b string) bool { return a == b }
+
+// Place returns what a person typed as a place to mount at, as Spec has it.
+func Place(typed string) string {
+	path, err := filepath.Abs(typed)
+	if err != nil {
+		return typed
+	}
+	return path
+}

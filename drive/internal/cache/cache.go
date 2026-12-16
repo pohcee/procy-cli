@@ -47,11 +47,11 @@ const (
 
 // Notice is something that a person has to know.
 type Notice struct {
-	Kind string `json:"kind"`
-	Path string `json:"path"`
-	Copy string `json:"copy,omitempty"`
-	Err  string `json:"err,omitempty"`
-	At   time.Time
+	Kind string    `json:"kind"`
+	Path string    `json:"path"`
+	Copy string    `json:"copy,omitempty"`
+	Err  string    `json:"err,omitempty"`
+	At   time.Time `json:"at"`
 }
 
 // Options of New.
@@ -156,6 +156,17 @@ func New(r Remote, o Options) (*Cache, error) {
 	c.work.Go(c.report)
 	c.work.Go(c.keepTidy)
 	return c, nil
+}
+
+// Left returns how many files in a folder of a cache, which no program uses now, aren't saved.
+func Left(dir string) (n int) {
+	names, _ := filepath.Glob(filepath.Join(dir, "files", "*"+infoSuffix))
+	for _, name := range names {
+		if i, err := readInfo(name); err != nil || i.Dirty {
+			n++
+		}
+	}
+	return n
 }
 
 // marker is there while a cache is open. If New finds it, the program or the computer crashed.

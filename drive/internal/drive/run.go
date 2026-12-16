@@ -1,0 +1,474 @@
+package drive
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/pohcee/procy-cli/drive/internal/api"
+	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/cache"
+	"github.com/pohcee/procy-cli/drive/internal/remote"
+	"github.com/pohcee/procy-cli/drive/internal/secret"
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
+)
+
+// RunOptions are for Run.
+type RunOptions struct {
+	// Attended: a command is about to attach, and the program ends if the drive can't be mounted at once. Else it tries on,
+	// and waits for a person if it needs one.
+	Attended bool
+	Secret   string // from the environment of the command
+	App      string
+	Log      io.Writer
+	Quick    bool // for tests
+}
+
+// ErrMounted says that another program runs the drive already.
+var ErrMounted = errors.New("the drive is mounted already")
+
+var errUnmounted = errors.New("the drive was unmounted before it was connected")
+
+// Keeping files on this computer.
+const (
+	cacheMax  = 10 << 30
+	cacheFree = 1 << 30
+	cacheAge  = 7 * 24 * time.Hour
+)
+
+var mountFS = mount // for tests
+
+type mounted struct {
+	spec   *Spec
+	dir    string
+	o      RunOptions
+	log    *slog.Logger
+	client *remote.Client
+
+	mu      sync.Mutex
+	v       *vfs.VFS
+	info    remote.Info
+	isOn    bool // it is mounted
+	failed  error
+	changed chan struct{}
+	asker   chan *relay // the first command that attaches
+	wantEnd chan *ending
+}
+
+type ending struct {
+	now  bool
+	tell func(*Status)
+	ctx  context.Context // of the command that asked
+	done chan error
+}
+
+// Run mounts a drive and serves it until it is unmounted or ctx ends.
+func Run(ctx context.Context, key string, o RunOptions) error {
+	spec, err := Load(key)
+	if err != nil {
+		return err
+	}
+	dir, err := Dir(key)
+	if err != nil {
+		return err
+	}
+	unlock, err := secret.Lock(filepath.Join(dir, "lock"), false)
+	if err != nil {
+		return err
+	}
+	if unlock == nil {
+		return ErrMounted
+	}
+	defer unlock()
+	spec.Auth.Secret = o.Secret
+	m := &mounted{
+		spec: spec, dir: dir, o: o, log: slog.New(slog.NewTextHandler(o.Log, nil)),
+		changed: make(chan struct{}), asker: make(chan *relay, 1), wantEnd: make(chan *ending),
+	}
+	l, err := listen(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = l.Close() }()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go m.accept(ctx, l)
+
+	if err = m.run(ctx); errors.Is(err, errUnmounted) {
+		return nil
+	}
+	if err != nil {
+		m.log.Error("the drive ends", "err", err)
+		m.set(func() { m.failed = err })
+		time.Sleep(200 * time.Millisecond) // for the command to hear it
+	}
+	return err
+}
+
+func (m *mounted) set(do func()) {
+	m.mu.Lock()
+	do()
+	close(m.changed)
+	m.changed = make(chan struct{})
+	m.mu.Unlock()
+}
+
+func (m *mounted) run(ctx context.Context) error {
+	var first remote.Asker
+	if m.o.Attended {
+		select {
+		case r := <-m.asker:
+			first = r
+		case <-time.After(30 * time.Second):
+			return errors.New("nobody waits for the drive")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	t := m.spec.Target
+	t.ClientID, t.App = m.spec.DeviceID, m.o.App
+	t.MountedAs = m.spec.Mount
+	o := remote.Options{
+		URL: api.Socket(m.spec.Auth.Host), Target: t, Header: m.header, Asker: first, Log: m.log,
+	}
+	if m.o.Quick {
+		o = o.Quick()
+	}
+	client := remote.New(o)
+	m.mu.Lock()
+	m.client = client
+	m.mu.Unlock()
+	clientCtx, stopClient := context.WithCancel(context.WithoutCancel(ctx))
+	over := make(chan struct{})
+	go func() { client.Run(clientCtx); close(over) }()
+	defer func() { stopClient(); <-over }()
+	go m.watchSignIn(clientCtx)
+
+	info, err := m.firstConnection(ctx)
+	if err != nil {
+		return err
+	}
+	return m.serve(ctx, info)
+}
+
+func (m *mounted) header(ctx context.Context) (http.Header, error) {
+	h, err := m.spec.Auth.Header(ctx)
+	if errors.Is(err, auth.ErrSignedOut) {
+		return nil, &remote.ConnectError{Code: remote.CodeUnauthorized, Message: "Your session is over. Run: procy login", Stop: true}
+	}
+	return h, err
+}
+
+// firstConnection waits until the drive can be mounted.
+func (m *mounted) firstConnection(ctx context.Context) (*remote.Info, error) {
+	for {
+		s, changed := m.client.State()
+		if s.Phase == remote.Connected {
+			return &s.Info, nil
+		}
+		var refused *remote.ConnectError
+		if m.o.Attended && (s.Phase == remote.Waiting || s.Phase == remote.Stopped) && s.Err != nil {
+			if errors.As(s.Err, &refused) && refused.Code == remote.CodeUnauthorized && m.spec.Auth.Refused() {
+				m.client.Retry(nil) // with a new token
+			} else {
+				return nil, m.words(s.Err)
+			}
+		}
+		select {
+		case <-changed:
+		case e := <-m.wantEnd:
+			e.done <- nil
+			return nil, errUnmounted
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
+// words returns an error as a person should read it.
+func (m *mounted) words(err error) error {
+	var refused *remote.ConnectError
+	if errors.As(err, &refused) && refused.Code == remote.CodeUnauthorized {
+		return m.spec.Auth.Why()
+	}
+	return err
+}
+
+// watchSignIn connects again after a new procy login.
+func (m *mounted) watchSignIn(ctx context.Context) {
+	for {
+		s, changed := m.client.State()
+		var refused *remote.ConnectError
+		if s.Phase != remote.Stopped || !errors.As(s.Err, &refused) || refused.Code != remote.CodeUnauthorized {
+			select {
+			case <-changed:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		was := auth.SessionTime()
+		again := m.spec.Auth.Refused()
+		for !again {
+			select {
+			case <-changed:
+				again = true
+			case <-time.After(10 * time.Second):
+				again = !auth.SessionTime().Equal(was)
+			case <-ctx.Done():
+				return
+			}
+		}
+		m.client.Retry(nil)
+		select {
+		case <-changed:
+		case <-time.After(time.Second):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
+	step := 100 * time.Nanosecond
+	if m.spec.Target.Kind == remote.KindSFTP {
+		step = time.Second // it has no finer ones
+	}
+	computer, _ := os.Hostname()
+	readOnly := info.ReadOnly || m.spec.Target.ReadOnly
+	o := vfs.Options{
+		Cache: cache.Options{
+			Dir: filepath.Join(m.dir, "cache"), Computer: computer, FoldCase: !info.CaseSensitive, TimeStep: step,
+			SaveAfter: time.Second, MaxAge: cacheAge, MaxSize: cacheMax, MinFree: cacheFree,
+			Unsaved: m.client.SetUnsaved, Notice: m.notice,
+		},
+		FoldLookup: foldLookup, WindowsNames: m.spec.Target.Kind == remote.KindSMB, ReadOnly: readOnly, Log: m.log,
+	}
+	if m.o.Quick {
+		o.Cache.SaveAfter = 20 * time.Millisecond
+	}
+	v, err := vfs.New(m.client, o)
+	if err != nil {
+		return fmt.Errorf("the folder for unsaved files can't be used: %w", err)
+	}
+	defer v.Close()
+	gone, unmount, err := mountFS(v, m.spec, readOnly)
+	if err != nil {
+		return err
+	}
+	m.log.Info("mounted", "at", m.spec.Mount)
+	m.set(func() { m.v, m.info, m.isOn = v, *info, true })
+	defer m.cleanUp()
+	for {
+		select {
+		case err := <-gone: // with the tools of the system
+			m.log.Info("unmounted", "err", err)
+			m.set(func() { m.isOn = false })
+			m.lastSaves(ctx, 10*time.Minute)
+			return nil
+		case e := <-m.wantEnd:
+			err := m.end(e, unmount)
+			if err == nil {
+				e.done <- nil
+				return nil
+			}
+			e.done <- err
+		case <-ctx.Done():
+			m.lastSaves(context.Background(), 5*time.Second)
+			if err := unmount(); err != nil {
+				m.log.Warn("unmount", "err", err)
+				forceUnmount(m.spec.Mount)
+			}
+			m.set(func() { m.isOn = false })
+			return nil
+		}
+	}
+}
+
+func (m *mounted) cleanUp() {
+	if m.spec.Made {
+		_ = os.Remove(m.spec.Mount) // only if it is empty
+	}
+}
+
+func (m *mounted) lastSaves(ctx context.Context, wait time.Duration) {
+	ctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	_ = m.v.Cache().Flush(ctx)
+}
+
+func (m *mounted) end(e *ending, unmount func() error) error {
+	flush := func() error {
+		if e.now {
+			return nil
+		}
+		ctx, cancel := context.WithCancel(e.ctx)
+		defer cancel()
+		go func() {
+			for {
+				select {
+				case <-time.After(700 * time.Millisecond):
+					e.tell(m.status())
+				case <-ctx.Done():
+					return
+				}
+			}
+		}()
+		return m.v.Cache().Flush(ctx)
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if err := unmount(); err != nil {
+		m.log.Warn("unmount", "err", err)
+		return errors.New("a program still uses the drive. Close it, and what it has open there, and try again")
+	}
+	m.set(func() { m.isOn = false })
+	_ = flush() // what was written in the meantime
+	return nil
+}
+
+func (m *mounted) notice(n cache.Notice) {
+	m.log.Warn("notice", "kind", n.Kind)
+	addNotice(m.dir, n)
+	notify(Explain(n))
+}
+
+func (m *mounted) status() *Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := &Status{State: remote.Connecting, PID: os.Getpid(), Mounted: m.isOn}
+	if m.client != nil {
+		s, _ := m.client.State()
+		st.State = s.Phase
+		st.ReadOnly, st.Encrypted = s.Info.ReadOnly, s.Info.Encrypted
+		if s.Err != nil && s.Phase != remote.Connected {
+			st.Error = m.words(s.Err).Error()
+		}
+	}
+	if m.v != nil {
+		st.UnsavedFiles, st.UnsavedBytes = m.v.Cache().Unsaved()
+		st.Pending = m.v.Cache().Pending()
+		st.Pending = st.Pending[:min(len(st.Pending), 10)]
+	}
+	return st
+}
+
+func (m *mounted) accept(ctx context.Context, l net.Listener) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go m.talk(ctx, newLine(c))
+	}
+}
+
+func (m *mounted) talk(ctx context.Context, l *line) {
+	defer func() { _ = l.c.Close() }()
+	_ = l.c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var r request
+	if l.dec.Decode(&r) != nil {
+		return
+	}
+	_ = l.c.SetReadDeadline(time.Time{})
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	switch r.Ask {
+	case askStatus:
+		_ = l.send(message{Type: typeStatus, Status: m.status()})
+	case askAttach:
+		m.attach(ctx, l)
+	case askUnmount:
+		go func() { // it sends nothing more, so this only notices when it goes
+			var none message
+			_ = l.dec.Decode(&none)
+			cancel()
+		}()
+		e := &ending{now: r.Now, ctx: ctx, done: make(chan error, 1), tell: func(s *Status) {
+			_ = l.send(message{Type: typeStatus, Status: s})
+		}}
+		select {
+		case m.wantEnd <- e:
+		case <-ctx.Done():
+			return
+		}
+		if err := <-e.done; err != nil {
+			_ = l.send(message{Type: typeFailed, Text: err.Error()})
+			return
+		}
+		_ = l.send(message{Type: typeDone})
+	}
+}
+
+// attach lets a command answer questions until the drive is mounted and connected.
+func (m *mounted) attach(ctx context.Context, l *line) {
+	r := &relay{l: l, in: make(chan *message), end: make(chan struct{})}
+	go func() {
+		defer close(r.end)
+		for {
+			a := &message{}
+			if l.dec.Decode(a) != nil {
+				return
+			}
+			select {
+			case r.in <- a:
+			case <-time.After(time.Second): // nobody asked
+			}
+		}
+	}()
+	m.mu.Lock()
+	client := m.client
+	m.mu.Unlock()
+	if client == nil {
+		select {
+		case m.asker <- r:
+		default:
+		}
+	} else if s, _ := client.State(); s.Phase != remote.Connected {
+		client.Retry(r)
+	}
+	tried := client == nil
+	for {
+		m.mu.Lock()
+		changed, on, failed := m.changed, m.isOn, m.failed
+		client = m.client
+		m.mu.Unlock()
+		if failed != nil {
+			_ = l.send(message{Type: typeFailed, Text: failed.Error()})
+			return
+		}
+		var state <-chan struct{}
+		if client != nil {
+			s, c := client.State()
+			state = c
+			switch {
+			case s.Phase == remote.Connected && on:
+				_ = l.send(message{Type: typeDone})
+				return
+			case s.Phase == remote.Connecting:
+				tried = true
+			case on && tried && s.Err != nil: // of a drive that is there, so it goes on trying
+				_ = l.send(message{Type: typeFailed, Text: m.words(s.Err).Error()})
+				return
+			}
+		}
+		select {
+		case <-changed:
+		case <-state:
+			tried = true
+		case <-r.end:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
