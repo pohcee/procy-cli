@@ -300,17 +300,39 @@ $ procy unmount ~/www
 - Write `--` before a device whose name begins with `-`: `procy mount -- -web:/var/www ~/www`.
 
 What you save is kept on this computer until the device has it, also if the connection breaks or the computer stops.
-`procy unmount` waits for that; `--now` doesn't, and then the files are saved when you map the drive again. If somebody
-else changed a file since you opened it, nothing is overwritten: both versions are kept, and `procy mounts` lists it.
+`procy unmount` waits for that; `--now` doesn't, and then the files are saved when you map the drive again. If the drive
+needs you, or can't save for some minutes, a message on the screen says so.
+
+If somebody else changed a file after a program here read it, and that program saves it, nothing is overwritten: what you
+saved goes to a copy beside it, such as `plan (conflict, office-pc, 2026-12-16 10.30).txt`, and `procy mounts` lists it.
+So do your next saves, until you rename or delete the copy. A program that has read the newest version replaces it as
+usual. Some things Procy can't know:
+
+- whether a program that has read the newer file, for example to look for changes, then saves what is still an older text;
+- which version a file is based on that was made elsewhere and is then copied over the one in the drive, if no program
+  here has read an older one;
+- on Windows, which program saves if another one has opened the file for it. Then a copy may be made that isn't needed.
+
+Deleting a file deletes it on the device, also if somebody has changed it since you saw it. Which versions were read is
+noted, with the names of the files, in the folder of the drive (see below) until `procy unmount --forget`. The contents
+of files that are only read are deleted when the drive is unmapped, and at `procy logout`.
+
+A drive keeps unsaved files for each account that it was signed in to the device with, and never saves them as another.
 
 `procy mount` needs FUSE 3 (the package `fuse3`) and a server with drives. The first time, it downloads the program
 `procy-drive` (8 MB, Linux on amd64 or arm64) from the release of this version to `~/.local/share/procy/bin` and checks
 it against the release's checksums. Its source is in [drive/](drive). Files not saved yet, and copies of others, are in
-`~/.local/share/procy/drives`, readable only by you.
+`~/.local/share/procy/drives`, readable only by you. `~/.local/share/procy/bin/procy-drive licenses` shows the licenses
+of what it contains.
 
 On Windows, `procy.exe` maps drives to letters, as in `procy mount web-01:/var/www P:`, and needs no Bash. It has the
-commands `mount`, `unmount`, `mounts`, `login`, `logout` and `whoami`. `drive/install.ps1` installs it with the driver
-[WinFsp](https://winfsp.dev) 2.2, for which Windows asks for an administrator.
+commands `mount`, `unmount`, `mounts`, `login`, `logout`, `whoami` and `licenses`. `drive/install.ps1` installs it with
+the driver [WinFsp](https://winfsp.dev) 2.2, for which Windows asks for an administrator. Map drives from a normal prompt:
+Windows shows those of an elevated one ("Run as administrator") only to elevated programs, not to Explorer. With
+`--at-login`, a console window may appear for a moment at the sign-in.
+
+Drives on Windows use WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos:
+<https://github.com/winfsp/winfsp>
 
 ### procy-tunnel
 
@@ -364,4 +386,5 @@ Pull requests are welcome. Please open an issue first to discuss what you would 
 
 ## License
 
-Apache-2.0. `drive/internal/rclone` has parts of [rclone](https://rclone.org), under the MIT license.
+Apache-2.0. `drive/internal/rclone` has parts of [rclone](https://rclone.org), under the MIT license. What else the
+programs for drives contain is in [third-party.txt](drive/internal/licenses/third-party.txt).
