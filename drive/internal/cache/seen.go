@@ -514,7 +514,7 @@ func (c *Cache) Same(name string, was, e *remote.Entry) {
 	defer it.mu.Unlock()
 	c.mu.Unlock()
 	if it.info.From.is(was) {
-		it.info.From, it.info.ModTime = v, e.MTime
+		it.info.From, it.info.ModTime, it.savedAt = v, e.MTime, c.next()
 	}
 	for _, p := range []**Version{&it.info.Base, &it.info.Over} {
 		if it.info.Dirty && (*p).is(was) {

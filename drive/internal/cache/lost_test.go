@@ -2,11 +2,17 @@ package cache
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 )
 
 func (w *world) notes() string {
@@ -189,5 +195,283 @@ func TestFailedChangeLeavesTheSave(t *testing.T) {
 		if time.Now().After(limit) {
 			t.Fatalf("%+v", w.c.Pending())
 		}
+	}
+}
+
+// on tells whether some file on the device contains this.
+func (w *world) on(data string) bool {
+	for _, name := range w.s.Storage.Names() {
+		if d, _ := w.s.Storage.Read(name); strings.Contains(d, data) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *world) until(what string, ok func() bool) {
+	w.t.Helper()
+	for limit := time.Now().Add(10 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(limit) {
+			w.t.Fatal("never: " + what)
+		}
+	}
+}
+
+// conflict has the program writer save "ours 1" to a conflict copy, and returns its name.
+func (w *world) conflict() string {
+	w.t.Helper()
+	w.change("v1")
+	w.as("writer", func() { w.read("doc") })
+	w.change("theirs")
+	w.as("writer", func() { w.write("doc", "ours 1") })
+	w.settle()
+	w.device(map[string]string{"doc": "theirs", "doc (conflict": "ours 1"})
+	return w.told()[0].Copy
+}
+
+// A program has the conflict copy open to work on it. The next save of the other one must not take its file away.
+func TestOpenCopyIsSpared(t *testing.T) {
+	w := newWorld(t, nil)
+	copied := w.conflict()
+	w.by = "editor"
+	h := w.open(copied, true)
+	w.readAll(h)
+	w.as("writer", func() { w.write("doc", "ours 2") })
+	w.settle()
+	w.put(h, 0, "EDITED BY HAND")
+	must(t, h.Sync())
+	h.Close()
+	w.settle()
+	if got, _ := w.s.Storage.Read(copied); got != "EDITED BY HAND" || !w.on("ours 2") || !w.on("theirs") {
+		t.Fatal(w.s.Storage.Names())
+	}
+	if n := w.told(); len(n) != 2 || n[1].Kind != NoticeConflict || n[1].Copy == copied {
+		t.Fatalf("%+v", n)
+	}
+}
+
+// The same with changes that aren't saved yet, and the other program keeps its file open.
+func TestOneCopyForEachOfTwoWriters(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
+	copied := w.conflict()
+	w.by = "editor"
+	e := w.open(copied, true)
+	w.put(e, 0, "EDITED")
+	w.by = "writer"
+	h := w.open("doc", true)
+	must(t, h.Truncate(t.Context(), 0))
+	w.put(h, 0, "ours 2")
+	h.it.mu.Lock()
+	h.it.queue(0) // as after IdleAfter
+	h.it.mu.Unlock()
+	w.until("saved", func() bool { return w.on("ours 2") && !h.it.changed() })
+	w.put(h, 0, "ours 3, long work")
+	must(t, h.Sync())
+	h.Close()
+	e.Close()
+	w.settle()
+	if !w.on("ours 3, long work") || !w.on("EDITED") || !w.on("theirs") {
+		t.Fatal(w.s.Storage.Names())
+	}
+}
+
+// Nobody can tell whether a file that was found after a crash is whole. So it doesn't replace the copy either.
+func TestHalfFileSparesTheCopy(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
+	w.conflict()
+	w.by = "writer"
+	h := w.open("doc", true)
+	must(t, h.Truncate(t.Context(), 0))
+	w.put(h, 0, "ha")
+	w.crash()
+	w.settle()
+	w.device(map[string]string{"doc": "theirs", "doc (conflict": "ours 1", "doc (recovered": "ha"})
+	if n := w.told(); len(n) != 2 || n[1].Kind != NoticeRecovered {
+		t.Fatalf("%+v", n)
+	}
+}
+
+// The notes can't be written, so the file still counts as open while it is saved. The save arrives without an answer.
+func TestChangeAfterASaveWithoutNotes(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.SaveAfter = 100 * time.Millisecond; o.IdleAfter = time.Hour })
+	h := w.open("doc", true)
+	w.put(h, 0, "first")
+	n := w.notes()
+	must(t, os.Mkdir(n+".next", 0o700))
+	again := w.noNotes(n)
+	hit := w.s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
+	h.Close()
+	<-hit
+	h, err := w.c.Open("doc", nil, true, "")
+	must(t, err)
+	w.put(h, 0, "SECOND, longer")
+	again()
+	must(t, os.Remove(n+".next"))
+	must(t, h.Sync())
+	h.Close()
+	w.settle()
+	w.device(map[string]string{"doc": "SECOND, longer"})
+	if n := w.told(); len(n) != 0 {
+		t.Fatalf("%+v", n)
+	}
+}
+
+// A file is copied here twice with its time, and the first copy gets another name before its save is confirmed.
+func TestCleanUpSparesTheNextCopy(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.Storage.Precision = time.Second
+	paste := func() {
+		h, err := w.c.Open("photo.jpg", nil, true, "")
+		must(t, err)
+		w.put(h, 0, "pixels")
+		h.SetTime(1700000000e9)
+		h.Close()
+	}
+	hit := w.s.Once(fakeserver.Received, "put", fakeserver.ErrCut)
+	paste()
+	<-hit
+	release := w.c.Hold("photo.jpg")
+	w.c.Rename("photo.jpg", "photo-1.jpg", Renamed{})
+	paste()
+	w.until("saved", func() bool { return w.on("pixels") })
+	release()
+	w.settle()
+	w.device(map[string]string{"photo.jpg": "pixels", "photo-1.jpg": "pixels"})
+}
+
+func TestHandleOfADeletedFile(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.Storage.Write("doc", "AAAAAAAAAA")
+	w.by = "a"
+	h := w.open("doc", true)
+	w.readAll(h)
+	w.s.Storage.Delete("doc")
+	w.by = "b"
+	w.write("doc", "bbbbbbbbbb")
+	if _, err := h.WriteAt(t.Context(), []byte("AAA"), 3); !errors.Is(err, ErrOld) {
+		t.Error(err)
+	}
+	h.Close()
+	w.settle()
+	w.device(map[string]string{"doc": "bbbbbbbbbb"})
+}
+
+// The copy is opened, or changed, only when the save to it is on its way already.
+func TestCopyOpenedDuringTheSave(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprint("changed ", changed), func(t *testing.T) {
+			w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
+			copied := w.conflict()
+			arrived, on := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+				if p == fakeserver.Received && r.Op == "put" && r.Path == copied {
+					once.Do(func() { close(arrived); <-on })
+				}
+				return nil
+			})
+			w.by = "writer"
+			h := w.open("doc", true)
+			must(t, h.Truncate(t.Context(), 0))
+			w.put(h, 0, "ours 2")
+			h.it.mu.Lock()
+			h.it.queue(0)
+			h.it.mu.Unlock()
+			<-arrived
+			w.by = "editor"
+			e := w.open(copied, true)
+			if changed {
+				w.put(e, 0, "EDITED")
+			} else {
+				w.readAll(e)
+			}
+			close(on)
+			w.until("saved", func() bool { return !h.it.changed() })
+			_, err := e.WriteAt(t.Context(), []byte("EDITED BY HAND"), 0)
+			if changed && err != nil || !changed && !errors.Is(err, ErrOld) {
+				t.Error(err)
+			}
+			w.put(h, 0, "ours 3, long work")
+			must(t, h.Sync())
+			h.Close()
+			e.Close()
+			w.settle()
+			if !w.on("ours 3, long work") || w.on("EDITED BY HAND") != changed || !w.on("theirs") {
+				t.Fatal(w.s.Storage.Names())
+			}
+			w.c.mu.Lock()
+			defer w.c.mu.Unlock()
+			for id, it := range w.c.items {
+				if id == it.id {
+					t.Error("an item is left that no path leads to")
+				}
+			}
+		})
+	}
+}
+
+// A program moves the old file away, writes the new one and deletes the old one. After a crash only a part of the new
+// one may be here, so the old one stays.
+func TestHalfFileSparesTheBackup(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
+	v := w.s.Storage.Write("doc~", "the whole old file")
+	h := w.open("doc", true)
+	w.put(h, 0, "half")
+	if !w.c.Withhold("doc~", &Version{v.Size, v.MTime}, "doc") {
+		t.Fatal("not withheld")
+	}
+	w.crash()
+	w.settle()
+	w.device(map[string]string{"doc": "half", "doc~": "the whole old file"})
+	if w.c.Withheld("doc~", 0) {
+		t.Error("it is hidden")
+	}
+}
+
+// On Linux, only the first sync after a failure of the disk tells of it.
+func TestDiskRefusesContents(t *testing.T) {
+	var refuse atomic.Bool
+	was := syncFile
+	syncFile = func(f *os.File, flush func(*os.File) error) error {
+		if refuse.CompareAndSwap(true, false) {
+			return errors.New("refused")
+		}
+		return flush(f)
+	}
+	t.Cleanup(func() { syncFile = was }) // after the cache is closed
+	for _, how := range []string{"save", "fsync"} {
+		t.Run(how, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.s.Down(true)
+			h, err := w.c.Open("doc", nil, true, "")
+			must(t, err)
+			w.put(h, 0, "contents")
+			refuse.Store(true)
+			if how == "fsync" {
+				for range 2 {
+					if h.Sync() == nil {
+						t.Error("fsync says that all is well")
+					}
+				}
+			}
+			h.Close()
+			w.until("tried", func() bool { return !refuse.Load() })
+			time.Sleep(50 * time.Millisecond)
+			i, err := readInfo(w.notes())
+			must(t, err)
+			if !i.Open {
+				t.Error("the notes say that the file is whole")
+			}
+			w.s.Down(false)
+			w.settle()
+			w.device(map[string]string{"doc": "contents"})
+			if got := w.read("doc"); got != "contents" {
+				t.Errorf("%q", got)
+			}
+			w.write("doc", "once more") // this is another file for the disk
+			must(t, w.c.Sync("doc"))
+			w.settle()
+			w.device(map[string]string{"doc": "once more"})
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"errors"
 	"os"
 	"sync"
 )
@@ -117,10 +118,7 @@ func (s *settling) flush() {
 	if !s.wanted() || it.marked {
 		return
 	}
-	fd, err := it.file()
-	if err == nil {
-		err = flushFile(fd)
-	}
+	err := it.syncData(flushFile)
 	tmp := it.meta + ".next"
 	if err == nil {
 		next := it.info.clone()
@@ -145,6 +143,9 @@ func (s *settling) finish(err error) bool {
 		return false
 	}
 	defer it.rest()
+	if op := (*os.PathError)(nil); err != nil && s.tmp != "" && !(errors.As(err, &op) && op.Op == "open") {
+		it.unsafe = true // the disk itself refused what was flushed to it
+	}
 	if s.tmp != "" && it.notes == s.notes && err == nil {
 		if err = patiently(func() error { return replaceFile(s.tmp, it.meta, false) }); err == nil {
 			it.info.Open = false
@@ -155,6 +156,6 @@ func (s *settling) finish(err error) bool {
 	if s.tmp != "" {
 		_ = os.Remove(s.tmp)
 	}
-	s.err = it.finish() // also if it failed: there may be more space now
+	s.err = it.finish() // also if the notes couldn't be written: there may be more space now
 	return false
 }

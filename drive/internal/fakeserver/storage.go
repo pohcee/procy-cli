@@ -273,6 +273,9 @@ func (s *Storage) small(r *Request) (*Entry, error) {
 		if p := s.files[s.key(parent(r.To))]; p == nil {
 			return nil, fail("not_found")
 		}
+		if err := s.met(r.To, r.Expect); err != nil {
+			return nil, err
+		}
 		if n := s.files[to]; n != nil && to != from {
 			if !r.Replace {
 				return nil, fail("exists")

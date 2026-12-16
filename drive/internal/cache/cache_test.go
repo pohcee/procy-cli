@@ -120,7 +120,8 @@ func (w *world) stat(name string) *remote.Entry {
 
 func (w *world) open(name string, write bool) *Handle {
 	w.t.Helper()
-	h, err := w.c.Open(name, w.stat(name), write, w.by)
+	asOf := w.c.Next() // a save may end between the answer and Open
+	h, err := w.c.OpenAsOf(name, w.stat(name), asOf, write, w.by)
 	must(w.t, err)
 	return h
 }
@@ -677,7 +678,7 @@ func TestRename(t *testing.T) {
 		w.put(h, 3, "er")
 		h.Close()
 		release := w.c.Hold("a")
-		_, err := w.r.Rename(t.Context(), "a", "b", false)
+		_, err := w.r.Rename(t.Context(), "a", "b", false, nil)
 		must(t, err)
 		w.c.RenameDir("a", "b")
 		release()

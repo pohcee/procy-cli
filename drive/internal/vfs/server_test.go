@@ -442,3 +442,29 @@ func TestServerSetTime(t *testing.T) {
 		t.Fatal(e, err)
 	}
 }
+
+func TestServerRenameExpects(t *testing.T) {
+	p, _, dev := withServer(t, 0)
+	dev.write(t, "f", "one")
+	dev.write(t, "new", "ours")
+	from, to := dev.dir+"/new", dev.dir+"/f"
+	was, err := dev.r.Stat(t.Context(), to)
+	p.must(err)
+	dev.write(t, "f", "theirs")
+	for _, x := range []*remote.Expect{was.Expected(), {Absent: true}} {
+		if _, err := dev.r.Rename(t.Context(), from, to, true, x); remote.Code(err) != remote.CodeChanged {
+			t.Fatal(err)
+		}
+	}
+	now, err := dev.r.Stat(t.Context(), to)
+	p.must(err)
+	_, err = dev.r.Rename(t.Context(), from, to, true, now.Expected())
+	p.must(err)
+	if got := p.read("f"); got != "ours" {
+		t.Fatal(got)
+	}
+	p.rename("f", "F") // the same file for a share
+	if got := dev.all(t); !slices.Equal(got, []string{"ours"}) || len(p.told()) != 0 {
+		t.Fatal(got, p.told())
+	}
+}

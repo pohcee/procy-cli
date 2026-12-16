@@ -37,6 +37,9 @@ func (v *Version) expect() *remote.Expect {
 	return &remote.Expect{Size: v.Size, MTime: v.MTime}
 }
 
+// Expected returns this version as what a request expects to find.
+func (v *Version) Expected() *remote.Expect { return v.expect() }
+
 // Is tells whether an entry is this version.
 func (v *Version) Is(e *remote.Entry) bool { return v.is(e) }
 
@@ -110,6 +113,15 @@ func (i *info) target() string {
 		return i.SaveAs
 	}
 	return i.Name
+}
+
+// recover is for a file of which nobody can tell after a crash whether it is whole, or still wanted. It goes beside what
+// the device has, also if that is a conflict copy, and nothing is deleted for it.
+func (i *info) recover() {
+	i.Recovered, i.NewCopy, i.After = true, false, nil
+	if i.SaveAs != "" {
+		i.SaveAs, i.Base, i.Sent = "", nil, nil
+	}
 }
 
 const (

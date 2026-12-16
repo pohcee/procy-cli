@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -302,5 +303,381 @@ func TestRenamedAfterASaveWithoutAnswer(t *testing.T) {
 	p.device(map[string]string{"b": "second"})
 	if n := p.told(); len(n) != 0 {
 		t.Fatal(n)
+	}
+}
+
+func (p *computer) has(data string) bool {
+	return slices.ContainsFunc(p.s.Storage.Names(), func(name string) bool {
+		d, _ := p.s.Storage.Read(name)
+		return strings.Contains(d, data)
+	})
+}
+
+func (p *computer) until(what string, ok func() bool) {
+	p.t.Helper()
+	for limit := time.Now().Add(10 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(limit) {
+			p.t.Fatalf("never: %s; %v", what, device(p.s))
+		}
+	}
+}
+
+// writeAs has a program replace a file's contents. The handle stays open.
+func (p *computer) writeAs(program, name, data string) *Handle {
+	p.t.Helper()
+	ctx := As(p.ctx(), program)
+	h, err := p.dir(name).Create(ctx, name, Mode{Cut: true})
+	p.must(err)
+	_, err = h.WriteAt(ctx, []byte(data), 0)
+	p.must(err)
+	return h
+}
+
+func (p *computer) readAs(program, name string) string {
+	p.t.Helper()
+	ctx := As(p.ctx(), program)
+	h, err := p.node(name).Open(ctx, Mode{})
+	p.must(err)
+	defer h.Close()
+	b := make([]byte, 100)
+	n, _ := h.ReadAt(ctx, b, 0)
+	return string(b[:n])
+}
+
+// renameAsA is a rename by the program a.
+func (p *computer) renameAsA(from, to string) {
+	p.t.Helper()
+	p.must(p.v.Root().Rename(As(p.ctx(), "a"), from, p.v.Root(), to, true))
+}
+
+// The program a has read v1. Somebody else saves another version, which b has read, and is changing. The changes of b
+// don't make the version known to a.
+func TestRenameOverChangesOfWhoKnows(t *testing.T) {
+	for _, way := range []string{"nobody changes it", "new file saved before", "new file unsaved", "backup"} {
+		t.Run(way, func(t *testing.T) {
+			s := fakeserver.New(t)
+			s.Storage.Write("doc", "v1")
+			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
+			p.readAs("a", "doc")
+			s.Storage.Write("doc", "colleague")
+			p.v.stale("doc")
+			p.readAs("b", "doc")
+			if way == "new file saved before" || way == "nobody changes it" {
+				p.writeAs("a", "doc.tmp", "from a").Close()
+				p.settle()
+			}
+			var h *Handle
+			theirs := "colleague"
+			if way != "nobody changes it" {
+				h = p.writeAs("b", "doc", "colleague and b")
+			}
+			switch way {
+			case "backup":
+				p.renameAsA("doc", "doc~")
+				p.writeAs("a", "doc", "from a").Close()
+				p.must(p.v.Root().Remove(As(p.ctx(), "a"), "doc~"))
+			case "new file unsaved":
+				p.writeAs("a", "doc.tmp", "from a").Close()
+				p.renameAsA("doc.tmp", "doc")
+			default:
+				p.renameAsA("doc.tmp", "doc")
+			}
+			if h != nil {
+				theirs = "colleague and b, and more"
+				_, err := h.WriteAt(As(p.ctx(), "b"), []byte(theirs), 0)
+				p.must(err)
+				p.must(h.Sync())
+				h.Close()
+			}
+			p.settle()
+			if way == "backup" {
+				p.device(map[string]string{"doc": "from a", "doc (other version": theirs})
+				p.tells(cache.NoticeOther)
+			} else {
+				p.device(map[string]string{"doc": theirs, "doc (conflict": "from a"})
+				p.tells(cache.NoticeConflict)
+			}
+		})
+	}
+}
+
+// Somebody merges by hand in the conflict copy, when the editor saves once more with a new file.
+func TestRenameBesideSparesChangesOfTheCopy(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
+	p.readAs("a", "doc")
+	s.Storage.Write("doc", "colleague")
+	p.v.stale("doc")
+	save := func(data string) {
+		p.writeAs("a", "doc.tmp", data).Close()
+		p.until("saved", func() bool { _, changed := p.v.c.Changed("doc.tmp"); return !changed })
+		p.renameAsA("doc.tmp", "doc")
+	}
+	save("ours 1")
+	p.settle()
+	p.device(map[string]string{"doc": "colleague", "doc (conflict": "ours 1"})
+	p.mu.Lock()
+	copied := p.notices[0].Copy
+	p.mu.Unlock()
+	p.readAs("b", copied)
+	h := p.writeAs("b", copied, "MERGED BY HAND")
+	p.must(h.Sync())
+	save("ours 2")
+	h.Close()
+	p.settle()
+	if got, _ := s.Storage.Read(copied); got != "MERGED BY HAND" || !p.has("colleague") || !p.has("ours 2") {
+		t.Fatal(device(s), p.told())
+	}
+	p.tells(cache.NoticeConflict, cache.NoticeConflict)
+}
+
+// Somebody else saves between our look at the file and the rename over it.
+func TestSavedWhileItIsReplaced(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", nil)
+	p.read("doc")
+	p.write("doc.tmp", "mine")
+	p.settle()
+	var once sync.Once
+	s.Hook(func(at fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if at == fakeserver.Asked && r.Op == "rename" {
+			once.Do(func() { s.Storage.Write("doc", "colleague's long work") })
+		}
+		return nil
+	})
+	p.rename("doc.tmp", "doc")
+	p.settle()
+	p.device(bothKept)
+	p.tells(cache.NoticeConflict)
+}
+
+// The changes of b wait, as the file is in use on the device, while the file that a saves over it goes to a conflict
+// copy. Then b goes on with the file.
+func TestGoOnAfterAnotherSavedBeside(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
+	p.readAs("a", "doc")
+	s.Storage.Write("doc", "colleague")
+	p.v.stale("doc")
+	p.readAs("b", "doc")
+	var free atomic.Bool
+	s.Hook(func(at fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if at == fakeserver.Asked && r.Op == "put" && r.Path == "doc" && r.Expect.Size == 9 && !free.Load() {
+			return &fakeserver.Failure{Code: "in_use"}
+		}
+		return nil
+	})
+	p.writeAs("b", "doc", "colleague and b").Close()
+	p.writeAs("a", "doc.tmp", "from a").Close()
+	p.renameAsA("doc.tmp", "doc")
+	p.until("saved beside", func() bool { _, n := p.v.c.CopyOf("doc"); return n != nil })
+	if got := p.readAs("b", "doc"); got != "colleague and b" {
+		t.Errorf("b doesn't see its own changes but %q", got)
+	}
+	b := As(p.ctx(), "b")
+	h, err := p.node("doc").Open(b, Mode{Write: true})
+	p.must(err)
+	_, _ = h.ReadAt(b, make([]byte, 100), 0)
+	free.Store(true)
+	p.until("saved", func() bool { _, changed := p.v.c.Changed("doc"); return p.has("colleague and b") && !changed })
+	_, err = h.WriteAt(b, []byte("NEW WORK "), 0)
+	p.must(err)
+	p.must(h.Sync())
+	h.Close()
+	p.settle()
+	p.device(map[string]string{"doc": "NEW WORK  and b", "doc (conflict": "from a"})
+}
+
+// The device keeps the old file for one that is replaced itself before it is saved.
+func TestBackupGoesWithAnotherFile(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour; o.Fresh = time.Millisecond })
+	p.read("doc")
+	p.write("tmp", "v3")
+	p.settle()
+	p.rename("doc", "doc~")
+	h := p.create("doc", Mode{Cut: true})
+	_, err := h.WriteAt(p.ctx(), []byte("v2"), 0)
+	p.must(err)
+	p.remove("doc~")
+	p.rename("tmp", "doc")
+	h.Close()
+	p.settle()
+	p.device(map[string]string{"doc": "v3"})
+	p.tells()
+}
+
+// A save ends while the device is asked what the file is. The answer doesn't count then.
+func TestOpenedWithAnOldAnswer(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "one")
+	p := newComputer(t, s, "pc", nil)
+	p.write("doc", "two")
+	p.settle()
+	h, err := p.node("doc").Open(p.ctx(), Mode{Write: true})
+	p.must(err)
+	asked, on := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	s.Hook(func(at fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if at == fakeserver.Done && r.Op == "stat" && r.Path == "doc" {
+			once.Do(func() { close(asked); <-on })
+		}
+		return nil
+	})
+	n := p.node("doc")
+	p.v.mu.Lock()
+	n.at = time.Time{}
+	p.v.mu.Unlock()
+	opened := make(chan *Handle, 1)
+	go func() {
+		h, err := n.Open(p.ctx(), Mode{Write: true, Cut: true})
+		if err != nil {
+			t.Error(err)
+		}
+		opened <- h
+	}()
+	<-asked
+	_, err = h.WriteAt(p.ctx(), []byte("three"), 0)
+	p.must(err)
+	h.Close()
+	p.until("saved", func() bool { _, changed := p.v.c.Changed("doc"); return !changed })
+	close(on)
+	h = <-opened
+	_, err = h.WriteAt(p.ctx(), []byte("four"), 0)
+	p.must(err)
+	h.Close()
+	p.settle()
+	p.device(map[string]string{"doc": "four"})
+	p.write("doc", "five") // else this goes to a conflict copy
+	p.settle()
+	p.device(map[string]string{"doc": "five"})
+	p.tells()
+}
+
+// The file that a program has deleted, and that the device keeps for a while, is changed there when another one gets its
+// name.
+func TestDeletedFileIsChangedWhileItIsReplaced(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
+	p.read("doc")
+	p.write("tmp", "ours")
+	p.settle()
+	p.rename("doc", "doc~")
+	p.write("doc", "v2")
+	p.remove("doc~")
+	s.Storage.Write("doc~", "theirs")
+	p.rename("tmp", "doc~")
+	p.settle()
+	p.device(map[string]string{"doc": "v2", "doc~": "theirs", "doc~ (conflict": "ours"})
+	p.tells(cache.NoticeConflict)
+}
+
+// After a save to the conflict copy, the file looks as the device has it.
+func TestLooksAsOnTheDevice(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", nil)
+	p.read("doc")
+	s.Storage.Write("doc", "colleague's long work")
+	for i := range 3 {
+		ways["new file over the old"](p, "doc", fmt.Sprint("ours ", i))
+		p.settle()
+		if a := p.node("doc").Attr(); a.Size != 21 {
+			t.Fatalf("after save %d: %+v", i, a)
+		}
+		if got := p.read("doc"); got != "colleague's long work" {
+			t.Fatalf("%q", got)
+		}
+	}
+	p.tells(cache.NoticeConflict)
+}
+
+// A change of case is no replacement, also where both names are the same file.
+func TestOnlyTheCaseChanges(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.FoldCase = true
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", nil)
+	p.read("doc")
+	p.rename("doc", "Doc")
+	p.device(map[string]string{"Doc": "v1"})
+	for _, r := range s.Requests() {
+		if r.Op == "rename" && r.Expect != nil {
+			t.Fatalf("%+v", r.Expect)
+		}
+	}
+	p.tells()
+}
+
+// The copy is changed here just when a new file takes its place on the device.
+func TestCopyIsChangedWhileItIsReplaced(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
+	p.read("doc")
+	s.Storage.Write("doc", "colleague")
+	p.write("doc", "ours 1")
+	p.settle()
+	p.mu.Lock()
+	copied := p.notices[0].Copy
+	p.mu.Unlock()
+	p.read(copied)
+	p.write("tmp", "ours 2")
+	p.settle()
+	var h *Handle
+	s.Hook(func(at fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if at == fakeserver.Asked && r.Op == "rename" && r.To == copied && h == nil {
+			h = p.writeAs("", copied, "MERGED BY HAND")
+		}
+		return nil
+	})
+	p.rename("tmp", "doc")
+	if h == nil {
+		t.Fatal("the copy wasn't replaced")
+	}
+	p.must(h.Sync())
+	h.Close()
+	p.settle()
+	if !p.has("MERGED BY HAND") || !p.has("ours 2") || !p.has("colleague") {
+		t.Fatal(s.Storage.Names(), device(s), p.told())
+	}
+}
+
+// A program saves in place, and then once more with a backup. What it deletes with that are only its own older changes.
+func TestNoCopyOfWhatAProgramReplacedItself(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		for way, save := range ways {
+			if strings.Contains(way, "saved before") { // then the first save has its copy already
+				continue
+			}
+			t.Run(fmt.Sprint(way, known), func(t *testing.T) {
+				s := fakeserver.New(t)
+				s.Storage.Write("doc", "v1")
+				p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
+				p.by = "editor"
+				p.read("doc")
+				s.Storage.Write("doc", "theirs")
+				p.v.stale("doc")
+				p.readAs("indexer", "doc")
+				if known {
+					p.read("doc")
+				}
+				p.write("doc", "superseded")
+				save(p, "doc", "mine")
+				p.settle()
+				want := 2
+				if known {
+					want = 1
+				}
+				if len(s.Storage.Names()) != want || !p.has("mine") || !known && !p.has("theirs") || len(p.told()) != want-1 {
+					t.Fatal(device(s), s.Storage.Names(), p.told())
+				}
+			})
+		}
 	}
 }

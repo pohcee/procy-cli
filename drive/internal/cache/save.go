@@ -157,16 +157,17 @@ func (it *Item) send(ctx context.Context) error {
 	it.mu.Lock()
 	i := it.info.clone()
 	it.mu.Unlock()
-	var err error
-	if len(i.Leftover) > 0 {
-		if i, err = it.clean(ctx, i); err != nil {
-			return err
-		}
+	i, err := it.clean(ctx, i)
+	if err != nil {
+		return err
 	}
 	if i.Recovered && i.SaveAs == "" {
 		if i, err = it.recovered(ctx, i); err != nil {
 			return err
 		}
+	}
+	if i, err = it.spareCopy(ctx, i); err != nil {
+		return err
 	}
 	fd := it.fdNow()
 	if fd == nil {
@@ -356,8 +357,23 @@ func (it *Item) recovered(ctx context.Context, i *info) (*info, error) {
 	return it.note(func(n *info) { n.SaveAs, n.Base, n.Sent = name, nil, nil }), nil
 }
 
+// spareCopy finds another name for a file if a program here works on the conflict copy that it would replace.
+func (it *Item) spareCopy(ctx context.Context, i *info) (*info, error) {
+	if i.SaveAs == "" || i.Recovered || len(i.Sent) > 0 || !it.c.InUse(i.SaveAs) {
+		return i, nil
+	}
+	name, err := it.c.FreeName(ctx, i.Name, "conflict")
+	if err != nil {
+		return nil, err
+	}
+	return it.note(func(n *info) { n.SaveAs, n.NewCopy, n.Base = name, true, nil }), nil
+}
+
 // clean removes what earlier saves may have left under a name that the file no longer has.
 func (it *Item) clean(ctx context.Context, i *info) (*info, error) {
+	if len(i.Leftover) == 0 {
+		return i, nil
+	}
 	for _, l := range i.Leftover {
 		if err := it.c.cleanOne(ctx, l); err != nil {
 			return nil, err
@@ -380,6 +396,9 @@ func (c *Cache) cleanOne(ctx context.Context, l leftover) error {
 	if err != nil {
 		return err
 	}
+	if c.wanted(l.Name, now) {
+		return nil
+	}
 	ours := slices.ContainsFunc(l.Sent, func(s sent) bool { return s.arrived(now) })
 	if !ours {
 		if ours, err = c.damaged(ctx, l.Name, now, l.Sent); err != nil {
@@ -397,6 +416,28 @@ func (c *Cache) cleanOne(ctx context.Context, l leftover) error {
 		c.o.Stale(l.Name)
 	}
 	return nil
+}
+
+// wanted tells whether what the device has under a name is a file of ours that has this name now, or one that a program
+// has seen there. It may look like what an earlier save left: a copy made twice has the same size and time.
+func (c *Cache) wanted(name string, now *remote.Entry) bool {
+	v := *VersionOf(now)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.seen[c.key(name)]; s != nil && (s.Gone == nil || *s.Gone != v) &&
+		slices.ContainsFunc(s.Sights, func(x *sight) bool { return x.Version == v }) {
+		return true
+	}
+	it := c.items[c.key(name)]
+	if it == nil {
+		return false
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if !it.info.Dirty {
+		return it.info.From.is(now)
+	}
+	return it.info.SaveAs == "" && (it.info.Base.is(now) || slices.ContainsFunc(it.info.Sent, func(s sent) bool { return s.arrived(now) }))
 }
 
 // alone waits until no other save changes a name on the device.
@@ -523,8 +564,14 @@ func (c *Cache) Release(name string) *Version {
 	return v
 }
 
-// ReleaseIn ends all Withholds in a folder, and those until a file that is saved. It returns their names.
-func (c *Cache) ReleaseIn(name string) (names []string) {
+// Kept is a file that a program has deleted, and that the device still has.
+type Kept struct {
+	Name string
+	Version
+}
+
+// ReleaseIn ends all Withholds in a folder, and those until a file that is saved, and returns them.
+func (c *Cache) ReleaseIn(name string) (all []Kept) {
 	c.mu.Lock()
 	for k, w := range c.withheld {
 		if w.over != 0 {
@@ -534,17 +581,17 @@ func (c *Cache) ReleaseIn(name string) (names []string) {
 		if strings.HasPrefix(k, c.key(name)+"/") || c.key(w.it.info.Name) == c.key(name) {
 			for _, a := range w.it.info.After {
 				if c.key(a.Name) == k {
-					names = append(names, a.Name)
+					all = append(all, Kept(a))
 				}
 			}
 		}
 		w.it.mu.Unlock()
 	}
 	c.mu.Unlock()
-	for _, n := range names {
-		c.Release(n)
+	for _, k := range all {
+		c.Release(k.Name)
 	}
-	return names
+	return all
 }
 
 // deleteAfter deletes what the device has kept until the file was saved.
@@ -592,6 +639,9 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	if c.o.Saved != nil {
 		c.o.Saved(name, e)
 	}
+	if i.SaveAs != "" && c.o.Stale != nil {
+		c.o.Stale(i.Name) // it is somebody else's, so it doesn't look as this one did until now
+	}
 	for told := false; ; {
 		if err := it.deleteAfter(ctx); err != nil {
 			return err
@@ -628,8 +678,12 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 			delete(c.items, k)
 		}
 	}
+	if i.SaveAs != "" {
+		c.comeBack(i.Name)
+	}
 	other := c.items[c.key(name)]
 	it.info.Name = name
+	it.savedAt = c.next()
 	if i.SaveAs == "" {
 		c.seenSaved(name, over, v, by)
 	} else {
@@ -638,19 +692,31 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		}
 		c.seenSaved(name, nil, v, by)
 	}
-	keep := other == nil || !other.lockedDirty()
-	if keep {
+	keep := true
+	switch {
+	case other == nil || other.giveUp():
 		c.items[c.key(name)] = it
-	} else {
-		it.gone = true
+	case it.writers > 0: // the programs go on with it, though the path leads to the changes of others
+		c.items[it.id] = it
 		other = nil
+	default:
+		keep, other = false, nil
+		it.gone = true
+	}
+	if it.unsafe && keep { // the device has them, if anything has
+		it.discard()
+		it.unsafe = false
 	}
 	it.mark()
 	err := it.jot()
 	if !keep || err != nil && it.opens == 0 {
 		// The old notes would save it again, and say that somebody else had changed it. The device has it, so it can go.
 		if keep {
-			delete(c.items, c.key(name))
+			for _, k := range []string{c.key(name), it.id} {
+				if c.items[k] == it {
+					delete(c.items, k)
+				}
+			}
 			it.gone = true
 		}
 		it.unlink()
@@ -677,10 +743,4 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		}
 	}
 	return nil
-}
-
-func (it *Item) lockedDirty() bool {
-	it.mu.Lock()
-	defer it.mu.Unlock()
-	return it.info.Dirty
 }

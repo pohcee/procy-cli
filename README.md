@@ -307,12 +307,15 @@ What others make, change or delete on the device shows here within half a minute
 
 If somebody else changed a file after a program here read it, and that program saves it, nothing is overwritten: what you
 saved goes to a copy beside it, such as `plan (conflict, office-pc, 2026-12-16 10.30).txt`, and `procy mounts` lists it.
-So do your next saves, until you rename or delete the copy. A program that has read the newest version replaces it as
+So do your next saves, until you rename or delete the copy; if a program here has the copy open to change it, they go to
+another one. A program that has read the newest version replaces it as
 usual. Some things Procy can't know:
 
 - whether a program that has read the newer file, for example to look for changes, then saves what is still an older text;
 - which version a file is based on that was made elsewhere and is then copied over the one in the drive, if no program
   here has read an older one;
+- which programs have read a file that several had open at the same moment: the system may ask for it only once;
+- what was read in the last minute before a power cut;
 - on Windows, which program saves if another one has opened the file for it. Then a copy may be made that isn't needed.
 
 Deleting a file deletes it on the device, also if somebody has changed it since you saw it. Which versions were read is

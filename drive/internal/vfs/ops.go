@@ -136,6 +136,7 @@ func (n *Node) now(ctx context.Context, path string, age time.Duration) (*remote
 	if clock().Sub(at) < age {
 		return &e, nil
 	}
+	since := v.c.Next()
 	now, err := v.r.Stat(ctx, path)
 	switch {
 	case notFound(err):
@@ -146,7 +147,10 @@ func (n *Node) now(ctx context.Context, path string, age time.Duration) (*remote
 		return nil, err
 	}
 	v.mu.Lock()
-	if now.Dir == n.IsDir() {
+	if n.own > since { // a save of ours has ended meanwhile
+		e = n.entry
+		now = &e
+	} else if now.Dir == n.IsDir() {
 		now.Name = n.entry.Name
 		n.entry, n.at = *now, clock()
 	}
@@ -170,6 +174,7 @@ func (n *Node) Open(ctx context.Context, m Mode) (*Handle, error) {
 
 func (n *Node) open(ctx context.Context, path string, m Mode) (*Handle, error) {
 	v := n.v
+	asOf := v.c.Next()
 	h, err := v.c.OpenChanged(path, m.Write, asker(ctx))
 	if errors.Is(err, cache.ErrSaved) { // so the tree has what the device has since: see VFS.saved
 		age := v.o.Fresh
@@ -196,7 +201,7 @@ func (n *Node) open(ctx context.Context, path string, m Mode) (*Handle, error) {
 		if m.Write && now.ReadOnly {
 			return nil, syscall.EACCES
 		}
-		h, err = v.c.Open(path, now, m.Write, asker(ctx))
+		h, err = v.c.OpenAsOf(path, now, asOf, m.Write, asker(ctx))
 	}
 	if err != nil {
 		return nil, err
@@ -495,11 +500,14 @@ func (v *VFS) removeThere(ctx context.Context, k *Node, path string, was *cache.
 }
 
 // removeNow deletes files that the device has kept for one that won't come now.
-func (v *VFS) removeNow(ctx context.Context, names []string) error {
-	for _, name := range names {
-		if err := v.r.Remove(ctx, name, false); err != nil && !notFound(err) {
-			v.stale(name)
-			return err
+func (v *VFS) removeNow(ctx context.Context, all []cache.Kept) error {
+	for _, k := range all {
+		err := v.r.RemoveIf(ctx, k.Name, k.Expected())
+		if err != nil && !notFound(err) {
+			v.stale(k.Name)
+			if remote.Code(err) != remote.CodeChanged { // else it is somebody else's now
+				return err
+			}
 		}
 	}
 	return nil
@@ -553,9 +561,13 @@ func (v *VFS) keepOther(ctx context.Context, k *Node, path string) (kept bool, _
 	if err != nil {
 		return false, err
 	}
-	e, err := v.r.Rename(ctx, path, to, false)
+	e, err := v.r.Rename(ctx, path, to, false, nil)
 	if err != nil {
 		return false, err
+	}
+	// What another program here makes of it goes with it. Changes of the one that replaces it are replaced too.
+	if _, changed := v.c.Changed(path); changed && v.c.Writer(path) != by || !changed && v.c.InUse(path) {
+		v.c.Rename(path, to, cache.Renamed{Now: e, By: []string{by}})
 	}
 	v.saved(to, e)
 	v.c.Parted(name)
@@ -687,22 +699,55 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 		}
 		ours = guard == ""
 	}
-	var replaced *remote.Entry
-	if target != nil {
-		if kept, err := v.keepOther(ctx, target, dest); err != nil {
-			return err
-		} else if !kept && v.c.Seen(dest) {
+	var e, replaced *remote.Entry
+	var freed *cache.Version // what the device still has there, though a program has deleted it
+	var err error
+	for try := 1; ; try++ {
+		replaced = nil
+		var expect *remote.Expect
+		switch {
+		case target != nil:
+			kept, err := v.keepOther(ctx, target, dest)
+			if err != nil {
+				return err
+			}
+			if kept {
+				expect = &remote.Expect{Absent: true}
+			} else if v.c.Seen(dest) {
+				now, err := v.r.Stat(ctx, dest)
+				switch {
+				case notFound(err):
+					expect = &remote.Expect{Absent: true}
+				case err != nil:
+					return err
+				case v.c.Foreign(ctx, dest, now, by...):
+					return v.renameBeside(ctx, k, from, dest, by)
+				default:
+					replaced, expect = now, now.Expected()
+				}
+			}
+		case freed != nil: // so it isn't that any more: it was deleted just now, or is somebody else's
 			now, err := v.r.Stat(ctx, dest)
 			if err != nil && !notFound(err) {
 				return err
 			}
-			if err == nil && v.c.Foreign(ctx, dest, now, by...) {
+			if err == nil && !freed.Is(now) {
 				return v.renameBeside(ctx, k, from, dest, by)
 			}
-			replaced = now
+			if expect = freed.Expected(); err != nil {
+				expect = &remote.Expect{Absent: true}
+			}
+		}
+		if freed == nil {
+			if freed = v.c.Release(dest); freed != nil && expect == nil {
+				expect = freed.Expected()
+			}
+		}
+		e, err = v.r.Rename(ctx, from, dest, freed != nil || target != nil, expect)
+		if remote.Code(err) != remote.CodeChanged || try == maxTries {
+			break
 		}
 	}
-	e, err := v.r.Rename(ctx, from, dest, v.c.Release(dest) != nil || target != nil)
 	if err != nil {
 		if remote.Code(err) == remote.CodeExists || notFound(err) {
 			v.stale(dest)
@@ -710,6 +755,8 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 		}
 		return err
 	}
+	// What was to be deleted after the file that this one replaces. The device has this one already.
+	after := v.c.ReleaseIn(dest)
 	v.c.Rename(from, dest, cache.Renamed{Now: e, Replaced: replaced, By: by, Ours: ours})
 	v.mu.Lock()
 	k.entry, k.at = *e, clock()
@@ -719,36 +766,49 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 	k.by = by[0]
 	v.mu.Unlock()
 	v.move(k, from, to, newName, target)
+	if err := v.removeNow(ctx, after); err != nil {
+		v.log.Warn("a deleted file stays on the device", "err", err)
+	}
 	return nil
 }
+
+const maxTries = 5 // of a rename, if others change the file all the time
 
 // renameBeside is for a file that was to replace one that somebody else changed meanwhile. The program is told that it
 // worked: it has saved its file, only under another name, which the person is told.
 func (v *VFS) renameBeside(ctx context.Context, k *Node, from, dest string, by []string) error {
 	to, was := v.c.CopyOf(dest)
 	again := false
-	if to != "" {
+	if to != "" && !v.c.InUse(to) { // else somebody works on the copy here
 		now, err := v.r.Stat(ctx, to)
 		if err != nil && !notFound(err) {
 			return err
 		}
 		again = err == nil && was.Is(now)
 	}
-	if !again {
+	var e *remote.Entry
+	for try := 1; ; try++ {
+		var expect *remote.Expect
 		var err error
-		if to, err = v.c.FreeName(ctx, dest, "conflict"); err != nil {
+		if again {
+			expect = was.Expected()
+		} else if to, err = v.c.FreeName(ctx, dest, "conflict"); err != nil {
 			return err
 		}
-	}
-	e, err := v.r.Rename(ctx, from, to, again)
-	if err != nil {
-		return err
+		e, err = v.r.Rename(ctx, from, to, again, expect)
+		if err == nil {
+			break
+		}
+		if code := remote.Code(err); code != remote.CodeChanged && code != remote.CodeExists || try == maxTries {
+			return err
+		}
+		again = false
 	}
 	var replaced *remote.Entry
 	if again {
 		replaced = &remote.Entry{Size: was.Size, MTime: was.MTime}
 	}
-	v.c.Rename(from, to, cache.Renamed{Now: e, Replaced: replaced, By: by})
+	v.c.Rename(from, to, cache.Renamed{Now: e, Replaced: replaced, By: by, Beside: true})
 	v.c.Copied(dest, to, e, by[0])
 	v.mu.Lock()
 	d := v.at(dir(to))
@@ -826,7 +886,7 @@ func (n *Node) renameDir(ctx context.Context, to *Node, newName string) error {
 	}
 	release := v.c.Hold(from)
 	defer release()
-	e, err := v.r.Rename(ctx, from, dest, false)
+	e, err := v.r.Rename(ctx, from, dest, false, nil)
 	if err != nil {
 		return err
 	}

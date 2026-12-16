@@ -112,7 +112,12 @@ func TestRequests(t *testing.T) {
 	if err := c.Mkdir(ctx, "new"); Code(err) != CodeExists {
 		t.Fatal(err)
 	}
-	e, err = c.Rename(ctx, "a.txt", "new/c.txt", false)
+	for _, x := range []*Expect{{Absent: true}, {Size: 5 << 20, MTime: 1}} {
+		if _, err := c.Rename(ctx, "a.txt", "dir/b.txt", true, x); Code(err) != CodeChanged {
+			t.Fatal(err)
+		}
+	}
+	e, err = c.Rename(ctx, "a.txt", "new/c.txt", true, &Expect{Absent: true})
 	must(t, err)
 	if e.Name != "c.txt" {
 		t.Fatalf("%+v", e)
@@ -179,7 +184,7 @@ func TestBreakDuringRequests(t *testing.T) {
 			run("space", func() error { _, _, err := c.Space(ctx); return err })
 			run("set_time", func() error { _, err := c.SetTime(ctx, "d/old", 5, nil); return err })
 			run("mkdir", func() error { return c.Mkdir(ctx, "d/sub") })
-			run("rename", func() error { _, err := c.Rename(ctx, "d/old", "d/sub/new", false); return err })
+			run("rename", func() error { _, err := c.Rename(ctx, "d/old", "d/sub/new", false, nil); return err })
 			run("remove", func() error { return c.Remove(ctx, "d/sub/new", false) })
 			run("rmdir", func() error { return c.Remove(ctx, "d/sub", true) })
 			if n := s.Storage.Names(); len(n) != 0 {
@@ -630,5 +635,30 @@ func TestSameTime(t *testing.T) {
 		if SameTime(at, got) != want {
 			t.Error(got)
 		}
+	}
+}
+
+// The connection breaks, and the server does the rename only after we have looked whether it did.
+func TestRenameIsDoneLate(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("new", "ours")
+	was := s.Storage.Write("f", "old")
+	c := start(t, s, nil)
+	asked := 0
+	s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if p != fakeserver.Asked || r.Op != "rename" {
+			return nil
+		}
+		if asked++; asked == 1 {
+			return fakeserver.ErrCut
+		}
+		s.Storage.Delete("new")
+		s.Storage.Write("f", "ours")
+		return nil
+	})
+	e, err := c.Rename(t.Context(), "new", "f", true, &Expect{Size: was.Size, MTime: was.MTime})
+	must(t, err)
+	if e.Size != 4 || asked != 2 {
+		t.Fatalf("%+v %d", e, asked)
 	}
 }

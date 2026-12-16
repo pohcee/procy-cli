@@ -354,8 +354,9 @@ func (c *Cache) loadItem(id string, crashed, marked bool) {
 			size = st.Size()
 		}
 		if i.Open || size != i.Size {
-			i.Open, i.Recovered, i.Size = false, true, size
+			i.Open, i.Size = false, size
 			i.setWhole()
+			i.recover()
 			if size == 0 { // it was only just opened
 				c.drop(id)
 				return
@@ -384,7 +385,9 @@ func (c *Cache) loadItem(id string, crashed, marked bool) {
 			return
 		}
 		// It was being replaced when the program ended. Nobody can tell any more, so it isn't thrown away.
-		older.info.Recovered = true
+		if !older.info.Recovered {
+			older.info.recover()
+		}
 		c.items[older.id] = older // no path has this key while it is saved
 	} else {
 		c.items[c.key(i.Name)] = it
@@ -638,23 +641,60 @@ func (c *Cache) Foreign(ctx context.Context, name string, now *remote.Entry, by 
 		return false
 	}
 	c.mu.Lock()
-	s := c.seen[c.key(name)]
-	foreign := s != nil && s.missed(*VersionOf(now), by...) != nil
 	it := c.items[c.key(name)]
 	c.mu.Unlock()
+	known := VersionOf(now)
 	if it != nil {
 		it.mu.Lock()
 		i := it.info.clone()
 		it.mu.Unlock()
 		if i.Dirty {
-			if !i.Missed && i.Base.is(now) || slices.ContainsFunc(i.Sent, func(s sent) bool { return s.arrived(now) }) {
+			if i.Missed || i.SaveAs != "" {
+				return true
+			}
+			if !i.Base.is(now) && !slices.ContainsFunc(i.Sent, func(s sent) bool { return s.arrived(now) }) {
+				if damaged, err := c.damaged(ctx, name, now, i.Sent); err != nil || !damaged {
+					return true
+				}
+			}
+			// So the changes are based on it. Whether the programs by know it too is noted for what that was based on.
+			if known = i.Over; known == nil {
 				return false
 			}
-			damaged, err := c.damaged(ctx, name, now, i.Sent)
-			return err != nil || !damaged
 		}
 	}
-	return foreign
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := c.seen[c.key(name)]
+	return s != nil && s.missed(*known, by...) != nil
+}
+
+// inUse tells whether programs have changes in an item that the device doesn't have, or may still make some. Such an item
+// is never given up for a save of another one: only a program that deletes or replaces the file itself can do that.
+func (it *Item) inUse() bool {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return !it.gone && (it.info.Dirty || it.writers > 0)
+}
+
+// giveUp has an item make room for a save of another one under its name, which no program asked for. It returns false if
+// the item has changes. A handle that could still make some gets an error then.
+func (it *Item) giveUp() bool {
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.info.Dirty && !it.gone {
+		return false
+	}
+	it.replaced = true
+	return true
+}
+
+// InUse tells whether a file here has changes that the device doesn't have, or is open to make some.
+func (c *Cache) InUse(name string) bool {
+	c.mu.Lock()
+	it := c.items[c.key(name)]
+	c.mu.Unlock()
+	return it != nil && it.inUse()
 }
 
 // Hold stops the saves of a file, and of all in it if it is a folder, until release is called.
@@ -714,6 +754,7 @@ type Renamed struct {
 	Replaced *remote.Entry
 	By       []string // the programs whose file it is
 	Ours     bool     // Now isn't what somebody else made of the file; Replaced never is
+	Beside   bool     // no program asked for this name: it is that of the conflict copy
 }
 
 // landed notes what the device has of a file with changes, if it is ours: perhaps a save that had no answer yet.
@@ -765,6 +806,9 @@ func (c *Cache) Rename(from, to string, r Renamed) {
 			detach = false
 		}
 	}
+	if r.Beside && old != nil {
+		detach = !old.giveUp()
+	}
 	delete(c.items, c.key(to))
 	delete(c.items, c.key(from))
 	if detach {
@@ -792,7 +836,7 @@ func (c *Cache) Rename(from, to string, r Renamed) {
 		it.mu.Unlock()
 	}
 	if r.Now != nil {
-		if r.Replaced != nil {
+		if r.Replaced != nil && !r.Beside {
 			c.landed(to, old, r.Replaced)
 		}
 		c.seenRenamed(from, to, *VersionOf(r.Now), VersionOf(r.Replaced))
@@ -987,16 +1031,49 @@ func (c *Cache) evict(it *Item) bool {
 	if k := c.key(it.info.Name); c.items[k] == it {
 		delete(c.items, k)
 	}
+	c.dropAside(it)
+	return true
+}
+
+// dropAside ends an item that isn't open and has no changes. Called with both locks.
+func (c *Cache) dropAside(it *Item) {
+	if c.items[it.id] == it {
+		delete(c.items, it.id)
+	}
 	it.gone = true
 	it.unlink()
-	return true
+}
+
+// comeBack has the path of a file lead again to changes of it that had to wait while another item had the path. Called
+// with the lock.
+func (c *Cache) comeBack(name string) {
+	k := c.key(name)
+	if c.items[k] != nil {
+		return
+	}
+	var last *Item
+	var seq int64
+	for id, it := range c.items {
+		if id != it.id {
+			continue
+		}
+		it.mu.Lock()
+		if c.key(it.info.Name) == k && !it.info.Recovered && !it.gone && (last == nil || it.info.Seq > seq) {
+			last, seq = it, it.info.Seq
+		}
+		it.mu.Unlock()
+	}
+	if last != nil {
+		delete(c.items, last.id)
+		c.items[k] = last
+	}
 }
 
 // copyName returns the name of a copy of a file beside it: "report (conflict, office-pc, 2026-12-16 14.30).docx".
 func (c *Cache) copyName(name, kind string, n int) string {
 	dir, file := path.Split(name)
 	ext := path.Ext(file)
-	if ext == file || len(ext) > 20 { // .bashrc
+	if ext == file || len(ext) > 20 || strings.ContainsAny(ext, " )") { // .bashrc, or the time in the name of a copy
 		ext = ""
 	}
 	stem := strings.TrimSuffix(file, ext)
@@ -1028,6 +1105,12 @@ func (c *Cache) copyName(name, kind string, n int) string {
 func (c *Cache) FreeName(ctx context.Context, name, kind string) (string, error) {
 	for n := 1; n < 1000; n++ {
 		try := c.copyName(name, kind, n)
+		c.mu.Lock()
+		here := c.items[c.key(try)] != nil
+		c.mu.Unlock()
+		if here { // the device may not have it yet
+			continue
+		}
 		_, err := c.r.Stat(ctx, try)
 		if remote.Code(err) == remote.CodeNotFound {
 			return try, nil

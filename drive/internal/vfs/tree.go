@@ -19,7 +19,7 @@ import (
 type Remote interface {
 	cache.Remote
 	List(ctx context.Context, path string) ([]remote.Entry, error)
-	Rename(ctx context.Context, from, to string, replace bool) (*remote.Entry, error)
+	Rename(ctx context.Context, from, to string, replace bool, expect *remote.Expect) (*remote.Entry, error)
 	Space(ctx context.Context) (total, free int64, err error)
 }
 

@@ -22,10 +22,11 @@ import (
 
 // computer is one with the drive.
 type computer struct {
-	t *testing.T
-	s *fakeserver.Server
-	r *remote.Client
-	v *VFS
+	t  *testing.T
+	s  *fakeserver.Server
+	r  *remote.Client
+	v  *VFS
+	by string // the program
 
 	mu      sync.Mutex
 	notices []cache.Notice
@@ -64,7 +65,7 @@ func (p *computer) must(err error) {
 	}
 }
 
-func (p *computer) ctx() context.Context { return p.t.Context() }
+func (p *computer) ctx() context.Context { return As(p.t.Context(), p.by) }
 
 func (p *computer) dir(name string) *Node {
 	p.t.Helper()

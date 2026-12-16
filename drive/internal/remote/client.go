@@ -414,6 +414,11 @@ func (c *Client) lost(ctx context.Context, r *request, check func() (done bool, 
 			return nil, err
 		}
 		res, err := conn.do(ctx, r)
+		if try > 1 && Code(err) != "" { // refused, perhaps because the first one was done after the check
+			if done, err := check(); done && err == nil {
+				return &answer{}, nil
+			}
+		}
 		if !errors.Is(err, ErrLost) || try == maxTries {
 			return res, err
 		}
@@ -460,9 +465,10 @@ func (c *Client) remove(ctx context.Context, r *request) error {
 	return err
 }
 
-// Rename gives a file or folder another path.
-func (c *Client) Rename(ctx context.Context, from, to string, replace bool) (*Entry, error) {
-	res, err := c.lost(ctx, &request{Op: "rename", Path: from, To: to, Replace: replace}, func() (bool, error) {
+// Rename gives a file or folder another path. If the file that it replaces isn't as expect says, the error is CodeChanged;
+// nil is anything.
+func (c *Client) Rename(ctx context.Context, from, to string, replace bool, expect *Expect) (*Entry, error) {
+	res, err := c.lost(ctx, &request{Op: "rename", Path: from, To: to, Replace: replace, Expect: expect}, func() (bool, error) {
 		_, err := c.Stat(ctx, from)
 		if Code(err) != CodeNotFound {
 			return false, err

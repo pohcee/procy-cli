@@ -30,7 +30,13 @@ type Item struct {
 	opens   int
 	writers int
 	gone    bool // removed or replaced: it lives until the last program closes it
-	held    int  // see Hold
+	// replaced: no program did that, but a save of another item. So changes must not go nowhere.
+	replaced bool
+	savedAt  int64 // when the device got the version From of us, as Cache.Next counts
+	// unsafe: the disk has refused some of the contents. If it accepts them later, that may be only because the system has
+	// given up the part that failed.
+	unsafe bool
+	held   int // see Hold
 
 	unqueued  bool // has changes, and no save is planned as a program is still writing
 	lastWrite time.Time
@@ -75,6 +81,7 @@ var (
 	ErrSaved = errors.New("the file was saved just now")
 
 	errStopped = errors.New("not needed any more")
+	errUnsafe  = fmt.Errorf("the disk didn't take all of the file: %w", syscall.EIO)
 )
 
 func (c *Cache) newItem(id string, i *info) *Item {
@@ -226,16 +233,22 @@ func (it *Item) known() *Version {
 
 // Open opens a file for the program by. now is what the device has, and nil if there is nothing: then the file is made.
 func (c *Cache) Open(name string, now *remote.Entry, write bool, by string) (*Handle, error) {
-	return c.open(name, now, false, write, by)
+	return c.open(name, now, c.Next(), false, write, by)
+}
+
+// OpenAsOf is Open with what the device had at the moment that Next gave a number for. It doesn't count if a save of ours
+// has ended since.
+func (c *Cache) OpenAsOf(name string, now *remote.Entry, asOf int64, write bool, by string) (*Handle, error) {
+	return c.open(name, now, asOf, false, write, by)
 }
 
 // OpenChanged opens a file that has changes here, for which what the device has doesn't matter. It returns ErrSaved if it
 // has none any more.
 func (c *Cache) OpenChanged(name string, write bool, by string) (*Handle, error) {
-	return c.open(name, nil, true, write, by)
+	return c.open(name, nil, 0, true, write, by)
 }
 
-func (c *Cache) open(name string, now *remote.Entry, changed, write bool, by string) (*Handle, error) {
+func (c *Cache) open(name string, now *remote.Entry, asOf int64, changed, write bool, by string) (*Handle, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -259,9 +272,15 @@ func (c *Cache) open(name string, now *remote.Entry, changed, write bool, by str
 	}
 	it.info.Used = time.Now()
 	h := &Handle{it: it, write: write, by: by}
+	if from := it.info.From; !it.info.Dirty && from != nil && it.savedAt > asOf {
+		now = &remote.Entry{Name: name, Size: from.Size, MTime: from.MTime}
+	}
 	create := now == nil && !it.info.Dirty
 	if now != nil && !it.info.Dirty && !it.info.From.is(now) {
 		it.reset(now)
+	}
+	if create {
+		it.gen++ // who has the file open that was deleted on the device can't change the new one
 	}
 	h.gen = it.gen
 	if now != nil && !it.info.Dirty && now.Size == 0 { // there is nothing to read, so this is when it was seen
@@ -282,7 +301,7 @@ func (c *Cache) open(name string, now *remote.Entry, changed, write bool, by str
 	it.mu.Unlock()
 	if err != nil {
 		h.Close()
-		c.Remove(name, nil)
+		c.evict(it)
 		return nil, err
 	}
 	return h, nil
@@ -334,12 +353,20 @@ func (h *Handle) Close() {
 			it.closeData()
 		}
 	})
-	h.it.c.mu.Lock()
+	it, c := h.it, h.it.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if h.sight != nil {
 		h.sight.open--
 		h.sight = nil
 	}
-	h.it.c.mu.Unlock()
+	if c.items[it.id] == it { // no path leads to it, so it was only there for its handles
+		it.mu.Lock()
+		if it.opens == 0 && !it.info.Dirty {
+			c.dropAside(it)
+		}
+		it.mu.Unlock()
+	}
 }
 
 // SetTime sets the modification time, if the file has changes or no name any more.
@@ -393,16 +420,31 @@ func (h *Handle) Sync() error {
 
 // finish says that the contents are whole and on the disk.
 func (it *Item) finish() error {
-	fd, err := it.file()
-	if err == nil {
-		err = fd.Sync()
-	}
-	if err != nil {
+	if err := it.syncData((*os.File).Sync); err != nil {
 		return err
 	}
 	it.info.Open = false
 	if err := it.store(); err != nil {
 		it.info.Open = true
+		return err
+	}
+	return nil
+}
+
+// syncFile is for tests.
+var syncFile = func(f *os.File, flush func(*os.File) error) error { return flush(f) }
+
+// syncData writes the contents to the disk.
+func (it *Item) syncData(flush func(*os.File) error) error {
+	fd, err := it.file()
+	if err != nil {
+		return err
+	}
+	if it.unsafe {
+		return errUnsafe
+	}
+	if err := syncFile(fd, flush); err != nil {
+		it.unsafe = true
 		return err
 	}
 	return nil
@@ -426,7 +468,7 @@ func (it *Item) _begin(ctx context.Context, h *Handle, drop bool, off int64) (*o
 			it._stop()
 			continue
 		}
-		if h.gen != it.gen {
+		if h.gen != it.gen || it.replaced {
 			return nil, ErrOld
 		}
 		if !it.info.Dirty && !drop && !it.info.whole() {
@@ -469,6 +511,10 @@ func (it *Item) _begin(ctx context.Context, h *Handle, drop bool, off int64) (*o
 	}
 	if it.info.Dirty && it.info.Open {
 		it.info.By = h.by
+		// It may have been sent so, if it couldn't be made safe here.
+		if slices.ContainsFunc(it.info.Sent, func(s sent) bool { return s.Contents == it.info.Contents }) {
+			it.info.Contents = it.c.next()
+		}
 		return fd, it.cut(fd, drop)
 	}
 	before := it.info.clone()
@@ -507,6 +553,7 @@ func (it *Item) cut(fd *os.File, drop bool) error {
 		return err
 	}
 	it.info.Size, it.info.Parts = 0, nil
+	it.unsafe = false
 	return nil
 }
 

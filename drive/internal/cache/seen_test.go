@@ -167,7 +167,7 @@ func TestUntilTheCopyIsGone(t *testing.T) {
 	}
 	copied := w.told()[0].Copy
 	now := w.stat(copied)
-	e, err := w.r.Rename(t.Context(), copied, "mine", false)
+	e, err := w.r.Rename(t.Context(), copied, "mine", false, nil)
 	must(t, err)
 	w.c.Rename(copied, "mine", Renamed{Now: e})
 	_ = now
