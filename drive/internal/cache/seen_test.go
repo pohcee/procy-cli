@@ -119,7 +119,7 @@ func TestCopyForWhoDoesntKnow(t *testing.T) {
 		{"after a crash", func(w *world) {
 			w.by = "editor" // that has ended by now
 			w.read("doc")
-			time.Sleep(50 * time.Millisecond)
+			must(w.t, w.c.writeSeen(true))
 			w.crash()
 			w.change("theirs")
 			w.as("cp", func() { w.write("doc", "ours") })

@@ -163,10 +163,17 @@ func (w *world) write(name, data string) {
 
 func (w *world) settle() {
 	w.t.Helper()
-	ctx, cancel := context.WithTimeout(w.t.Context(), 10*time.Second)
-	defer cancel()
-	if err := w.c.Flush(ctx); err != nil {
-		w.t.Fatalf("not saved: %+v", w.c.Pending())
+	for left, _ := w.c.Unsaved(); ; { // thousands of files may take long, but each of them is saved soon
+		ctx, cancel := context.WithTimeout(w.t.Context(), 10*time.Second)
+		err := w.c.Flush(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		before := left
+		if left, _ = w.c.Unsaved(); left >= before {
+			w.t.Fatalf("not saved: %+v", w.c.Pending())
+		}
 	}
 }
 
@@ -511,8 +518,8 @@ func TestCrash(t *testing.T) {
 		must(t, err)
 		must(t, h.Truncate(t.Context(), 0))
 		w.put(h, 0, "ours")
+		must(t, h.Sync()) // else it is recovered beside the old one
 		h.Close()
-		time.Sleep(50 * time.Millisecond)
 		w.crash()
 		if n, size := w.c.Unsaved(); n != 1 || size != 4 {
 			t.Fatal(n, size)

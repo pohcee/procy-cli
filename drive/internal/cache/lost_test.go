@@ -173,7 +173,7 @@ func TestSavingNeedsNoSpace(t *testing.T) {
 func TestFailedChangeLeavesTheSave(t *testing.T) {
 	w := newWorld(t, func(o *Options) { o.SaveAfter = 300 * time.Millisecond })
 	w.write("doc", "first save")
-	time.Sleep(50 * time.Millisecond)
+	must(t, w.c.Sync("doc")) // else the notes say already that it is being written
 	again := w.noNotes(w.notes())
 	h, err := w.c.Open("doc", nil, true, "")
 	must(t, err)
