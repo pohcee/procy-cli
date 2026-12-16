@@ -307,7 +307,7 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 		FoldLookup: foldLookup, WindowsNames: m.spec.Target.Kind == remote.KindSMB, ReadOnly: readOnly, Log: m.log,
 	}
 	if m.o.Quick {
-		o.Cache.SaveAfter = 20 * time.Millisecond
+		o.Cache.SaveAfter, o.Patience = 20*time.Millisecond, 500*time.Millisecond
 	}
 	v, err := vfs.New(m.client, o)
 	if err != nil {

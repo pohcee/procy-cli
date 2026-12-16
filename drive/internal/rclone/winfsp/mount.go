@@ -52,6 +52,7 @@ func Mount(v *vfs.VFS, mountpoint string, o Options) (done <-chan error, unmount
 	host := fuse.NewFileSystemHost(fsys)
 	host.SetCapReaddirPlus(true)
 	host.SetCapCaseInsensitive(true)
+	host.SetCapDeleteAccess(true)
 	options := []string{
 		"-o", "attr_timeout=1", "-o", "uid=-1", "-o", "gid=-1", "--FileSystemName=procy", `--VolumePrefix=\procy\` + o.Name,
 	}

@@ -32,6 +32,7 @@ type Options struct {
 	WindowsNames bool
 	ReadOnly     bool
 	Fresh        time.Duration // how long a folder is believed to be as it was listed
+	Patience     time.Duration // how long MayRemove waits for a connection
 	Log          *slog.Logger
 }
 
@@ -98,6 +99,9 @@ func New(r Remote, o Options) (*VFS, error) {
 	}
 	if o.Fresh <= 0 {
 		o.Fresh = 30 * time.Second
+	}
+	if o.Patience <= 0 {
+		o.Patience = 10 * time.Second
 	}
 	v := &VFS{o: o, r: r, log: o.Log, paths: locks{m: map[string]*lock{}}}
 	v.ctx, v.stop = context.WithCancel(context.Background())

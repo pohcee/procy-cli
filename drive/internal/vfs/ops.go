@@ -415,6 +415,26 @@ func (n *Node) Mkdir(ctx context.Context, name string) (*Node, error) {
 	return k, nil
 }
 
+// MayRemove tells whether Remove can work now. Windows asks this, and doesn't tell a program what comes of it later.
+func (v *VFS) MayRemove(ctx context.Context, path string) error {
+	if v.o.ReadOnly {
+		return syscall.EROFS
+	}
+	n, err := v.Lookup(ctx, path)
+	if err != nil {
+		return err
+	}
+	if !n.IsDir() && v.c.Standing(n.Path()) == cache.OnlyHere {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, v.o.Patience)
+	defer cancel()
+	if v.r.WaitConnected(ctx) != nil {
+		return syscall.ETIMEDOUT
+	}
+	return nil
+}
+
 // Remove deletes a file, or an empty folder.
 func (n *Node) Remove(ctx context.Context, name string) error {
 	v := n.v

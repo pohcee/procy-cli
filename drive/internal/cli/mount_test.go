@@ -252,6 +252,7 @@ func TestRealSaves(t *testing.T) {
 func TestRealCrash(t *testing.T) {
 	c := withDrives(t)
 	c.s.Storage.Write("a.txt", "one")
+	c.s.Storage.Write("b.txt", "one")
 	ok(t, "mount", source, c.at)
 	f, err := os.OpenFile(c.path("a.txt"), os.O_WRONLY|os.O_TRUNC, 0)
 	require.NoError(t, err)
@@ -261,6 +262,7 @@ func TestRealCrash(t *testing.T) {
 	_ = f.Close()
 	require.Eventually(t, func() bool { return c.state().Left == 1 }, 5*time.Second, 20*time.Millisecond)
 	require.Equal(t, "two", c.read("a.txt"))
+	require.Error(t, os.Remove(c.path("b.txt"))) // as it stays on the device
 	p, err := os.FindProcess(c.state().Status.PID)
 	require.NoError(t, err)
 	require.NoError(t, p.Kill())

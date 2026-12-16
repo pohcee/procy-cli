@@ -505,6 +505,27 @@ func TestOffline(t *testing.T) {
 	p.device(map[string]string{"dir/f": "over", "dir/g": "unknown", "dir/new": "new"})
 }
 
+func TestMayRemove(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("dir/f", "x")
+	p := newComputer(t, s, "pc", func(o *Options) { o.Patience = 50 * time.Millisecond })
+	p.must(p.v.MayRemove(p.ctx(), "dir/f"))
+	p.must(p.v.MayRemove(p.ctx(), "dir"))
+	if err := p.v.MayRemove(p.ctx(), "dir/g"); err != syscall.ENOENT { //nolint:errorlint // it is that itself
+		t.Fatal(err)
+	}
+	s.Down(true)
+	p.write("dir/new", "only here")
+	p.must(p.v.MayRemove(p.ctx(), "dir/new"))
+	if err := p.v.MayRemove(p.ctx(), "dir/f"); err != syscall.ETIMEDOUT { //nolint:errorlint // it is that itself
+		t.Fatal(err)
+	}
+	p = newComputer(t, s, "other", func(o *Options) { o.ReadOnly = true })
+	if err := p.v.MayRemove(p.ctx(), "dir/f"); err != syscall.EROFS { //nolint:errorlint // it is that itself
+		t.Fatal(err)
+	}
+}
+
 func TestSlowLine(t *testing.T) {
 	s := fakeserver.New(t)
 	s.Delay = 30 * time.Millisecond

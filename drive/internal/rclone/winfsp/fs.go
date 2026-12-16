@@ -364,7 +364,13 @@ func (fsys *FS) Chmod(string, uint32) (errc int) { return 0 }
 func (fsys *FS) Chown(string, uint32, uint32) (errc int) { return 0 }
 
 // Access checks file access permissions.
-func (fsys *FS) Access(string, uint32) (errc int) { return 0 }
+func (fsys *FS) Access(path string, mask uint32) (errc int) {
+	if mask&fuse.DELETE_OK == 0 {
+		return 0
+	}
+	// WinFsp tells nobody when Unlink fails.
+	return translateError(fsys.vfs.MayRemove(bg, names.DecodePath(path)))
+}
 
 // Fsyncdir synchronizes directory contents. All changes of folders are on the device already.
 func (fsys *FS) Fsyncdir(string, bool, uint64) (errc int) { return 0 }
