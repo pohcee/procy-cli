@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -473,5 +474,34 @@ func TestDiskRefusesContents(t *testing.T) {
 			w.settle()
 			w.device(map[string]string{"doc": "once more"})
 		})
+	}
+}
+
+// Many files weren't saved when the computer stopped. The first saves must not end while the others are still found.
+func TestStartWithManyUnsavedFiles(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.SaveAfter = time.Hour })
+	want := map[string]string{}
+	for i := range 300 {
+		name := fmt.Sprint("f", i)
+		h, err := w.c.Open(name, nil, true, "")
+		must(t, err)
+		w.put(h, 0, name)
+		h.Close()
+		want[name] = name
+	}
+	w.until("safe", func() bool {
+		w.c.mu.Lock()
+		defer w.c.mu.Unlock()
+		return !slices.ContainsFunc(w.c.all(), func(it *Item) bool {
+			it.mu.Lock()
+			defer it.mu.Unlock()
+			return it.info.Open
+		})
+	})
+	w.crash()
+	w.settle()
+	w.device(want)
+	if n := w.told(); len(n) != 0 {
+		t.Fatalf("%+v", n)
 	}
 }

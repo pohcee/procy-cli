@@ -304,6 +304,11 @@ func (c *Cache) load() error {
 			_ = os.Remove(filepath.Join(c.dir, name)) // a half-written note
 		}
 	}
+	for _, it := range c.unsavedItems() { // only now, as a save changes what is read above
+		it.mu.Lock()
+		it.queue(0)
+		it.mu.Unlock()
+	}
 	return nil
 }
 
@@ -396,10 +401,7 @@ func (c *Cache) loadItem(id string, crashed, marked bool) {
 		for _, a := range i.After {
 			c.withheld[c.key(a.Name)] = withheld{it: it}
 		}
-		it.mu.Lock()
 		c.count(it, true)
-		it.queue(0)
-		it.mu.Unlock()
 	}
 }
 
