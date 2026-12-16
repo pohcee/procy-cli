@@ -1,6 +1,7 @@
 #!/bin/bash
 
-# Builds the files of a release: the programs for Linux and Windows, the installer for Windows and their checksums.
+# Builds the files of a release: the programs for Linux and Windows, the installer for Windows, the licenses of
+# what the programs contain, and the checksums.
 # Usage: drive/build.sh VERSION FOLDER
 
 set -euo pipefail
@@ -21,5 +22,7 @@ build linux arm64 procy-drive-linux-arm64
 build windows amd64 procy-windows-amd64.exe
 build windows arm64 procy-windows-arm64.exe
 sed "s/@VERSION@/${VERSION}/" install.ps1 >"${OUT}/install.ps1"
+cp internal/licenses/third-party.txt "${OUT}/THIRD-PARTY.txt"
 cd "$OUT"
-sha256sum procy-drive-linux-amd64 procy-drive-linux-arm64 procy-windows-amd64.exe procy-windows-arm64.exe install.ps1 >checksums.txt
+sha256sum procy-drive-linux-amd64 procy-drive-linux-arm64 procy-windows-amd64.exe procy-windows-arm64.exe install.ps1 \
+    THIRD-PARTY.txt >checksums.txt

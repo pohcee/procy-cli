@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/drive"
+	"github.com/pohcee/procy-cli/drive/internal/licenses"
 )
 
 // Version is set when a release is built.
@@ -42,11 +44,18 @@ Sign in:
 
   help [COMMAND]               This help, or that of a command.
   version                      Show the version.
+  licenses                     Show the licenses of what this program contains.
 
 Options:
   --org ORG                    Organization (id or name); else PROCY_ORG, or your default one.
   --profile NAME               A profile with an API token; else PROCY_PROFILE.
   --host HOST                  The Procy server; else PROCY_HOST, or that of the session.
+`
+
+// The license of WinFsp asks for this.
+const winfspNotice = `
+Drives use WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos
+https://github.com/winfsp/winfsp
 `
 
 const usageMount = `Usage: NAME mount [options] DEVICE:FOLDER WHERE
@@ -191,6 +200,9 @@ func (a *app) help(command string) error {
 	if !ok {
 		return fmt.Errorf("unknown command %s (see %s help)", command, a.name)
 	}
+	if command == "" && runtime.GOOS == "windows" {
+		text += winfspNotice
+	}
 	_, err := io.WriteString(a.out, strings.ReplaceAll(text, "NAME", a.name))
 	return err
 }
@@ -242,6 +254,9 @@ func (a *app) run(ctx context.Context, args []string) error {
 	case "version":
 		a.say("%s", Version)
 		return nil
+	case "licenses":
+		_, err := io.WriteString(a.out, licenses.Text)
+		return err
 	}
 	do, ok := map[string]func(context.Context, *params) error{
 		"mount": a.mount, "unmount": a.unmount, "umount": a.unmount, "mounts": a.mounts,

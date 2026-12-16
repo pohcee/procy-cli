@@ -74,7 +74,8 @@
         if ($installed -ge [Version]'2.2') {
             Write-Host "WinFsp $installed is there."
         } else {
-            Write-Host 'Installing WinFsp 2.2, the driver for drives (https://winfsp.dev). Windows asks for an administrator.'
+            Write-Host 'Installing the driver for drives, for which Windows asks for an administrator:'
+            Write-Host 'WinFsp 2.2 - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp'
             $msi = Join-Path $temp 'winfsp.msi'
             Invoke-WebRequest -UseBasicParsing $winfspUrl -OutFile $msi
             $signature = Get-AuthenticodeSignature -LiteralPath $msi

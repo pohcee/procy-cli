@@ -229,6 +229,13 @@ func TestWhatIsMounted(t *testing.T) {
 	require.ErrorContains(t, err, "procy login")
 }
 
+func TestLicenses(t *testing.T) {
+	out := ok(t, "licenses")
+	for _, part := range []string{"WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos", "https://github.com/winfsp/winfsp", "cgofuse", "rclone", "gorilla/websocket"} {
+		require.Contains(t, out, part)
+	}
+}
+
 // Anybody can give a file a name that does something to a terminal.
 func TestNamesArePlain(t *testing.T) {
 	text := waitingFor(&drive.Status{State: remote.Connected, UnsavedFiles: 1, Pending: []cache.Pending{{Path: "a\x1b[2J", Err: "no\x1b]0;x\x07"}}})
