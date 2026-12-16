@@ -64,8 +64,8 @@ fetch_clients_for_table() {
     # Fallback to plain /clients if the server rejects requested fields.
     local endpoint="/clients?sort=name&fields%5Bclients%5D=id,name,hostname,disconnected_at,tunnels&page%5Blimit%5D=500&page%5Boffset%5D=0"
     local response_raw http_code body
-    response_raw=$(procy_api_raw "GET" "$endpoint")
-    http_code=$(tail -n1 <<<"$response_raw")
+    response_raw=$(procy_api_raw "GET" "$endpoint") || exit 1
+    http_code=$(procy_uint "$(tail -n1 <<<"$response_raw")" 0)
     body=$(sed '$ d' <<<"$response_raw")
 
     if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
@@ -73,6 +73,11 @@ fetch_clients_for_table() {
         return 0
     fi
 
+    if [ "$http_code" -eq 403 ]; then
+        procy_fail_response "/clients" "$http_code" "$body"
+    fi
+    # procy_api_raw has tried several times already when the server had a passing failure
+    procy_http_transient "$http_code" && PROCY_CURL_TRIES=1
     procy_api "GET" "/clients"
 }
 
@@ -90,7 +95,7 @@ enrich_clients_for_table() {
         local row id detail_json merged_row
         while IFS= read -r row; do
                 id=$(echo "$row" | jq -r '.id')
-                detail_json=$(procy_api "GET" "/clients/${id}")
+                detail_json=$(procy_api "GET" "/clients/${id}") || exit 1
                 merged_row=$(jq -nc --argjson base "$row" --argjson detail "$(echo "$detail_json" | jq '.data')" '$base + $detail')
             echo "$merged_row" >> "$tmp_rows"
         done < <(echo "$clients_json" | jq -c '.data[]?')

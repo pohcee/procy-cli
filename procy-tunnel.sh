@@ -60,6 +60,47 @@ find_tunnel() {
     fi
 }
 
+# Whether the text is an IPv4 or IPv6 address (and not, say, the page of a hotel's network).
+is_ip_address() {
+    local n='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
+    local ipv4="^${n}\\.${n}\\.${n}\\.${n}\$"
+    local ipv6='^([0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}$'
+    [[ "$1" =~ $ipv4 || "$1" =~ $ipv6 ]]
+}
+
+# Print this computer's public IP address: only connections from it are let into the tunnel.
+public_ip() {
+    local try rc ip why
+    for try in 1 2 3; do
+        rc=0
+        ip=$(curl -s -f --connect-timeout 5 --max-time 8 https://checkip.amazonaws.com) || rc=$?
+        ip="${ip%$'\r'}"
+        if [ "$rc" -ne 0 ]; then
+            why="curl error ${rc}"
+        elif is_ip_address "$ip"; then
+            echo "$ip"
+            return 0
+        else
+            why="the answer is not an IP address"
+        fi
+        # 22 is an HTTP error; anything else that won't pass (a certificate that isn't trusted) ends it
+        [ "$rc" -eq 0 ] || [ "$rc" -eq 22 ] || procy_curl_transient "$rc" || break
+        [ "$try" -eq 3 ] && break
+        procy_notice "could not look up the public IP address (${why}); trying again ($((try + 1)) of 3)..."
+        procy_retry_pause "$try"
+    done
+    fail "Could not determine public IP address, which the tunnel is limited to: no usable answer from checkip.amazonaws.com (${why})."
+}
+
+# Whether a request with this curl exit status and HTTP status may have been carried out although it failed.
+request_unclear() {
+    procy_curl_transient "$1" && return 0
+    case "$2" in
+        502|503|504) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # --- Main Script ---
 main() {
     case "${1:-}" in
@@ -119,15 +160,33 @@ main() {
     tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}")
     if [ -z "${tunnel_info_json}" ]; then
         local my_ip
-        my_ip=$(curl -s https://checkip.amazonaws.com)
-        [ -z "${my_ip}" ] && fail "Could not determine public IP address."
+        my_ip=$(public_ip)
 
-        local tunnel_response_raw
-        tunnel_response_raw=$(procy_api_raw "PUT" "/clients/${client_id}/tunnels?remote=$(urlencode "${remote_param}")&scheme=${scheme}&acl=${my_ip}&idle-timeout-minutes=${idle_timeout_minutes}&protocol=tcp")
-        local http_code
-        http_code=$(tail -n1 <<<"$tunnel_response_raw")
-        local tunnel_response
-        tunnel_response=$(sed '$ d' <<<"$tunnel_response_raw")
+        local endpoint
+        endpoint="/clients/${client_id}/tunnels?remote=$(urlencode "${remote_param}")&scheme=${scheme}&acl=${my_ip}&idle-timeout-minutes=${idle_timeout_minutes}&protocol=tcp"
+        local tunnel_response_raw http_code tunnel_response rc try why
+        for try in 1 2; do
+            rc=0
+            tunnel_response_raw=$(procy_curl "PUT" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}") || rc=$?
+            http_code=$(procy_uint "$(tail -n1 <<<"$tunnel_response_raw")" 0)
+            tunnel_response=$(sed '$ d' <<<"$tunnel_response_raw")
+            if [ "$try" -eq 2 ] || ! request_unclear "$rc" "$http_code"; then
+                break
+            fi
+
+            # The server may have created the tunnel all the same: look before asking for it once more.
+            why="HTTP ${http_code}"
+            [ "$rc" -ne 0 ] && why="curl error ${rc}"
+            procy_notice "no clear answer when creating the tunnel (${why}); checking whether it exists..."
+            procy_retry_pause 3
+            client_info_json=$(procy_api "GET" "/clients/${client_id}")
+            tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}")
+            [ -n "${tunnel_info_json}" ] && break
+        done
+    fi
+    if [ -z "${tunnel_info_json}" ]; then
+        [ "$rc" -ne 0 ] && fail "Cannot reach ${PROCY_HOST} to create a tunnel (curl error ${rc})."
+        procy_check_fatal_status "$http_code"
 
         # If tunnel already exists, fetch it instead of treating it as an error
         if [ "$http_code" -eq 400 ] && echo "${tunnel_response}" | jq -e '.errors[] | select(.code == "ERR_CODE_TUNNEL_TO_PORT_EXIST")' >/dev/null 2>&1; then
@@ -137,10 +196,10 @@ main() {
             [ -z "${tunnel_info_json}" ] && fail "Tunnel to ${remote_param} exists but could not retrieve its details."
         elif [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
             local err_msg
-            err_msg=$(echo "${tunnel_response}" | jq -r '.error.text // .')
+            err_msg=$(procy_printable "$(procy_error_text "${tunnel_response}")")
             fail "Failed to create tunnel for ${client_name}: HTTP ${http_code} - ${err_msg}"
         else
-            tunnel_info_json=$(echo "${tunnel_response}" | jq '.data')
+            tunnel_info_json=$(jq -e '.data | objects' <<<"${tunnel_response}" 2>/dev/null) || fail "Unexpected answer from ${PROCY_HOST} when creating a tunnel."
         fi
     fi
     local lport tunnel_host

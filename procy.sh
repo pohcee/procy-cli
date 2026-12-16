@@ -175,18 +175,18 @@ EOF
     client_name="procy-cli on ${HOSTNAME:-$(uname -n)}"
     client_name="${client_name:0:64}"
     local response code body
-    response="$(procy_curl POST "${root}/cli-login" none "" "$(jq -nc --arg n "$client_name" '{client_name: $n}')")"
+    response="$(procy_curl POST "${root}/cli-login" none "" "$(jq -nc --arg n "$client_name" '{client_name: $n}')")" ||
+        fail "Cannot reach ${host} (curl error $?)."
     code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     body="$(sed '$ d' <<<"$response")"
     case "$code" in
         2??) ;;
-        000) fail "Cannot reach ${host}." ;;
         404|405) fail "${host} does not support 'procy login' (it needs a newer Procy server). Use an API token: PROCY_CREDENTIALS or a profile." ;;
-        429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
+        423|429) procy_fail_banned "$code" ;;
         *) fail "Cannot start the sign-in: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")" ;;
     esac
     local data device_code user_code uri uri_complete expires_in interval
-    data="$(jq -c '.data // .' <<<"$body")"
+    data="$(jq -c '.data // .' <<<"$body" 2>/dev/null)" || fail "Unexpected answer from ${host}/api/v1/cli-login."
     device_code="$(jq -r '.device_code // empty' <<<"$data")"
     user_code="$(jq -r '.user_code // empty' <<<"$data")"
     uri="$(jq -r '.verification_uri // empty' <<<"$data")"
@@ -221,27 +221,51 @@ EOF
     local poll_body
     # secrets reach jq through its environment, not its command line
     poll_body="$(PROCY_JQ_DEVICE_CODE="$device_code" jq -nc --argjson l "$lifetime" '{device_code: $ENV.PROCY_JQ_DEVICE_CODE, token_lifetime: $l}')"
+    # A failed poll is no reason to stop, the code stays valid until the deadline: ask again, a little later each time.
+    local rc problem="" last_problem extra=0
     while :; do
-        sleep "$interval"
-        [ "$(procy_now)" -gt "$deadline" ] && fail "The sign-in code expired before it was approved. Run 'procy login' again."
-        response="$(procy_curl POST "${root}/cli-login/token" none "" "$poll_body")"
+        sleep "$((interval + extra))"
+        if [ "$(procy_now)" -gt "$deadline" ]; then
+            [ -n "$problem" ] && fail "The sign-in code expired, and the last answer was missing: ${problem}. Run 'procy login' again."
+            fail "The sign-in code expired before it was approved. Run 'procy login' again."
+        fi
+        rc=0
+        response="$(procy_curl POST "${root}/cli-login/token" none "" "$poll_body")" || rc=$?
         code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
         body="$(sed '$ d' <<<"$response")"
+        if [ "$rc" -ne 0 ] || procy_http_transient "$code"; then
+            if [ "$rc" -ne 0 ] && ! procy_curl_transient "$rc"; then
+                fail "Lost the connection to ${host} (curl error ${rc})."
+            fi
+            last_problem="$problem"
+            if [ "$rc" -ne 0 ]; then
+                problem="no answer from ${host} (curl error ${rc})"
+            else
+                problem="${host} answered HTTP ${code}"
+            fi
+            [ -z "$last_problem" ] && procy_notice "${problem}; still waiting for approval..."
+            [ "$extra" -lt 15 ] && extra=$((extra + 3))
+            continue
+        fi
+        last_problem="$problem" problem="" extra=0
         case "$code" in
             2??) break ;;
-            429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
-            000) fail "Lost the connection to ${host}." ;;
+            423|429) procy_fail_banned "$code" ;;
         esac
         case "$(procy_error_code "$body")" in
             authorization_pending) ;;
             slow_down) interval="$(procy_uint "$((interval + 5))" 60 1 60)" ;;
-            expired_token) fail "The sign-in code expired before it was approved. Run 'procy login' again." ;;
+            expired_token)
+                # the server forgets the code when it hands out the session, also if that answer got lost
+                [ -n "$last_problem" ] && fail "The connection to ${host} failed during the sign-in, and the code is no longer valid. Run 'procy login' again."
+                fail "The sign-in code expired before it was approved. Run 'procy login' again."
+                ;;
             access_denied) fail "The sign-in was denied in the browser." ;;
             *) fail "Sign-in failed: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")" ;;
         esac
     done
 
-    data="$(jq -c '.data // .' <<<"$body")"
+    data="$(jq -c '.data // .' <<<"$body" 2>/dev/null)" || fail "Unexpected answer from ${host}/api/v1/cli-login/token."
     local token username org expires_at expires
     token="$(jq -r '.token // empty' <<<"$data")"
     username="$(jq -r '.username // empty' <<<"$data")"
@@ -272,7 +296,7 @@ EOF
     fi
 
     # Organization names for the messages and completion (best effort: older servers have no organizations).
-    (procy_session_fetch_orgs >/dev/null 2>&1) || true
+    (PROCY_CURL_TRIES=2 procy_session_fetch_orgs >/dev/null 2>&1) || true
 
     echo "Signed in to ${host} as ${username:-?} in organization $(procy_org_label "$org")." >&2
     local name

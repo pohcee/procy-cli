@@ -13,6 +13,10 @@
 # refuses). Organizations: o1 "Acme" (the session token's), o2 "Beta", o3 "Gamma". Bearer "sess-tok" and any
 # other token are o1, "orgtok-<org>-<n>" are <org>. Clients by name: dev1 in o1 (and for basic auth); far2 in
 # o2 only; dup in o2 and o3.
+# Failures: STUB_FLAKY is a glob for "<METHOD> <URL>" and STUB_FLAKY_SEQ a comma list with one step per matching
+# request (the last one repeats): ok, a curl exit status (e7), an answer cut short (cut), an HTTP status (503), or
+# lost+<one of these>: the server has created the tunnel, but the answer is that one.
+# STUB_IP: what checkip.amazonaws.com answers (default 203.0.113.9).
 FIXTURES="$(dirname "$(readlink -f "$0")")/../fixtures"
 LOG="${STUB_LOG_DIR}"
 printf '%s\n' "$*" >>"${LOG}/curl.argv"
@@ -44,7 +48,8 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         --data-binary) [ "$2" == "@-" ] && body_in="$(cat)"; shift ;;
-        -s) ;;
+        -s|-f) ;;
+        --connect-timeout|--max-time|--speed-limit|--speed-time) shift ;;
         *) url="$1" ;;
     esac
     shift
@@ -56,8 +61,26 @@ else
 fi
 [ -n "$body_in" ] && echo "${method} ${url} ${body_in}" >>"${LOG}/curl.body"
 
+# shellcheck disable=SC2053 # STUB_FLAKY is a glob
+if [ -n "${STUB_FLAKY:-}" ] && [[ "${method} ${url}" == ${STUB_FLAKY} ]]; then
+    n=$(($(cat "${LOG}/flaky.count" 2>/dev/null || echo 0) + 1))
+    echo "$n" >"${LOG}/flaky.count"
+    IFS=',' read -r -a seq <<<"${STUB_FLAKY_SEQ}"
+    step="${seq[$((n - 1))]:-${seq[${#seq[@]} - 1]}}"
+    if [[ "$step" == lost+* ]]; then
+        touch "${LOG}/tunnel.created"
+        step="${step#lost+}"
+    fi
+    case "$step" in
+        ok) ;;
+        e*) [ "${want_code}" -eq 1 ] && printf '\n000'; exit "${step#e}" ;;
+        cut) printf '{"data":[{"partial'; [ "${want_code}" -eq 1 ] && printf '\n200'; exit 18 ;;
+        *) printf '<html>stub %s</html>' "$step"; [ "${want_code}" -eq 1 ] && printf '\n%s' "$step"; exit 0 ;;
+    esac
+fi
+
 if [ "${url}" == "https://checkip.amazonaws.com" ]; then
-    echo "203.0.113.9"
+    echo "${STUB_IP-203.0.113.9}"
     exit 0
 fi
 
@@ -87,6 +110,7 @@ case "${method} ${path}" in
     "GET /clients/c1")
         tunnels="[{\"id\":\"t1\",\"lport\":\"20001\",\"rport\":\"22\"${th}}]"
         [ -n "${STUB_NO_TUNNELS:-}" ] && tunnels="[]"
+        [ -e "${LOG}/tunnel.created" ] && tunnels="[{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"22\"${th}}]"
         body="{\"data\":{\"id\":\"c1\",\"name\":\"dev1\",\"connection_state\":\"${STUB_CLIENT_STATE:-connected}\",\"tunnels\":${tunnels}}}" ;;
     "PUT /clients/c1/tunnels?"*) body="{\"data\":{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"2222\"${th}}}" ;;
     "GET /vault?filter%5Bclient_id%5D=c1") body='{"data":[{"id":7,"key":"ssh-user"}]}' ;;

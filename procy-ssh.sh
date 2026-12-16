@@ -45,10 +45,13 @@ shift
 [ $VERBOSE -eq 1 ] && echo "[verbose] Getting tunnel for client: $clientName"
 
 # procy-tunnel's stderr is kept apart from its user|host|port output: passed on when it succeeds (e.g. the
-# organization a client was found in), shown as the root cause when it fails.
+# organization a client was found in), shown as the root cause when it fails. Its messages that it is trying again
+# come at once, through file descriptor 3.
 TUNNEL_ERR=$(mktemp)
 trap 'rm -f "$TUNNEL_ERR"' EXIT
-if SSH_CONN=$("$PROCY_TUNNEL" "$clientName" 2>"$TUNNEL_ERR"); then
+exec 3>&2
+if SSH_CONN=$(PROCY_NOTICE_FD=3 "$PROCY_TUNNEL" "$clientName" 2>"$TUNNEL_ERR"); then
+  exec 3>&-
   [ -s "$TUNNEL_ERR" ] && cat "$TUNNEL_ERR" >&2
 else
   TUNNEL_EXIT_CODE=$?
