@@ -84,9 +84,12 @@ func (it *Item) settle(ctx context.Context) error {
 	inTurn := it.info.Open && it.info.Size <= wholeUpTo // a large one would let all others wait for long
 	it.mu.Unlock()
 	if inTurn {
+		done := tick("turn")
 		select {
 		case it.c.syncs <- struct{}{}:
 			defer func() { <-it.c.syncs }()
+			done()
+			defer tick("turn, used")()
 		case <-ctx.Done():
 			return nil
 		}
@@ -233,7 +236,9 @@ func (it *Item) send(ctx context.Context) error {
 				n.Sent = append(n.Sent, s)
 			}
 		})
+		done := tick("put")
 		e, err := it.c.r.Put(ctx, i.target(), i.Size, mtime, i.Base.expect(), fd)
+		done()
 		code := remote.Code(err)
 		switch {
 		case err == nil && e.Size == i.Size:
@@ -588,6 +593,7 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		it.mu.Unlock()
 		c.mu.Unlock()
 	}
+	defer tick("saved, locked")()
 	over, by := it.info.Over, it.info.By
 	it.info.From, it.info.Base, it.info.Sent, it.info.Over = VersionOf(e), nil, nil, nil
 	it.info.Dirty, it.info.Open, it.info.Recovered, it.info.SaveAs = false, false, false, ""

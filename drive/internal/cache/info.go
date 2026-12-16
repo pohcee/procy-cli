@@ -133,16 +133,26 @@ func (i *info) write(path string, sync bool) error {
 		return err
 	}
 	tmp := path + ".new"
+	k := fmt.Sprintf("note %t: ", sync)
+	done := tick(k + "create")
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: our own folder
+	done()
 	if err != nil {
 		return err
 	}
 	_, err = f.Write(b)
 	if err == nil && sync {
+		done = tick(k + "sync")
 		err = f.Sync()
+		done()
 	}
-	if err = errors.Join(err, f.Close()); err == nil {
-		err = patiently(func() error { return replaceFile(tmp, path, sync) })
+	done = tick(k + "close")
+	err = errors.Join(err, f.Close())
+	done()
+	if err == nil {
+		done = tick(k + "rename")
+		err = patiently(func() error { done := tick(k + "rename, a try"); defer done(); return replaceFile(tmp, path, sync) })
+		done()
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -180,6 +190,7 @@ func patiently(do func() error) error {
 }
 
 func openData(path string) (*os.File, error) {
+	defer tick("open data")()
 	return osfile.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 }
 

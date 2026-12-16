@@ -129,6 +129,7 @@ func (it *Item) mark() {
 	if it.marked {
 		return
 	}
+	defer tick("mark")()
 	f, err := os.OpenFile(it.markFile(), os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: our own folder
 	if err == nil {
 		err = f.Close()
@@ -364,7 +365,9 @@ func (h *Handle) Sync() error {
 func (it *Item) finish() error {
 	fd, err := it.file()
 	if err == nil {
+		done := tick("sync data")
 		err = fd.Sync()
+		done()
 	}
 	if err != nil {
 		return err
