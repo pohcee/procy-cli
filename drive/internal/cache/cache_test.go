@@ -625,7 +625,10 @@ func TestRefusedSaveIsKeptAndTriedAgain(t *testing.T) {
 		return nil
 	})
 	w.write("f", "ours")
-	time.Sleep(300 * time.Millisecond)
+	for begin := time.Now(); len(w.told()) == 0 && time.Since(begin) < 10*time.Second; {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond) // it is tried again meanwhile, and not told again
 	n := w.told()
 	if len(n) != 1 || n[0].Kind != NoticeFailed || !strings.Contains(n[0].Err, "full") {
 		t.Fatalf("%+v", n)
@@ -696,7 +699,9 @@ func TestRemovedWhileOpen(t *testing.T) {
 	h.Close()
 	w.settle()
 	w.device(map[string]string{"f": "another"})
+	w.c.mu.Lock() // the notes are written under it
 	files, _ := os.ReadDir(filepath.Join(w.dir, "files"))
+	w.c.mu.Unlock()
 	if len(files) != 3 { // the contents, the notes and a mark
 		t.Fatal(files)
 	}

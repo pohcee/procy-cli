@@ -19,7 +19,7 @@ type settling struct {
 	done  chan struct{}
 }
 
-const maxGroup = 256
+const maxGroup = 16 // none of them is safe, or sent, before all are on the disk
 
 // settle finishes the file of a save.
 func (it *Item) settle(j *job) error {
