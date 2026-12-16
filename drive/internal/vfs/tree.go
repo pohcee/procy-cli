@@ -35,6 +35,9 @@ type Options struct {
 	Log          *slog.Logger
 }
 
+// clock is for tests: that of Windows stands still for up to 16 ms, so it can't tell what was first. Cache.Next can.
+var clock = time.Now
+
 // VFS is the file system.
 type VFS struct {
 	o    Options
@@ -61,7 +64,7 @@ type Node struct {
 	parent  *Node
 	entry   remote.Entry
 	at      time.Time // when that was so
-	own     time.Time // when we changed it here; a listing that began before doesn't count
+	own     int64     // when we changed it here, as Cache.Next counts; a listing that began before doesn't count
 	guard   string    // see VFS.Rename
 	from    string    // where it was before a program moved it away
 	by      string    // that program
@@ -71,8 +74,9 @@ type Node struct {
 	listed  time.Time
 	took    time.Duration // the last listing
 	loading *loading
-	told    bool // why it can't be listed
-	removed map[string]time.Time
+	told    bool             // why it can't be listed
+	removed map[string]int64 // as own
+	doubted int64            // as own: when somebody said that the listing is wrong
 
 	// Aux is for the one who mounts the VFS.
 	Aux any
@@ -97,7 +101,7 @@ func New(r Remote, o Options) (*VFS, error) {
 	}
 	v := &VFS{o: o, r: r, log: o.Log, paths: locks{m: map[string]*lock{}}}
 	v.ctx, v.stop = context.WithCancel(context.Background())
-	v.root = &Node{v: v, entry: remote.Entry{Dir: true}, kids: map[string]*Node{}, removed: map[string]time.Time{}}
+	v.root = &Node{v: v, entry: remote.Entry{Dir: true}, kids: map[string]*Node{}, removed: map[string]int64{}}
 	ready := make(chan struct{}) // the cache saves at once what an earlier run left
 	saved, stale := o.Cache.Saved, o.Cache.Stale
 	co := o.Cache
@@ -247,7 +251,7 @@ func (n *Node) find(name string) *Node {
 func (n *Node) newNode(e remote.Entry) *Node {
 	k := &Node{v: n.v, parent: n, entry: e}
 	if e.Dir {
-		k.kids, k.removed = map[string]*Node{}, map[string]time.Time{}
+		k.kids, k.removed = map[string]*Node{}, map[string]int64{}
 	}
 	return k
 }
@@ -259,9 +263,9 @@ func (n *Node) set(e remote.Entry, own bool) *Node {
 		k = n.newNode(e)
 		n.kids[e.Name] = k
 	}
-	k.entry, k.at = e, time.Now()
+	k.entry, k.at = e, clock()
 	if own {
-		k.own = k.at
+		k.own = n.v.c.Next()
 		delete(n.removed, e.Name)
 	}
 	return k
@@ -271,7 +275,7 @@ func (n *Node) set(e remote.Entry, own bool) *Node {
 func (n *Node) drop(k *Node) {
 	if n.kids[k.entry.Name] == k {
 		delete(n.kids, k.entry.Name)
-		n.removed[k.entry.Name] = time.Now()
+		n.removed[k.entry.Name] = n.v.c.Next()
 	}
 }
 
@@ -288,7 +292,7 @@ func (n *Node) fresh(ctx context.Context, age time.Duration) error {
 		return syscall.ENOTDIR
 	}
 	age = min(max(age, 20*n.took), 5*time.Minute)
-	if !n.listed.IsZero() && time.Since(n.listed) <= age {
+	if !n.listed.IsZero() && clock().Sub(n.listed) < age {
 		n.v.mu.Unlock()
 		return nil
 	}
@@ -314,7 +318,7 @@ func (n *Node) fresh(ctx context.Context, age time.Duration) error {
 
 func (n *Node) load(l *loading, path string) {
 	v := n.v
-	begin := time.Now()
+	begin, since := clock(), v.c.Next()
 	all, err := v.r.List(v.ctx, path)
 	var here []cache.Local
 	changed := map[string]bool{}
@@ -344,20 +348,20 @@ func (n *Node) load(l *loading, path string) {
 	}
 	there := make(map[string]bool, len(all))
 	for _, e := range all {
-		if t, ok := n.removed[e.Name]; ok && t.After(begin) {
+		if t, ok := n.removed[e.Name]; ok && t > since {
 			continue
 		}
-		if len(n.removed) > 0 && v.c.Withheld(join(path, e.Name), begin) {
+		if len(n.removed) > 0 && v.c.Withheld(join(path, e.Name), since) {
 			continue
 		}
 		there[e.Name] = true
-		if k := n.kids[e.Name]; k != nil && k.own.After(begin) && k.IsDir() == e.Dir {
+		if k := n.kids[e.Name]; k != nil && k.own > since && k.IsDir() == e.Dir {
 			continue
 		}
 		n.set(e, false).at = begin
 	}
 	for name, k := range n.kids {
-		if !there[name] && !k.own.After(begin) && !changed[name] {
+		if !there[name] && k.own <= since && !changed[name] {
 			delete(n.kids, name)
 		}
 	}
@@ -369,11 +373,14 @@ func (n *Node) load(l *loading, path string) {
 		}
 	}
 	for name, t := range n.removed {
-		if t.Before(begin) && !v.c.Withheld(join(path, name), begin) {
+		if t < since && !v.c.Withheld(join(path, name), since) {
 			delete(n.removed, name)
 		}
 	}
-	n.listed, n.took = begin, time.Since(begin)
+	n.listed, n.took = begin, clock().Sub(begin)
+	if n.doubted > since {
+		n.listed = time.Time{}
+	}
 }
 
 func base(path string) string { return path[strings.LastIndexByte(path, '/')+1:] }
@@ -473,9 +480,9 @@ func (v *VFS) stale(path string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if d := v.at(dir(path)); d != nil && d.IsDir() {
-		d.listed = time.Time{}
+		d.listed, d.doubted = time.Time{}, v.c.Next()
 		if k := d.find(base(path)); k != nil {
-			k.own, k.at = time.Time{}, time.Time{}
+			k.own, k.at = 0, time.Time{}
 		}
 	}
 }
@@ -487,11 +494,11 @@ func (v *VFS) Space(ctx context.Context) (total, free int64) {
 	v.mu.Lock()
 	at := v.spaceAt
 	v.mu.Unlock()
-	if time.Since(at) > 30*time.Second {
+	if clock().Sub(at) > 30*time.Second {
 		if t, f, err := v.r.Space(ctx); err == nil {
 			v.total, v.free = t, f
 			v.mu.Lock()
-			v.spaceAt = time.Now()
+			v.spaceAt = clock()
 			v.mu.Unlock()
 		}
 	}

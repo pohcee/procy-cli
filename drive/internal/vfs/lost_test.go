@@ -32,7 +32,14 @@ func (p *computer) tells(kinds ...string) {
 }
 
 // The answer to touch is the file as it is now. It isn't the one that was read if somebody else changed it.
-func TestTouchHidesNoChange(t *testing.T) {
+func TestTouchHidesNoChange(t *testing.T) { touchHidesNoChange(t) }
+
+func TestTouchHidesNoChangeWithACoarseClock(t *testing.T) {
+	coarseClock(t)
+	touchHidesNoChange(t)
+}
+
+func touchHidesNoChange(t *testing.T) {
 	s := fakeserver.New(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", nil)

@@ -133,7 +133,7 @@ func (n *Node) now(ctx context.Context, path string, age time.Duration) (*remote
 	v.mu.Lock()
 	e, at := n.entry, n.at
 	v.mu.Unlock()
-	if time.Since(at) <= age {
+	if clock().Sub(at) < age {
 		return &e, nil
 	}
 	now, err := v.r.Stat(ctx, path)
@@ -148,7 +148,7 @@ func (n *Node) now(ctx context.Context, path string, age time.Duration) (*remote
 	v.mu.Lock()
 	if now.Dir == n.IsDir() {
 		now.Name = n.entry.Name
-		n.entry, n.at = *now, time.Now()
+		n.entry, n.at = *now, clock()
 	}
 	v.mu.Unlock()
 	return now, nil
@@ -372,7 +372,7 @@ func (n *Node) SetTime(ctx context.Context, t time.Time) error {
 	}
 	v.mu.Lock()
 	e.Name = n.entry.Name
-	n.entry, n.at, n.own = *e, time.Now(), time.Now()
+	n.entry, n.at, n.own = *e, clock(), v.c.Next()
 	v.mu.Unlock()
 	if was != nil {
 		v.c.Same(path, was, e)
@@ -410,8 +410,8 @@ func (n *Node) Mkdir(ctx context.Context, name string) (*Node, error) {
 	if old := n.kids[name]; old != nil {
 		n.drop(old)
 	}
-	k := n.set(remote.Entry{Name: name, Dir: true, MTime: time.Now().UnixNano()}, true)
-	k.listed = time.Now()
+	k := n.set(remote.Entry{Name: name, Dir: true, MTime: clock().UnixNano()}, true)
+	k.listed = clock()
 	return k, nil
 }
 
@@ -549,7 +549,7 @@ func (v *VFS) keepOther(ctx context.Context, k *Node, path string) (kept bool, _
 }
 
 func (v *VFS) notice(n cache.Notice) {
-	n.At = time.Now()
+	n.At = clock()
 	if v.o.Cache.Notice != nil {
 		v.o.Cache.Notice(n)
 	}
@@ -697,7 +697,7 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 	}
 	v.c.Rename(from, dest, cache.Renamed{Now: e, Replaced: replaced, By: by, Ours: ours})
 	v.mu.Lock()
-	k.entry, k.at = *e, time.Now()
+	k.entry, k.at = *e, clock()
 	if guard != "" {
 		k.guard = guard
 	}
@@ -741,7 +741,7 @@ func (v *VFS) renameBeside(ctx context.Context, k *Node, from, dest string, by [
 	if d != nil {
 		old = d.kids[base(to)]
 	}
-	k.entry, k.at = *e, time.Now()
+	k.entry, k.at = *e, clock()
 	v.mu.Unlock()
 	if d != nil {
 		v.move(k, from, d, base(to), old)
@@ -764,7 +764,7 @@ func (v *VFS) move(k *Node, from string, to *Node, name string, target *Node) {
 	for key, x := range k.parent.kids {
 		if x == k {
 			delete(k.parent.kids, key)
-			k.parent.removed[key] = time.Now()
+			k.parent.removed[key] = v.c.Next()
 		}
 	}
 	if k.from == "" {
@@ -774,7 +774,7 @@ func (v *VFS) move(k *Node, from string, to *Node, name string, target *Node) {
 	if k.from == k.path() {
 		k.from = ""
 	}
-	k.own = time.Now()
+	k.own = v.c.Next()
 	to.kids[name] = k
 	delete(to.removed, name)
 }
@@ -817,7 +817,7 @@ func (n *Node) renameDir(ctx context.Context, to *Node, newName string) error {
 	}
 	v.c.RenameDir(from, dest)
 	v.mu.Lock()
-	n.entry, n.at = *e, time.Now()
+	n.entry, n.at = *e, clock()
 	v.mu.Unlock()
 	v.move(n, from, to, newName, target)
 	return nil

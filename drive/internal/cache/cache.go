@@ -263,6 +263,9 @@ func (c *Cache) key(name string) string {
 
 func (c *Cache) next() int64 { return c.seq.Add(1) }
 
+// Next returns a higher number each time, to tell what was first.
+func (c *Cache) Next() int64 { return c.next() }
+
 func newID() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
@@ -895,7 +898,7 @@ func (c *Cache) keepTidy() {
 func (c *Cache) tidyNotes() {
 	c.mu.Lock()
 	for k, w := range c.withheld {
-		if !w.over.IsZero() && time.Since(w.over) > 10*time.Minute {
+		if w.over != 0 && time.Since(w.at) > 10*time.Minute {
 			delete(c.withheld, k)
 		}
 	}

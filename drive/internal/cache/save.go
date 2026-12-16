@@ -444,15 +444,16 @@ func (c *Cache) Withhold(name string, v *Version, until string) bool {
 
 type withheld struct {
 	it   *Item
-	over time.Time // when it was deleted on the device
+	over int64 // when it was deleted on the device, as Next counts
+	at   time.Time
 }
 
-// Withheld tells whether the device had a file since a time only because of Withhold.
-func (c *Cache) Withheld(name string, since time.Time) bool {
+// Withheld tells whether the device had a file only because of Withhold since the moment that Next gave a number for.
+func (c *Cache) Withheld(name string, since int64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w, ok := c.withheld[c.key(name)]
-	return ok && (w.over.IsZero() || w.over.After(since))
+	return ok && (w.over == 0 || w.over > since)
 }
 
 // Release ends a Withhold, as the name is used again, and returns what the device has under it. Nil: there was none.
@@ -460,7 +461,7 @@ func (c *Cache) Release(name string) *Version {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w, ok := c.withheld[c.key(name)]
-	if !ok || !w.over.IsZero() {
+	if !ok || w.over != 0 {
 		return nil
 	}
 	delete(c.withheld, c.key(name))
@@ -484,7 +485,7 @@ func (c *Cache) Release(name string) *Version {
 func (c *Cache) ReleaseIn(name string) (names []string) {
 	c.mu.Lock()
 	for k, w := range c.withheld {
-		if !w.over.IsZero() {
+		if w.over != 0 {
 			continue
 		}
 		w.it.mu.Lock()
@@ -527,7 +528,7 @@ func (it *Item) deleteAfter(ctx context.Context) error {
 		}
 		c.mu.Lock()
 		if c.withheld[c.key(a.Name)].it == it {
-			c.withheld[c.key(a.Name)] = withheld{over: time.Now()}
+			c.withheld[c.key(a.Name)] = withheld{over: c.next(), at: time.Now()}
 		}
 		c.mu.Unlock()
 		it.note(func(n *info) { n.After = slices.DeleteFunc(n.After, func(b after) bool { return a == b }) })
@@ -549,9 +550,20 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	if c.o.Saved != nil {
 		c.o.Saved(name, e)
 	}
-	for {
+	for told := false; ; {
 		if err := it.deleteAfter(ctx); err != nil {
 			return err
+		}
+		if !told { // before the notes say that all is saved: after a crash, better twice than never
+			told = true
+			switch {
+			case i.Recovered && i.SaveAs != "":
+				c.notice(Notice{Kind: NoticeRecovered, Path: i.Name, Copy: name})
+			case i.Half:
+				c.notice(Notice{Kind: NoticeRecovered, Path: name})
+			case i.NewCopy:
+				c.notice(Notice{Kind: NoticeConflict, Path: i.Name, Copy: name})
+			}
 		}
 		c.mu.Lock()
 		it.mu.Lock()
@@ -621,14 +633,6 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		case remote.Code(err) == remote.CodeChanged && c.o.Stale != nil:
 			c.o.Stale(name)
 		}
-	}
-	switch {
-	case i.Recovered && i.SaveAs != "":
-		c.notice(Notice{Kind: NoticeRecovered, Path: i.Name, Copy: name})
-	case i.Half:
-		c.notice(Notice{Kind: NoticeRecovered, Path: name})
-	case i.NewCopy:
-		c.notice(Notice{Kind: NoticeConflict, Path: i.Name, Copy: name})
 	}
 	return nil
 }

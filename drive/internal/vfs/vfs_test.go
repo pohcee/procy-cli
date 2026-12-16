@@ -566,7 +566,20 @@ func TestHostileServer(t *testing.T) {
 
 // TestManyAtOnce has programs do all sorts of things at the same time, with breaks. Each has its own folder, so it must
 // find there what it left.
-func TestManyAtOnce(t *testing.T) {
+func TestManyAtOnce(t *testing.T) { manyAtOnce(t) }
+
+// With a clock that stands still most of the time, as that of Windows.
+func TestManyAtOnceWithACoarseClock(t *testing.T) {
+	coarseClock(t)
+	manyAtOnce(t)
+}
+
+func coarseClock(t *testing.T) {
+	clock = func() time.Time { return time.Now().Truncate(16 * time.Millisecond) }
+	t.Cleanup(func() { clock = time.Now })
+}
+
+func manyAtOnce(t *testing.T) {
 	s := fakeserver.New(t)
 	p := newComputer(t, s, "pc", func(o *Options) { o.Fresh = 20 * time.Millisecond })
 	var mu sync.Mutex
