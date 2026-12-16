@@ -118,6 +118,13 @@ assert_eq "rport-tunnel without tunnel_host uses RPORT_HOST fallback" "admin|old
 run "${NEW[@]}" STUB_TUNNEL_HOST=null "${ROOT}/procy-tunnel.sh" dev1
 assert_eq "procy-tunnel with tunnel_host null uses PROCY_HOST" "admin|new.example|20001" "$OUT"
 
+# The remote desktop of a Windows device needs no SSH username.
+run "${NEW[@]}" STUB_SSH_USERNAME= STUB_NO_TUNNELS=1 "${ROOT}/procy-tunnel.sh" dev1 3389
+assert_eq "procy-tunnel to 3389 works without an SSH username" 0 "$RC"
+assert_eq "and leaves it empty" "|new.example|20002" "$OUT"
+assert_contains "its tunnel is for remote desktop" "$CURL_LOG" "remote=3389&scheme=rdp&"
+if grep -q ssh-username <<<"$CURL_LOG"; then assert_eq "it doesn't ask for an SSH username" "" "asked"; fi
+
 # New tunnel (PUT) on a cluster: tunnel_host from the PUT response.
 run "${NEW[@]}" STUB_NO_TUNNELS=1 STUB_TUNNEL_HOST=node3.example "${ROOT}/procy-tunnel.sh" dev1 2222
 assert_eq "procy-tunnel creates a tunnel and uses its tunnel_host" "admin|node3.example|20002" "$OUT"

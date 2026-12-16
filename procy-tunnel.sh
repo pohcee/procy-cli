@@ -37,7 +37,8 @@ Usage: $0 <client_name> [remote_port] [remote_host]
   on the client's network (e.g. a device on its LAN):
     prints: <tunnel-host>|<tunnel-port>
 
-  remote_port defaults to 22.
+  remote_port defaults to 22. For 3389 (remote desktop) no SSH username is
+  needed, and <ssh-user> is empty.
   -h, --help  Show this help message.
 EOF
     exit "$exit_code"
@@ -95,20 +96,20 @@ main() {
     client_info_json=$(procy_api "GET" "/clients/${client_id}")
     [ "$(echo "${client_info_json}" | jq -r '.data.connection_state')" != "connected" ] && fail "Client ${client_name} is not connected."
 
-    # 3. Get the SSH username (only needed when tunneling to the client itself)
+    # 3. Get the SSH username (only needed when tunneling to the client itself, and not for its remote desktop)
     local ssh_user=""
-    if [ -z "${remote_host}" ]; then
+    if [ -z "${remote_host}" ] && [ "${remote_port}" -ne 3389 ]; then
         ssh_user=$(procy_get_client_ssh_username "${client_id}" "${client_name}")
     fi
 
     # 4. Determine the tunnel target: the client itself (scheme=ssh) or a host
     # reachable through it (scheme=other, or rdp), and the matching idle timeout.
     local scheme="ssh"
+    [ "${remote_port}" -eq 3389 ] && scheme="rdp" # so Procy offers to connect to it
     local remote_param="${remote_port}"
     local idle_timeout_minutes=5
     if [ -n "${remote_host}" ]; then
-        scheme="other"
-        [ "${remote_port}" -eq 3389 ] && scheme="rdp" # so Procy offers to connect to it
+        [ "${remote_port}" -eq 3389 ] || scheme="other"
         remote_param="${remote_host}:${remote_port}"
         idle_timeout_minutes=60
     fi
