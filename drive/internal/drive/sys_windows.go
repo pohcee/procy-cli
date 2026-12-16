@@ -2,6 +2,7 @@ package drive
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -42,11 +43,15 @@ func Prepare(to string) (path string, made bool, _ error) {
 
 // CheckSystem tells what is missing to mount drives.
 func CheckSystem() error {
-	if winfsp.Installed() {
-		return nil
+	const how = "Install it once, as an administrator: winget install WinFsp.WinFsp\nor from https://winfsp.dev/rel/"
+	major, minor := winfsp.Version()
+	switch {
+	case major == 0:
+		return errors.New("Windows needs WinFsp for drives. " + how) //nolint:staticcheck // ST1005: a name
+	case major < 2 || major == 2 && minor < 2: // CVE-2026-7162
+		return fmt.Errorf("WinFsp %d.%d has a known security hole, and 2.2 doesn't. %s", major, minor, how)
 	}
-	return errors.New("Windows needs WinFsp for drives. Install it once, as an administrator: winget install WinFsp.WinFsp\n" + //nolint:staticcheck // ST1005: a name
-		"or from https://winfsp.dev/rel/")
+	return nil
 }
 
 var notInNames = regexp.MustCompile(`[<>:"/\\|?*,;=\x00-\x1f]+`)

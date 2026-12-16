@@ -2,10 +2,11 @@ package winfsp
 
 import (
 	"errors"
-	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -37,17 +38,28 @@ func Mountpoint(typed string) (string, error) {
 	return letter + ":", nil
 }
 
-// Installed tells whether WinFsp is there.
-func Installed() bool {
+// Version returns the version of WinFsp, or zeros if it isn't there.
+func Version() (major, minor int) {
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SOFTWARE\WinFsp`, registry.QUERY_VALUE|registry.WOW64_32KEY)
 	if err != nil {
-		return false
+		return 0, 0
 	}
 	defer func() { _ = k.Close() }()
 	dir, _, err := k.GetStringValue("InstallDir")
 	if err != nil {
-		return false
+		return 0, 0
 	}
-	_, err = os.Stat(filepath.Join(dir, "bin"))
-	return err == nil
+	arch := map[string]string{"amd64": "x64", "arm64": "a64"}[runtime.GOARCH]
+	path := filepath.Join(dir, "bin", "winfsp-"+arch+".dll")
+	size, err := windows.GetFileVersionInfoSize(path, nil)
+	if err != nil || size == 0 {
+		return 0, 0
+	}
+	b := make([]byte, size)
+	var info *windows.VS_FIXEDFILEINFO
+	if windows.GetFileVersionInfo(path, 0, size, unsafe.Pointer(&b[0])) != nil || //nolint:gosec // G103: the API
+		windows.VerQueryValue(unsafe.Pointer(&b[0]), `\`, unsafe.Pointer(&info), &size) != nil { //nolint:gosec // G103: the API
+		return 0, 0
+	}
+	return int(info.FileVersionMS >> 16), int(info.FileVersionMS & 0xffff)
 }

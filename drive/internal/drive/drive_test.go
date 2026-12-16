@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/address"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/cache"
 	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 	"github.com/pohcee/procy-cli/drive/internal/vfs"
@@ -303,4 +305,22 @@ func TestNoSecretInFiles(t *testing.T) {
 		return err
 	}))
 	require.Greater(t, found, 2)
+}
+
+func TestManyNotices(t *testing.T) {
+	var told []string
+	var mu sync.Mutex
+	notifyUser, noticePause = func(s string) { mu.Lock(); told = append(told, s); mu.Unlock() }, 50*time.Millisecond
+	t.Cleanup(func() { notifyUser, noticePause = notify, 15*time.Second })
+	m := &mounted{spec: &Spec{Mount: "P:"}, dir: t.TempDir(), log: slog.New(slog.DiscardHandler), more: -1}
+	for range 100 {
+		m.notice(cache.Notice{Kind: cache.NoticeConflict, Path: "a", Copy: "b"})
+	}
+	require.Eventually(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.more == -1 }, 5*time.Second, time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, "a was changed by somebody else too. Your version is in b.", told[0])
+	require.Contains(t, told[1], "There is more to know about the files of P: (")
+	require.Less(t, len(told), 10)
+	require.Len(t, readNotices(m.dir), maxNotices)
 }

@@ -44,7 +44,12 @@ const (
 	cacheAge  = 7 * 24 * time.Hour
 )
 
-var mountFS = mount // for tests
+// For tests.
+var (
+	mountFS     = mount
+	notifyUser  = notify
+	noticePause = 15 * time.Second
+)
 
 type mounted struct {
 	spec   *Spec
@@ -58,6 +63,7 @@ type mounted struct {
 	info    remote.Info
 	isOn    bool // it is mounted
 	failed  error
+	more    int // notices since the last message to the person; -1 if the next one is to be shown at once
 	changed chan struct{}
 	asker   chan *relay // the first command that attaches
 	wantEnd chan *ending
@@ -91,7 +97,7 @@ func Run(ctx context.Context, key string, o RunOptions) error {
 	spec.Auth.Secret = o.Secret
 	m := &mounted{
 		spec: spec, dir: dir, o: o, log: slog.New(slog.NewTextHandler(o.Log, nil)),
-		changed: make(chan struct{}), asker: make(chan *relay, 1), wantEnd: make(chan *ending),
+		changed: make(chan struct{}), asker: make(chan *relay, 1), wantEnd: make(chan *ending), more: -1,
 	}
 	l, err := listen(dir)
 	if err != nil {
@@ -339,7 +345,28 @@ func (m *mounted) end(e *ending, unmount func() error) error {
 func (m *mounted) notice(n cache.Notice) {
 	m.log.Warn("notice", "kind", n.Kind)
 	addNotice(m.dir, n)
-	notify(Explain(n))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.more >= 0 {
+		m.more++
+		return
+	}
+	m.more = 0
+	notifyUser(Explain(n))
+	time.AfterFunc(noticePause, m.moreNotices)
+}
+
+// moreNotices makes one message of all those that came meanwhile, as a hundred windows help nobody.
+func (m *mounted) moreNotices() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.more == 0 {
+		m.more = -1
+		return
+	}
+	notifyUser(fmt.Sprintf("There is more to know about the files of %s (%d messages). To see it, run: procy mounts", m.spec.Mount, m.more))
+	m.more = 0
+	time.AfterFunc(noticePause, m.moreNotices)
 }
 
 func (m *mounted) status() *Status {
