@@ -48,7 +48,7 @@ func TestPowerCut(t *testing.T) {
 		must(t, h.Sync())
 		h.Close()
 		if known {
-			must(t, os.WriteFile(w.notes(), before, 0o600))
+			must(t, os.WriteFile(w.notes(), before, 0o600)) //nolint:gosec // G703: a test
 		} else {
 			must(t, os.Remove(w.notes()))
 		}

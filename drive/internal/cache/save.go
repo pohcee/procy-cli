@@ -279,7 +279,7 @@ func (i *info) ambiguous(mtime int64) bool {
 // nil if it is too early to tell.
 func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited int) (_ *info, done bool, err error) {
 	// What was sent stays in the notes: the server may finish a save after the connection is gone.
-	again := func(base *Version) (*info, bool, error) {
+	again := func(base *Version) (*info, bool, error) { //nolint:unparam // as judge returns it
 		return it.note(func(n *info) { n.Base = base }), false, nil
 	}
 	if now == nil {

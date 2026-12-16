@@ -175,14 +175,6 @@ func All() ([]Known, error) {
 	return all, nil
 }
 
-func known() (specs []*Spec) {
-	all, _ := All()
-	for _, k := range all {
-		specs = append(specs, k.Spec)
-	}
-	return specs
-}
-
 func look(key string, spec *Spec) Known {
 	k := Known{Key: key, Spec: spec}
 	dir, _ := Dir(key)

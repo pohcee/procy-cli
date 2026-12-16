@@ -142,7 +142,8 @@ func (m *mounted) ejected(ctx context.Context) {
 	tell := time.After(t.eject)
 	for {
 		select {
-		case <-over:
+		case err := <-over:
+			m.log.Info("the last saves", "err", err)
 			if ctx.Err() != nil {
 				m.lastSaves(context.WithoutCancel(ctx), 5*time.Second)
 			}

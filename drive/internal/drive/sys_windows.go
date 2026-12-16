@@ -53,6 +53,14 @@ func CheckSystem() error {
 	return nil
 }
 
+func known() (specs []*Spec) {
+	all, _ := All()
+	for _, k := range all {
+		specs = append(specs, k.Spec)
+	}
+	return specs
+}
+
 func mount(v *vfs.VFS, s *Spec, readOnly bool) (gone <-chan error, unmount func() error, _ error) {
 	if _, err := winfsp.Mountpoint(s.Mount); err != nil { // something may have taken the letter before this sign-in
 		return nil, nil, err

@@ -63,9 +63,9 @@ func (s *screen) count() int {
 }
 
 // saved waits until the device has a.txt.
-func (b *bench) saved(data string) {
+func (b *bench) saved() {
 	b.t.Helper()
-	require.Eventually(b.t, func() bool { got, _ := b.s.Storage.Read("a.txt"); return got == data }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(b.t, func() bool { got, _ := b.s.Storage.Read("a.txt"); return got == "one" }, 5*time.Second, 10*time.Millisecond)
 }
 
 // Unmounted with the tools of the system, while files aren't saved.
@@ -86,7 +86,7 @@ func TestEject(t *testing.T) {
 		require.NoError(t, <-over)
 		b.s.Down(false)
 		b.run(false)
-		b.saved("one")
+		b.saved()
 	})
 	t.Run("mount", func(t *testing.T) {
 		watchScreen(t)
@@ -107,7 +107,7 @@ func TestEject(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 		b.s.Down(false)
 		require.NoError(t, <-over)
-		b.saved("one")
+		b.saved()
 	})
 	t.Run("the person signs out of the computer", func(t *testing.T) {
 		told := watchScreen(t)
@@ -137,7 +137,7 @@ func TestUnmountNowWhileOneWaits(t *testing.T) {
 	defer cancel()
 	require.NoError(t, Unmount(ctx, b.key, true, func(*Status) {}))
 	require.NoError(t, <-over)
-	<-first
+	_ = <-first //nolint:staticcheck // it only has to end
 }
 
 // Nobody looks at a drive that went on alone, so it has to say what it needs. Once.
@@ -239,7 +239,7 @@ func TestOtherAccount(t *testing.T) {
 
 	signInAs(b, "maria")
 	b.run(false)
-	b.saved("one")
+	b.saved()
 }
 
 // As another account, also one that has to be given by name: that is another drive, which takes what it finds.
@@ -256,7 +256,7 @@ func TestOtherAccountByName(t *testing.T) {
 	b.key = b.spec.Key()
 	require.NoError(t, b.spec.Save())
 	b.run(false)
-	b.saved("one")
+	b.saved()
 }
 
 // The server signs in again after a break, perhaps with another saved password.
