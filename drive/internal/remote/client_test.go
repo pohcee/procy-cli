@@ -16,14 +16,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 )
 
-func quick() *times {
-	return &times{
-		silence: 5 * time.Second, quiet: 200 * time.Millisecond, dead: 400 * time.Millisecond, write: 5 * time.Second,
-		small: 2 * time.Second, progress: 2 * time.Second, abandoned: 300 * time.Millisecond, offline: time.Second,
-		firstWait: 10 * time.Millisecond, lastWait: 50 * time.Millisecond, slowWait: 300 * time.Millisecond,
-		dial: 2 * time.Second, answer: 2 * time.Second,
-	}
-}
+func quick() *times { return Options{}.Quick().times }
 
 func noHeader(context.Context) (http.Header, error) { return nil, nil }
 
