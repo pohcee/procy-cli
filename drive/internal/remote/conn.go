@@ -232,7 +232,7 @@ func (c *conn) text(b []byte) error {
 	case "exit":
 		return &ExitError{Reason: f.Reason}
 	case "error":
-		return &ConnectError{Code: f.Code, Message: plain(f.Message)}
+		return &ConnectError{Code: f.Code, Message: Plain(f.Message)}
 	}
 	return nil // pong, and what newer servers may say
 }

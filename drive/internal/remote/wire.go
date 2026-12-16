@@ -107,9 +107,9 @@ type Error struct {
 
 func (e *Error) Error() string {
 	if e.Message != "" {
-		return plain(e.Message)
+		return Plain(e.Message)
 	}
-	return "the server answered " + plain(e.Code)
+	return "the server answered " + Plain(e.Code)
 }
 
 // Code returns the code of an Error, or "".
@@ -183,8 +183,8 @@ func checkPath(p string) error {
 	return nil
 }
 
-// plain makes a text of the server fit for a terminal: without control characters, and not too long.
-func plain(s string) string {
+// Plain makes a text of the server fit for a terminal: without control characters, and not too long.
+func Plain(s string) string {
 	s = strings.Map(func(r rune) rune {
 		switch {
 		case r == '\n' || r == '\t':

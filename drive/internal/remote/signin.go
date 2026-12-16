@@ -157,7 +157,7 @@ func (e *ConnectError) Error() string {
 	if e.Message != "" {
 		return e.Message
 	}
-	return "The server answered " + plain(e.Code) + "."
+	return "The server answered " + Plain(e.Code) + "."
 }
 
 // Codes of a ConnectError that the server doesn't have.
@@ -186,7 +186,7 @@ func (e *ExitError) Error() string {
 
 // judge fills in what to do after an error of the server.
 func judge(code, message string) *ConnectError {
-	e := &ConnectError{Code: code, Message: plain(message)}
+	e := &ConnectError{Code: code, Message: Plain(message)}
 	switch code {
 	case "sign_in_failed", "credential_not_found", "credential_wrong_address", "host_key_rejected", "insecure_server",
 		"bad_request", CodeSignIn:
@@ -448,7 +448,7 @@ func (h *handshake) run(ctx context.Context) (*Info, error) {
 
 func (h *handshake) tell(s string) {
 	if h.asker != nil && s != "" {
-		h.asker.Tell(plain(s))
+		h.asker.Tell(Plain(s))
 	}
 }
 
@@ -473,7 +473,7 @@ func (h *handshake) askSignIn(ctx context.Context, f *serverFrame) error {
 		}
 		return nobody(CodeSignIn, "The drive needs you to sign in again.")
 	}
-	q := SignIn{Username: plain(f.Username), Reason: f.Reason, Said: plain(f.Said), Notice: plain(f.Notice), CanSave: f.CanSave}
+	q := SignIn{Username: Plain(f.Username), Reason: f.Reason, Said: Plain(f.Said), Notice: Plain(f.Notice), CanSave: f.CanSave}
 	return h.ask(ctx, func(ctx context.Context) (any, error) {
 		typed, err := h.asker.SignIn(ctx, q)
 		if err != nil {
@@ -494,9 +494,9 @@ func (h *handshake) askPrompt(ctx context.Context, f *serverFrame) error {
 	if len(f.Prompts) > 20 {
 		return errProtocol
 	}
-	q := Prompt{Instruction: plain(f.Instruction), Retry: f.Retry, KeyID: f.KeyID, CanSkip: f.CanSkip, Wrong: f.Wrong}
+	q := Prompt{Instruction: Plain(f.Instruction), Retry: f.Retry, KeyID: f.KeyID, CanSkip: f.CanSkip, Wrong: f.Wrong}
 	for _, p := range f.Prompts {
-		q.Questions = append(q.Questions, Question{Text: plain(p.Text), Echo: p.Echo})
+		q.Questions = append(q.Questions, Question{Text: Plain(p.Text), Echo: p.Echo})
 	}
 	return h.ask(ctx, func(ctx context.Context) (any, error) {
 		answers, err := h.asker.Prompt(ctx, q)
@@ -524,7 +524,7 @@ func (h *handshake) askHostKey(ctx context.Context, f *serverFrame) error {
 	if h.asker == nil {
 		return nobody("host_key_rejected", "The device shows another host key than before. Mount the drive again to check it.")
 	}
-	q := HostKey{Old: plain(f.OldFingerprint), New: plain(f.NewFingerprint), CanAccept: f.CanAccept}
+	q := HostKey{Old: Plain(f.OldFingerprint), New: Plain(f.NewFingerprint), CanAccept: f.CanAccept}
 	return h.ask(ctx, func(ctx context.Context) (any, error) {
 		ok, err := h.asker.HostKey(ctx, q)
 		if err != nil {
