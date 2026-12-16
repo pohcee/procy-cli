@@ -6,7 +6,7 @@ commit that added them has the files as rclone has them; what was changed since 
 | Folder | From |
 |---|---|
 | `ranges` | `lib/ranges` |
-| `osfile` | `lib/file` (files that may be renamed while they are open, and long paths, on Windows) |
+| `osfile` | `lib/file` |
 | `diskusage` | `lib/diskusage` |
 | `fuse` | `cmd/mount` (Linux) |
 | `winfsp` | `cmd/cmount` (Windows) |

@@ -1,6 +1,6 @@
 //go:build !windows
 
-package file
+package osfile
 
 // UNCPath converts an absolute Windows path to a UNC long path.
 //
