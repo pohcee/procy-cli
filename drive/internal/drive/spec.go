@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/address"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
@@ -34,21 +36,47 @@ type Spec struct {
 	AtLogin bool `json:"at_login,omitempty"`
 }
 
-// Key tells drives apart. What differs only in it has one cache, so it has all that says whose files these are.
+// Key tells drives apart. Who signs in to the device isn't known before, so see openCache for that.
 func (s *Spec) Key() string {
-	t := s.Target
-	b, _ := json.Marshal([]any{
-		strings.ToLower(s.Auth.Host), s.User, s.Auth.Org, s.DeviceID, t.Kind, strings.ToLower(t.Host), t.Port,
-		strings.ToLower(t.Share), t.Path, strings.ToLower(s.As),
-	})
+	b, _ := json.Marshal([]string{s.folder(), strings.ToLower(s.As)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:6])
+}
+
+// folder is what is mounted, without the account.
+func (s *Spec) folder() string {
+	t := s.Target
+	b, _ := json.Marshal([]any{
+		strings.ToLower(s.Auth.Host), s.User, s.Auth.Org, s.DeviceID, t.Kind, strings.ToLower(t.Host), t.Port, strings.ToLower(t.Share), t.Path,
+	})
+	return string(b)
 }
 
 // SetSource fills the target in from what a person typed.
 func (s *Spec) SetSource(src *address.Source) {
 	s.Source = src.String()
 	s.Target.Kind, s.Target.Host, s.Target.Port, s.Target.Share, s.Target.Path = src.Kind, src.Host, src.Port, src.Share, src.Path
+}
+
+var notInNames = regexp.MustCompile(`[<>:"/\\|?*,;=\x00-\x1f]+`)
+
+func cleanName(source string) string {
+	name := strings.Trim(notInNames.ReplaceAllString(source, "-"), " .-")
+	if r := []rune(name); len(r) > 60 {
+		name = string(r[:60])
+	}
+	return name
+}
+
+// shareName is what Windows shows a drive as. It takes two drives with one name for the same.
+func shareName(s *Spec, others []*Spec) string {
+	name := cleanName(s.Source)
+	for _, o := range others {
+		if o.Key() != s.Key() && strings.EqualFold(cleanName(o.Source), name) {
+			return name + "-" + s.Key()[:6]
+		}
+	}
+	return name
 }
 
 // Base is the folder of all drives.
@@ -106,12 +134,20 @@ func Load(key string) (*Spec, error) {
 
 // Known is a drive that is mounted, or has something left here.
 type Known struct {
-	Key     string         `json:"-"`
-	Spec    *Spec          `json:"-"`
-	Running bool           `json:"running"`
-	Status  *Status        `json:"status,omitempty"` // of one that runs and answers
-	Left    int            `json:"unsaved_files"`
+	Key     string  `json:"-"`
+	Spec    *Spec   `json:"-"`
+	Running bool    `json:"running"`
+	Status  *Status `json:"status,omitempty"` // of one that runs and answers
+	Left    int     `json:"unsaved_files"`
+	// Others are files that were changed as another account, and wait for it.
+	Others  []AccountLeft  `json:"other_accounts,omitempty"`
 	Notices []cache.Notice `json:"notices,omitempty"`
+}
+
+// AccountLeft is how many files that were changed as an account aren't saved.
+type AccountLeft struct {
+	Account string `json:"account"`
+	Files   int    `json:"unsaved_files"`
 }
 
 // All returns the drives, sorted by where they are mounted.
@@ -139,6 +175,14 @@ func All() ([]Known, error) {
 	return all, nil
 }
 
+func known() (specs []*Spec) {
+	all, _ := All()
+	for _, k := range all {
+		specs = append(specs, k.Spec)
+	}
+	return specs
+}
+
 func look(key string, spec *Spec) Known {
 	k := Known{Key: key, Spec: spec}
 	dir, _ := Dir(key)
@@ -147,11 +191,13 @@ func look(key string, spec *Spec) Known {
 	if k.Running {
 		if st, err := Ask(key); err == nil {
 			k.Status = st
-			k.Left = st.UnsavedFiles
+			k.Left, k.Others = st.UnsavedFiles, st.Others
 			return k
 		}
 	}
-	k.Left = cache.Left(filepath.Join(dir, "cache"))
+	if k.Others, k.Left = leftIn(dir, ""); len(caches(dir)) < 2 {
+		k.Others = nil // nobody has to choose
+	}
 	return k
 }
 
@@ -176,22 +222,48 @@ func Forget(key string) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := secret.Lock(filepath.Join(dir, "lock"), false)
+	unlock, err := lock(dir)
 	if err != nil {
 		return err
 	}
 	if unlock == nil {
 		return errors.New("the drive is still mounted")
 	}
-	n := cache.Left(filepath.Join(dir, "cache"))
-	lost, _ := os.ReadDir(filepath.Join(dir, "cache", "lost"))
-	if n += len(lost); n > 0 {
+	if err := forget(dir); err != nil {
 		unlock()
-		return fmt.Errorf("%d files of this drive aren't saved on the device yet. Mount it again to save them, or delete %s yourself", n, dir)
+		return err
 	}
-	_ = os.RemoveAll(filepath.Join(dir, "cache"))
 	unlock()
-	return os.RemoveAll(dir)
+	for range 25 { // who asks whether it runs makes the lock again
+		if err = os.RemoveAll(dir); err == nil {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	return err
+}
+
+func forget(dir string) error {
+	if _, n := leftIn(dir, ""); n > 0 {
+		return fmt.Errorf("the drive has %s not saved on the device yet. Map it again to save what is there, or delete %s yourself", files(n), dir)
+	}
+	for _, path := range caches(dir) {
+		lost := filepath.Join(path, "lost")
+		if all, _ := os.ReadDir(lost); len(all) > 0 {
+			return fmt.Errorf("after a crash, files were put in %s that may have changes which aren't on the device. Keep what you need of them, delete that folder, and try again", lost)
+		}
+	}
+	// What says whose files these are goes last: else nobody could find out why something is left.
+	entries, err := os.ReadDir(dir)
+	for _, e := range entries {
+		if e.Name() != "drive.json" && e.Name() != "lock" {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("not all that is kept for the drive can be deleted: %w", err)
+	}
+	return nil
 }
 
 const maxNotices = 50
@@ -215,13 +287,22 @@ func addNotice(dir string, n cache.Notice) {
 }
 
 // Explain says a notice in words.
-func Explain(n cache.Notice) string {
+func Explain(n cache.Notice) string { return remote.Plain(explain(n)) } // the names are anybody's
+
+func explain(n cache.Notice) string {
 	switch n.Kind {
+	case noticeStart:
+		return fmt.Sprintf("The drive %s can't be mapped: %s", n.Path, sentence(n.Err))
+	case noticeKept:
+		return fmt.Sprintf("%s couldn't be saved on the device before the drive ended. Nothing is lost: what isn't saved stays on this computer until the drive is mapped again.", n.Path)
 	case cache.NoticeConflict:
 		return fmt.Sprintf("%s was changed by somebody else too. Your version is in %s.", n.Path, n.Copy)
 	case cache.NoticeOther:
 		return fmt.Sprintf("%s was changed by somebody else before you saved it. Their version is in %s.", n.Path, n.Copy)
 	case cache.NoticeRecovered:
+		if n.Copy == "" {
+			return fmt.Sprintf("%s may be incomplete: it was still being written when this computer stopped.", n.Path)
+		}
 		return fmt.Sprintf("%s wasn't written to its end when this computer stopped. What was written is in %s.", n.Path, n.Copy)
 	case cache.NoticeFailed:
 		return fmt.Sprintf("%s can't be saved: %s It is kept on this computer and tried again.", n.Path, sentence(n.Err))

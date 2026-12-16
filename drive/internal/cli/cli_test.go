@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,8 +14,10 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/address"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/cache"
 	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
+	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
 
 // TestMain makes this binary the program that the mount command starts.
@@ -224,4 +227,40 @@ func TestWhatIsMounted(t *testing.T) {
 	api.Change(func() { api.Tokens = nil })
 	_, err = spec("nas:/x", "")
 	require.ErrorContains(t, err, "procy login")
+}
+
+// Anybody can give a file a name that does something to a terminal.
+func TestNamesArePlain(t *testing.T) {
+	text := waitingFor(&drive.Status{State: remote.Connected, UnsavedFiles: 1, Pending: []cache.Pending{{Path: "a\x1b[2J", Err: "no\x1b]0;x\x07"}}})
+	require.Contains(t, text, "a[2J: no")
+	require.NotContains(t, text, "\x1b")
+}
+
+// After the end of a drive, and at the sign-out for those that crashed, only what isn't saved stays.
+func TestLogoutDeletesWhatWasRead(t *testing.T) {
+	s, _ := setup(t)
+	signIn(t, s)
+	spec := &drive.Spec{Auth: auth.Auth{Host: s.URL}, DeviceID: "c1", Source: source, Mount: "here"}
+	require.NoError(t, spec.Save())
+	dir, err := drive.Dir(spec.Key())
+	require.NoError(t, err)
+	dir = filepath.Join(dir, "cache-1", "files")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	for name, notes := range map[string]string{"read": `{"name":"read"}`, "mine": `{"name":"mine","dirty":true}`} {
+		for suffix, data := range map[string]string{".data": "contents", ".json": notes, ".clean": ""} {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name+suffix), []byte(data), 0o600))
+		}
+	}
+	ok(t, "logout")
+	require.NoFileExists(t, filepath.Join(dir, "read.data"))
+	require.FileExists(t, filepath.Join(dir, "mine.data"))
+	require.Contains(t, ok(t, "mounts"), "1 file")
+}
+
+func TestOtherAccountsAreShown(t *testing.T) {
+	var out bytes.Buffer
+	a := &app{out: &out}
+	a.others([]drive.AccountLeft{{Account: `CORP\bob`, Files: 2}}, &drive.Spec{Source: "nas:/data", Mount: "/mnt/a b"})
+	require.Contains(t, out.String(), `Changed as CORP\bob, and not saved yet: 2 files.`)
+	require.Contains(t, out.String(), "procy mount --as "+quote(`CORP\bob`)+" nas:/data "+quote("/mnt/a b"))
 }

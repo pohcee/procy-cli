@@ -171,7 +171,7 @@ func TestUnsavedIsKept(t *testing.T) {
 	all, err := All()
 	require.NoError(t, err)
 	require.Equal(t, 1, all[0].Left)
-	require.ErrorContains(t, Forget(b.key), "1 files")
+	require.ErrorContains(t, Forget(b.key), "1 file not saved")
 
 	b.s.Down(false)
 	b.run(false)

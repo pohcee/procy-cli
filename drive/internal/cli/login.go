@@ -14,6 +14,7 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
 
@@ -225,6 +226,7 @@ func (a *app) logout(ctx context.Context, p *params) error {
 		a.say("Not signed in.")
 		return nil
 	}
+	drive.DeleteRead()
 	if done, all := old.Revoke(ctx); done < all {
 		a.say("Signed out of %s here. The server confirmed %d of %d tokens; the others are over or it can't be reached.", old.Host, done, all)
 		return nil

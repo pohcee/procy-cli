@@ -17,7 +17,6 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/cache"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
-	"github.com/pohcee/procy-cli/drive/internal/secret"
 	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
@@ -39,9 +38,10 @@ var errUnmounted = errors.New("the drive was unmounted before it was connected")
 
 // Keeping files on this computer.
 const (
-	cacheMax  = 10 << 30
-	cacheFree = 1 << 30
-	cacheAge  = 7 * 24 * time.Hour
+	cacheMax     = 10 << 30
+	cacheFree    = 1 << 30
+	cacheReserve = 128 << 20
+	cacheAge     = 7 * 24 * time.Hour
 )
 
 // For tests.
@@ -62,7 +62,10 @@ type mounted struct {
 	mu      sync.Mutex
 	v       *vfs.VFS
 	info    remote.Info
+	account *string // that signed in first; another one would be another drive
+	others  []AccountLeft
 	isOn    bool // it is mounted
+	ended   bool // it was, and only its last saves go on
 	failed  error
 	more    int // notices since the last message to the person; -1 if the next one is to be shown at once
 	changed chan struct{}
@@ -78,7 +81,8 @@ type ending struct {
 }
 
 // Run mounts a drive and serves it until it is unmounted or ctx ends.
-func Run(ctx context.Context, key string, o RunOptions) error {
+func Run(ctx context.Context, key string, o RunOptions) (err error) {
+	defer notifying.Wait()
 	spec, err := Load(key)
 	if err != nil {
 		return err
@@ -87,7 +91,7 @@ func Run(ctx context.Context, key string, o RunOptions) error {
 	if err != nil {
 		return err
 	}
-	unlock, err := secret.Lock(filepath.Join(dir, "lock"), false)
+	unlock, err := lock(dir)
 	if err != nil {
 		return err
 	}
@@ -95,6 +99,13 @@ func Run(ctx context.Context, key string, o RunOptions) error {
 		return ErrMounted
 	}
 	defer unlock()
+	if !o.Attended {
+		defer func() {
+			if err != nil && ctx.Err() == nil {
+				startFailed(dir, spec, err)
+			}
+		}()
+	}
 	spec.Auth.Secret = o.Secret
 	m := &mounted{
 		spec: spec, dir: dir, o: o, log: slog.New(slog.NewTextHandler(o.Log, nil)),
@@ -105,11 +116,11 @@ func Run(ctx context.Context, key string, o RunOptions) error {
 		return err
 	}
 	defer func() { _ = l.Close() }()
-	ctx, cancel := context.WithCancel(ctx)
+	running, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go m.accept(ctx, l)
+	go m.accept(running, l)
 
-	if err = m.run(ctx); errors.Is(err, errUnmounted) {
+	if err = m.run(running); errors.Is(err, errUnmounted) {
 		return nil
 	}
 	if err != nil {
@@ -144,7 +155,7 @@ func (m *mounted) run(ctx context.Context) error {
 	t.ClientID, t.App = m.spec.DeviceID, m.o.App
 	t.MountedAs = m.spec.Mount
 	o := remote.Options{
-		URL: api.Socket(m.spec.Auth.Host), Target: t, Header: m.header, Asker: first, Log: m.log,
+		URL: api.Socket(m.spec.Auth.Host), Target: t, Header: m.header, Asker: first, Log: m.log, Check: m.check,
 	}
 	if m.o.Quick {
 		o = o.Quick()
@@ -158,12 +169,36 @@ func (m *mounted) run(ctx context.Context) error {
 	go func() { client.Run(clientCtx); close(over) }()
 	defer func() { stopClient(); <-over }()
 	go m.watchSignIn(clientCtx)
+	if !m.o.Attended {
+		go m.watch(clientCtx)
+	}
 
 	info, err := m.firstConnection(ctx, first)
 	if err != nil {
 		return err
 	}
+	if m.o.Attended {
+		go m.watch(clientCtx)
+	}
 	return m.serve(ctx, info)
+}
+
+// check refuses a connection as another account than before, for example after the saved password was replaced: what isn't
+// saved would go to that one's files.
+func (m *mounted) check(info *remote.Info) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.account == nil {
+		m.account = &info.Account
+		return nil
+	}
+	kind := m.spec.Target.Kind
+	if sameAccount(kind, *m.account) == sameAccount(kind, info.Account) {
+		return nil
+	}
+	return &remote.ConnectError{Code: "other_account", Stop: true, Message: fmt.Sprintf(
+		"It was signed in as %s, and now the device has %s. To go on as that one, unmap the drive and map it again.",
+		remote.Plain(*m.account), remote.Plain(info.Account))}
 }
 
 func (m *mounted) header(ctx context.Context) (http.Header, error) {
@@ -258,10 +293,15 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 	}
 	computer, _ := os.Hostname()
 	readOnly := info.ReadOnly || m.spec.Target.ReadOnly
+	own, err := openCache(m.spec.Key(), m.spec, info.Account)
+	if err != nil {
+		return fmt.Errorf("the folder for unsaved files can't be used: %w", err)
+	}
+	others, _ := leftIn(m.dir, filepath.Base(own))
 	o := vfs.Options{
 		Cache: cache.Options{
-			Dir: filepath.Join(m.dir, "cache"), Computer: computer, FoldCase: !info.CaseSensitive, TimeStep: step,
-			SaveAfter: time.Second, MaxAge: cacheAge, MaxSize: cacheMax, MinFree: cacheFree,
+			Dir: own, Computer: computer, FoldCase: !info.CaseSensitive, TimeStep: step,
+			SaveAfter: time.Second, MaxAge: cacheAge, MaxSize: cacheMax, MinFree: cacheFree, Reserve: cacheReserve,
 			Unsaved: m.client.SetUnsaved, Notice: m.notice,
 		},
 		FoldLookup: foldLookup, WindowsNames: m.spec.Target.Kind == remote.KindSMB, ReadOnly: readOnly, Log: m.log,
@@ -273,28 +313,33 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 	if err != nil {
 		return fmt.Errorf("the folder for unsaved files can't be used: %w", err)
 	}
-	defer v.Close()
+	defer func() {
+		v.Close()
+		cache.DeleteClean(own)
+	}()
 	gone, unmount, err := mountFS(v, m.spec, readOnly)
 	if err != nil {
 		return err
 	}
 	m.log.Info("mounted", "at", m.spec.Mount)
-	m.set(func() { m.v, m.info, m.isOn = v, *info, true })
+	_ = os.Remove(filepath.Join(m.dir, "told"))
+	m.set(func() { m.v, m.info, m.others, m.isOn = v, *info, others, true })
 	defer m.cleanUp()
 	for {
 		select {
 		case err := <-gone: // with the tools of the system
 			m.log.Info("unmounted", "err", err)
-			m.set(func() { m.isOn = false })
-			m.lastSaves(ctx, 10*time.Minute)
+			m.ejected(ctx)
 			return nil
 		case e := <-m.wantEnd:
-			err := m.end(e, unmount)
+			now, err := m.end(e, unmount)
+			e.done <- err
+			if now != nil {
+				now.done <- err
+			}
 			if err == nil {
-				e.done <- nil
 				return nil
 			}
-			e.done <- err
 		case <-ctx.Done():
 			m.lastSaves(context.Background(), 5*time.Second)
 			if err := unmount(); err != nil {
@@ -302,6 +347,7 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 				forceUnmount(m.spec.Mount)
 			}
 			m.set(func() { m.isOn = false })
+			m.kept()
 			return nil
 		}
 	}
@@ -319,35 +365,47 @@ func (m *mounted) lastSaves(ctx context.Context, wait time.Duration) {
 	_ = m.v.Cache().Flush(ctx)
 }
 
-func (m *mounted) end(e *ending, unmount func() error) error {
-	flush := func() error {
-		if e.now {
-			return nil
-		}
-		ctx, cancel := context.WithCancel(e.ctx)
-		defer cancel()
-		go func() {
-			for {
-				select {
-				case <-time.After(700 * time.Millisecond):
-					e.tell(m.status())
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-		return m.v.Cache().Flush(ctx)
+// flush waits until all is saved, for a command. Another one may come meanwhile, and say that it shouldn't: that is
+// returned.
+func (m *mounted) flush(e *ending) (now *ending, _ error) {
+	if e.now {
+		return nil, nil
 	}
-	if err := flush(); err != nil {
-		return err
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	over := make(chan error, 1)
+	go func() { over <- m.v.Cache().Flush(ctx) }()
+	tick := time.NewTicker(700 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-over:
+			return nil, err
+		case <-tick.C:
+			e.tell(m.status())
+		case other := <-m.wantEnd:
+			if other.now {
+				return other, nil
+			}
+			other.done <- errors.New("another command waits for the last saves of this drive already")
+		}
+	}
+}
+
+func (m *mounted) end(e *ending, unmount func() error) (now *ending, _ error) {
+	now, err := m.flush(e)
+	if err != nil {
+		return nil, err
 	}
 	if err := unmount(); err != nil {
 		m.log.Warn("unmount", "err", err)
-		return errors.New("a program still uses the drive. Close it, and what it has open there, and try again")
+		return now, errors.New("a program still uses the drive. Close it, and what it has open there, and try again")
 	}
 	m.set(func() { m.isOn = false })
-	_ = flush() // what was written in the meantime
-	return nil
+	if now == nil { // what was written in the meantime
+		now, _ = m.flush(e)
+	}
+	return now, nil
 }
 
 func (m *mounted) notice(n cache.Notice) {
@@ -380,13 +438,13 @@ func (m *mounted) moreNotices() {
 func (m *mounted) status() *Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st := &Status{State: remote.Connecting, PID: os.Getpid(), Mounted: m.isOn}
+	st := &Status{State: remote.Connecting, PID: os.Getpid(), Mounted: m.isOn, Ended: m.ended, Others: m.others}
 	if m.client != nil {
 		s, _ := m.client.State()
 		st.State = s.Phase
 		st.ReadOnly, st.Encrypted = s.Info.ReadOnly, s.Info.Encrypted
 		if s.Err != nil && s.Phase != remote.Connected {
-			st.Error = m.words(s.Err).Error()
+			st.Error = remote.Plain(m.words(s.Err).Error())
 		}
 	}
 	if m.v != nil {
@@ -475,6 +533,9 @@ func (m *mounted) attach(ctx context.Context, l *line) {
 	for {
 		m.mu.Lock()
 		changed, on, failed := m.changed, m.isOn, m.failed
+		if m.ended {
+			failed = errEjected
+		}
 		client = m.client
 		m.mu.Unlock()
 		if failed != nil {

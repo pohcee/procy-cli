@@ -1,6 +1,7 @@
 package fakeserver
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -214,6 +215,7 @@ func (s *Server) State() string {
 
 // Conn is one connection.
 type Conn struct {
+	Account string // that signed in; "user" if SignIn sets none
 	s       *Server
 	ws      *websocket.Conn
 	writing sync.Mutex
@@ -297,7 +299,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	l := s.Limits
 	s.Opened.Add(1)
-	if c.JSON(map[string]any{"type": "ready", "username": "user", "drive": map[string]any{
+	if c.JSON(map[string]any{"type": "ready", "username": cmp.Or(c.Account, "user"), "drive": map[string]any{
 		"protocol": 1, "id": "d1", "read_only": s.ReadOnly || open.Drive.ReadOnly, "encrypted": !s.NotEncrypted,
 		"case_sensitive": !s.Storage.FoldCase, "read_window": l.ReadWindow, "write_start": l.WriteStart,
 		"max_data": l.MaxData, "max_requests": l.MaxRequests,

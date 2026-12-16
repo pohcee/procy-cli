@@ -42,21 +42,32 @@ func Start(key, secret string, attended bool) error {
 	if attended {
 		args = append(args, "attended")
 	}
-	cmd := exec.Command(exe, args...) //nolint:gosec // G204: ourselves
-	cmd.Stderr = log
 	r, w, err := os.Pipe()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = r.Close() }()
-	cmd.Stdin = r
-	background(cmd)
-	if err := startBackground(cmd); err != nil {
+	err = startBackground(func() *exec.Cmd {
+		cmd := exec.Command(exe, args...) //nolint:gosec // G204: ourselves
+		cmd.Stdin, cmd.Stderr = r, log
+		return cmd
+	})
+	if err != nil {
 		_ = w.Close()
 		return errors.Join(errors.New("the drive's program can't be started"), err)
 	}
 	err = json.NewEncoder(w).Encode(secret)
 	return errors.Join(err, w.Close())
+}
+
+// startFirst starts the first command that can be started.
+func startFirst(commands ...func() *exec.Cmd) (err error) {
+	for _, command := range commands {
+		if err = command().Start(); err == nil || !errors.Is(err, os.ErrPermission) {
+			return err
+		}
+	}
+	return err
 }
 
 // ReadSecret takes what Start sent.

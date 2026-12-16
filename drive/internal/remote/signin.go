@@ -209,6 +209,7 @@ type remembered struct {
 
 // dialer opens drives.
 type dialer struct {
+	check  func(*Info) error
 	url    string
 	header func(context.Context) (http.Header, error)
 	target Target
@@ -407,6 +408,12 @@ func (h *handshake) run(ctx context.Context) (*Info, error) {
 			}
 			if err := f.Drive.check(); err != nil {
 				return nil, err
+			}
+			f.Drive.Account = f.Username
+			if d.check != nil {
+				if err := d.check(f.Drive); err != nil {
+					return nil, err
+				}
 			}
 			h.tell(f.Notice)
 			h.remember()

@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -54,37 +53,46 @@ func CheckSystem() error {
 	return nil
 }
 
-var notInNames = regexp.MustCompile(`[<>:"/\\|?*,;=\x00-\x1f]+`)
-
 func mount(v *vfs.VFS, s *Spec, readOnly bool) (gone <-chan error, unmount func() error, _ error) {
-	name := strings.Trim(notInNames.ReplaceAllString(s.Source, "-"), " .-")
-	if r := []rune(name); len(r) > 60 {
-		name = string(r[:60])
+	if _, err := winfsp.Mountpoint(s.Mount); err != nil { // something may have taken the letter before this sign-in
+		return nil, nil, err
 	}
-	gone, unmount, err := winfsp.Mount(v, s.Mount, winfsp.Options{Name: name, ReadOnly: readOnly})
+	gone, unmount, err := winfsp.Mount(v, s.Mount, winfsp.Options{Name: shareName(s, known()), ReadOnly: readOnly})
 	if errors.Is(err, winfsp.ErrNoWinFsp) {
 		err = CheckSystem()
 	}
 	return gone, unmount, err
 }
 
-func forceUnmount(string) {} // WinFsp does it when the program ends
-
-func background(cmd *exec.Cmd) {
-	cmd.Dir = os.Getenv("SystemRoot")
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_BREAKAWAY_FROM_JOB,
-	}
+// Elevated tells whether this runs with the rights of an administrator of somebody whose other programs don't. Those don't
+// see the drives that are mapped here.
+func Elevated() bool {
+	const elevationType, full = windows.TokenElevationType, 2
+	var kind, size uint32
+	err := windows.GetTokenInformation(windows.GetCurrentProcessToken(), elevationType, (*byte)(unsafe.Pointer(&kind)), uint32(unsafe.Sizeof(kind)), &size) //nolint:gosec // G103: the API
+	return err == nil && kind == full
 }
 
-func startBackground(cmd *exec.Cmd) error {
-	err := cmd.Start()
-	if errors.Is(err, windows.ERROR_ACCESS_DENIED) { // the job doesn't let it go
-		cmd.SysProcAttr.CreationFlags &^= windows.CREATE_BREAKAWAY_FROM_JOB
-		again := *cmd //nolint:govet // copylocks: it never started
-		return again.Start()
+// Dead and CleanUp are for systems on which a drive can outlive its program.
+func Dead(*Spec) bool    { return false }
+func CleanUp(*Spec) bool { return false } // see Dead
+
+func forceUnmount(string) {} // WinFsp does it when the program ends
+
+// startBackground starts a command that outlives this one, also if this one is in a job that ends all in it, unless the
+// job doesn't let it go.
+func startBackground(command func() *exec.Cmd) error {
+	with := func(flags uint32) func() *exec.Cmd {
+		return func() *exec.Cmd {
+			cmd := command()
+			cmd.Dir = os.Getenv("SystemRoot")
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP | flags,
+			}
+			return cmd
+		}
 	}
-	return err
+	return startFirst(with(windows.CREATE_BREAKAWAY_FROM_JOB), with(0))
 }
 
 var sendMessage = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSSendMessageW")
@@ -98,10 +106,10 @@ func notify(text string) {
 	}
 	const iconWarning, currentSession = 0x30, ^uintptr(0)
 	var answer uint32
-	go func() {
+	notifying.Go(func() {
 		_, _, _ = sendMessage.Call(0, currentSession, uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)*2-2), //nolint:gosec // G103: the API
 			uintptr(unsafe.Pointer(&body[0])), uintptr(len(body)*2-2), iconWarning, 0, uintptr(unsafe.Pointer(&answer)), 0) //nolint:gosec // G103: the API
-	}()
+	})
 }
 
 // SamePlace tells whether two places to mount at are one.

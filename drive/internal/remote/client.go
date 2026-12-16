@@ -40,9 +40,10 @@ type Options struct {
 	Target Target
 	// Header returns what authorizes the next connection.
 	Header  func(context.Context) (http.Header, error)
-	TLS     *tls.Config // may be nil
-	Asker   Asker       // may be nil; see Retry
-	OnState func(State) // may be nil; must not call the Client
+	TLS     *tls.Config       // may be nil
+	Asker   Asker             // may be nil; see Retry
+	OnState func(State)       // may be nil; must not call the Client
+	Check   func(*Info) error // may be nil; refuses a connection before it is used
 	Log     *slog.Logger
 
 	times *times
@@ -95,7 +96,7 @@ func New(o Options) *Client {
 		c.log = slog.New(slog.DiscardHandler)
 	}
 	c.d = &dialer{
-		url: o.URL, header: o.Header, target: o.Target, t: c.t, stats: &c.stats,
+		url: o.URL, header: o.Header, target: o.Target, check: o.Check, t: c.t, stats: &c.stats,
 		client: &websocket.Dialer{
 			Proxy: http.ProxyFromEnvironment, TLSClientConfig: o.TLS, HandshakeTimeout: c.t.dial,
 			ReadBufferSize: 64 << 10, WriteBufferSize: 64 << 10,

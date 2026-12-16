@@ -16,6 +16,7 @@ import (
 
 // Info is what the server says of an open drive.
 type Info struct {
+	Account       string `json:"-"` // that signed in to the device
 	ID            string `json:"id"`
 	Protocol      int    `json:"protocol"`
 	ReadOnly      bool   `json:"read_only"`

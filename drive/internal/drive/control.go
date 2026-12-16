@@ -16,12 +16,14 @@ import (
 type Status struct {
 	State        remote.Phase    `json:"state"`
 	Mounted      bool            `json:"mounted"`
+	Ended        bool            `json:"ended,omitempty"` // it was unmounted with the tools of the system, and still saves
 	ReadOnly     bool            `json:"read_only"`
 	Encrypted    bool            `json:"encrypted"`
 	Error        string          `json:"error,omitempty"`
 	UnsavedFiles int             `json:"unsaved_files"`
 	UnsavedBytes int64           `json:"unsaved_bytes"`
 	Pending      []cache.Pending `json:"pending,omitempty"` // the first of them
+	Others       []AccountLeft   `json:"other_accounts,omitempty"`
 	PID          int             `json:"pid"`
 }
 

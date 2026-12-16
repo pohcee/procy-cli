@@ -268,6 +268,9 @@ func TestRealCrash(t *testing.T) {
 	require.Eventually(t, func() bool { return !c.state().Running }, 10*time.Second, 20*time.Millisecond)
 	require.Equal(t, 1, c.state().Left)
 	require.Contains(t, ok(t, "mounts"), "1 file")
+	if runtime.GOOS == "linux" { // which keeps it, without anything behind it
+		require.Contains(t, ok(t, "unmount", c.at), "ended unexpectedly")
+	}
 
 	c.s.Down(false)
 	require.Contains(t, ok(t, "mount", source, c.at), "is mapped")

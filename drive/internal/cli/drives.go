@@ -15,7 +15,6 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/autostart"
-	"github.com/pohcee/procy-cli/drive/internal/cache"
 	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
@@ -84,16 +83,23 @@ func (a *app) mount(ctx context.Context, p *params) error {
 	if err == nil {
 		spec.AtLogin = old.AtLogin
 		if st, err := drive.Ask(key); err == nil {
-			if o.where != "" && !drive.SamePlace(old.Mount, drive.Place(o.where)) {
+			if !st.Ended && o.where != "" && !drive.SamePlace(old.Mount, drive.Place(o.where)) {
 				return fmt.Errorf("%s is mapped already, at %s. Unmap it there first: procy unmount %s", spec.Source, old.Mount, old.Mount)
 			}
-			if st.State != remote.Connected {
-				if err := drive.Attach(ctx, key, t); err != nil {
-					return err
+			if !st.Ended {
+				if st.State != remote.Connected {
+					if err := drive.Attach(ctx, key, t); err != nil {
+						return err
+					}
 				}
+				a.say("%s is mapped at %s already.", spec.Source, old.Mount)
+				return a.atLogin(ctx, o, old, t)
 			}
-			a.say("%s is mapped at %s already.", spec.Source, old.Mount)
-			return a.atLogin(ctx, o, old, t)
+			// What its program is still saving is saved by the new one.
+			if err := drive.Unmount(ctx, key, true, func(*drive.Status) {}); err != nil {
+				return err
+			}
+			waitEnd(key)
 		}
 		if o.where == "" {
 			o.where = old.Mount
@@ -101,6 +107,9 @@ func (a *app) mount(ctx context.Context, p *params) error {
 	}
 	if spec.Mount, spec.Made, err = drive.Prepare(o.where); err != nil {
 		return err
+	}
+	if old != nil && old.Made && drive.SamePlace(old.Mount, spec.Mount) {
+		spec.Made = true // a crash left it
 	}
 	err = a.begin(ctx, key, spec, t)
 	if err != nil {
@@ -121,6 +130,10 @@ func (a *app) mount(ctx context.Context, p *params) error {
 		return err
 	}
 	a.say("%s is mapped at %s.", spec.Source, spec.Mount)
+	if drive.Elevated() {
+		a.say("This prompt runs as an administrator, so Explorer and your other programs don't see the drive. " +
+			"For them, unmap it and map it from a normal prompt.")
+	}
 	if st, err := drive.Ask(key); err == nil {
 		if st.ReadOnly && !o.readOnly {
 			a.say("It is read-only: this account may not change files there.")
@@ -129,10 +142,20 @@ func (a *app) mount(ctx context.Context, p *params) error {
 			a.say("The file server doesn't encrypt, so others on its network could read what you open.")
 		}
 		if st.UnsavedFiles > 0 {
-			a.say("%d files from last time are being saved now.", st.UnsavedFiles)
+			a.say("Not saved last time, so it is now: %s.", files(st.UnsavedFiles))
 		}
+		a.others(st.Others, spec)
 	}
 	return a.atLogin(ctx, o, spec, t)
+}
+
+// others tells of files that only another account may save.
+func (a *app) others(all []drive.AccountLeft, spec *drive.Spec) {
+	for _, o := range all {
+		account := remote.Plain(o.Account)
+		a.say("Changed as %s, and not saved yet: %s. To save that: procy unmount %s, and then: procy mount --as %s %s %s",
+			account, files(o.Files), quote(spec.Mount), quote(account), quote(spec.Source), quote(spec.Mount))
+	}
 }
 
 func (a *app) begin(ctx context.Context, key string, spec *drive.Spec, t *terminal) error {
@@ -320,7 +343,7 @@ func (a *app) unmount(ctx context.Context, p *params) error {
 	}
 	var chosen []drive.Known
 	for _, k := range all {
-		if every && (k.Running || forget) || !every && matches(&k, p.words[0]) {
+		if every && (k.Running || forget || drive.Dead(k.Spec)) || !every && matches(&k, p.words[0]) {
 			chosen = append(chosen, k)
 		}
 	}
@@ -360,6 +383,13 @@ func matches(k *drive.Known, typed string) bool {
 }
 
 func (a *app) unmountOne(ctx context.Context, k *drive.Known, now, forget bool) error {
+	if !k.Running && drive.CleanUp(k.Spec) {
+		a.say("%s is unmapped. The program of the drive had ended unexpectedly.", k.Spec.Mount)
+		if !forget {
+			a.stays(k.Key)
+			return nil
+		}
+	}
 	if !k.Running && !forget {
 		if k.Left > 0 {
 			return fmt.Errorf("it isn't mapped now; %d files are kept until it is mapped again", k.Left)
@@ -395,15 +425,17 @@ func (a *app) unmountOne(ctx context.Context, k *drive.Known, now, forget bool) 
 		}
 		return drive.Forget(k.Key)
 	}
-	if dir, err := drive.Dir(k.Key); err == nil {
-		if n := cache.Left(dir + "/cache"); n > 0 {
-			a.say("%s stay on this computer, and are saved when the drive is mapped again.", files(n))
-		}
-	}
+	a.stays(k.Key)
 	if k.Spec.AtLogin {
 		a.say("It is mapped again at the next sign-in. To end that: procy unmount --forget %s", k.Spec.Mount)
 	}
 	return nil
+}
+
+func (a *app) stays(key string) {
+	if n := drive.Left(key); n > 0 {
+		a.say("Not saved on the device yet: %s. What isn't saved stays on this computer until the drive is mapped again.", files(n))
+	}
 }
 
 func waitingFor(st *drive.Status) string {
@@ -411,7 +443,7 @@ func waitingFor(st *drive.Status) string {
 	if st.State != remote.Connected {
 		text = fmt.Sprintf("%s can't be saved now: the drive isn't connected. Waiting…", files(st.UnsavedFiles))
 	} else if len(st.Pending) > 0 && st.Pending[0].Err != "" {
-		text += "\n  " + st.Pending[0].Path + ": " + st.Pending[0].Err
+		text += "\n  " + remote.Plain(st.Pending[0].Path+": "+st.Pending[0].Err)
 	}
 	return text
 }
@@ -457,7 +489,7 @@ func (a *app) mounts(_ context.Context, p *params) error {
 	}
 	shown := all[:0]
 	for _, k := range all {
-		if k.Running || k.Left > 0 || k.Spec.AtLogin {
+		if k.Running || k.Left > 0 || k.Spec.AtLogin || drive.Dead(k.Spec) {
 			shown = append(shown, k)
 		}
 	}
@@ -478,11 +510,12 @@ func (a *app) mounts(_ context.Context, p *params) error {
 	}
 	for _, k := range shown {
 		if k.Status != nil && k.Status.Error != "" {
-			a.say("\n%s: %s", k.Spec.Mount, k.Status.Error)
+			a.say("\n%s: %s", k.Spec.Mount, remote.Plain(k.Status.Error))
 			if k.Status.State == remote.Stopped {
 				a.say("To connect it: procy mount %s %s", quote(k.Spec.Source), quote(k.Spec.Mount))
 			}
 		}
+		a.others(k.Others, k.Spec)
 		for _, n := range k.Notices {
 			if time.Since(n.At) < 7*24*time.Hour {
 				a.say("\n%s, %s: %s", k.Spec.Mount, n.At.Local().Format("2006-01-02 15:04"), drive.Explain(n))
@@ -511,10 +544,14 @@ func (a *app) mountsJSON(all []drive.Known) error {
 
 func stateOf(k *drive.Known) string {
 	switch {
+	case !k.Running && drive.Dead(k.Spec):
+		return "ended unexpectedly, unmount it"
 	case !k.Running:
 		return "not mapped"
 	case k.Status == nil:
 		return "doesn't answer"
+	case k.Status.Ended:
+		return "unmapped, still saving"
 	}
 	s := map[remote.Phase]string{
 		remote.Connected: "connected", remote.Connecting: "connecting", remote.Waiting: "not connected", remote.Stopped: "needs you",

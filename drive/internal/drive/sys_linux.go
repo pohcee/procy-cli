@@ -110,17 +110,42 @@ func mount(v *vfs.VFS, s *Spec, readOnly bool) (gone <-chan error, unmount func(
 	return gone, unmount, nil
 }
 
+// Elevated is for Windows.
+func Elevated() bool { return false }
+
+// Dead tells whether the drive is still mounted although its program ended, so that nothing in it can be used.
+func Dead(s *Spec) bool {
+	_, err := statMount(s.Mount)
+	return errors.Is(err, syscall.ENOTCONN)
+}
+
+var statMount = os.Stat
+
+// CleanUp unmounts a dead drive, and returns false if it isn't one.
+func CleanUp(s *Spec) bool {
+	if !Dead(s) {
+		return false
+	}
+	forceUnmount(s.Mount)
+	if s.Made {
+		_ = os.Remove(s.Mount)
+	}
+	return true
+}
+
 func forceUnmount(path string) {
 	_ = exec.Command("fusermount3", "-u", "-z", "--", path).Run() //nolint:gosec // G204: no shell
 }
 
-// background makes a command outlive the one that starts it.
-func background(cmd *exec.Cmd) {
-	cmd.Dir = "/"
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+// startBackground starts a command that outlives this one.
+func startBackground(command func() *exec.Cmd) error {
+	return startFirst(func() *exec.Cmd {
+		cmd := command()
+		cmd.Dir = "/"
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		return cmd
+	})
 }
-
-func startBackground(cmd *exec.Cmd) error { return cmd.Start() }
 
 func notify(text string) {
 	if os.Getenv("DISPLAY")+os.Getenv("WAYLAND_DISPLAY")+os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
@@ -130,11 +155,11 @@ func notify(text string) {
 	if err != nil {
 		return
 	}
-	go func() {
+	notifying.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = exec.CommandContext(ctx, path, "--app-name=Procy", "--", "Procy", strings.ReplaceAll(text, "<", "‹")).Run() //nolint:gosec // G204: no shell
-	}()
+	})
 }
 
 // SamePlace tells whether two places to mount at are one.

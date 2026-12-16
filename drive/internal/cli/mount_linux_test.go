@@ -160,3 +160,47 @@ func TestRealPassword(t *testing.T) {
 	require.NotContains(t, p.text(), "hunter2")
 	require.Empty(t, loginCommand(t))
 }
+
+// What a program does with an open file that another has replaced or deleted concerns only that file.
+func TestRealOldHandles(t *testing.T) {
+	c := withDrives(t)
+	c.s.Storage.Write("a.txt", "old contents")
+	ok(t, "mount", source, c.at)
+	f, err := os.OpenFile(c.path("a.txt"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer f.Close() //nolint:errcheck // a test
+	c.write("new.tmp", "the new contents")
+	require.NoError(t, os.Rename(c.path("new.tmp"), c.path("a.txt")))
+	require.NoError(t, f.Truncate(3))
+	st, err := f.Stat()
+	require.NoError(t, err)
+	require.Equal(t, int64(3), st.Size())
+	require.Equal(t, "the new contents", c.read("a.txt"))
+
+	g, err := os.OpenFile(c.path("a.txt"), os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer g.Close() //nolint:errcheck // a test
+	require.NoError(t, os.Remove(c.path("a.txt")))
+	require.NoError(t, g.Truncate(3))
+	_, err = g.WriteAt([]byte("x"), 0)
+	require.NoError(t, err)
+	b := make([]byte, 3)
+	_, err = g.ReadAt(b, 0)
+	require.NoError(t, err)
+	require.Equal(t, "xhe", string(b))
+	require.Empty(t, c.names(""))
+}
+
+// As the eject button of a file manager does.
+func TestRealEject(t *testing.T) {
+	c := withDrives(t)
+	ok(t, "mount", source, c.at)
+	c.s.Down(true)
+	c.write("a.txt", "one")
+	require.NoError(t, exec.Command("fusermount3", "-u", c.at).Run()) //nolint:gosec // G204: a test
+	require.Eventually(t, func() bool { st := c.state().Status; return st != nil && st.Ended }, 5*time.Second, 20*time.Millisecond)
+	c.s.Down(false)
+	require.Contains(t, ok(t, "mount", source, c.at), "is mapped")
+	c.has("a.txt", "one")
+	require.Equal(t, "one", c.read("a.txt"))
+}
