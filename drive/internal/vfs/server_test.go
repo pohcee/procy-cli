@@ -420,3 +420,25 @@ func TestServerTree(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// The time is set only of the file that was seen: else what somebody else made of it would be taken for that.
+func TestServerSetTime(t *testing.T) {
+	_, _, dev := withServer(t, 0)
+	dev.write(t, "f", "one")
+	path := dev.dir + "/f"
+	was, err := dev.r.Stat(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if was, err = dev.r.SetTime(t.Context(), path, was.MTime-int64(time.Hour), was.Expected()); err != nil {
+		t.Fatal(err)
+	}
+	dev.write(t, "f", "theirs")
+	e, err := dev.r.SetTime(t.Context(), path, was.MTime-int64(time.Hour), was.Expected())
+	if err == nil && e.Size != was.Size {
+		t.Skip("an older server, which doesn't check")
+	}
+	if remote.Code(err) != remote.CodeChanged {
+		t.Fatal(e, err)
+	}
+}

@@ -169,6 +169,7 @@ func TestRealOldHandles(t *testing.T) {
 	f, err := os.OpenFile(c.path("a.txt"), os.O_RDWR, 0)
 	require.NoError(t, err)
 	defer f.Close() //nolint:errcheck // a test
+	require.Equal(t, "old contents", c.read("a.txt"))
 	c.write("new.tmp", "the new contents")
 	require.NoError(t, os.Rename(c.path("new.tmp"), c.path("a.txt")))
 	require.NoError(t, f.Truncate(3))

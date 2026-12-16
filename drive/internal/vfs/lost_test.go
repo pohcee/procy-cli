@@ -231,3 +231,22 @@ func TestChangeWhileRewriting(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestFolderOverOneWithUnsavedFiles(t *testing.T) {
+	s := fakeserver.New(t)
+	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
+	for _, name := range []string{"a", "b"} {
+		_, err := p.v.Root().Mkdir(p.ctx(), name)
+		p.must(err)
+	}
+	p.write("b/f", "not saved yet")
+	if err := p.v.Root().Rename(p.ctx(), "a", p.v.Root(), "b", true); Errno(err) != syscall.ENOTEMPTY {
+		t.Fatal(err)
+	}
+	if err := p.v.Root().Remove(p.ctx(), "b"); Errno(err) != syscall.ENOTEMPTY {
+		t.Fatal(err)
+	}
+	if got := p.read("b/f"); got != "not saved yet" {
+		t.Fatal(got)
+	}
+}
