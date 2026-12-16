@@ -1,0 +1,357 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pohcee/procy-cli/drive/internal/cache"
+	"github.com/pohcee/procy-cli/drive/internal/remote"
+)
+
+// These tests need a real server, and see the files of its device in a folder of this computer:
+// PROCY_TEST_SERVER   where it takes drives: ws://127.0.0.1:1234/api/v1/ws/remote-sessions
+// PROCY_TEST_FOLDER   the folder here
+// PROCY_TEST_PATH     the same on the device, or PROCY_TEST_SHARE
+// PROCY_TEST_RESTART  an address that restarts the server; optional
+
+// line is a connection to the server that is slow, or breaks.
+type line struct {
+	to    string
+	delay time.Duration // each way
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+}
+
+func newLine(t *testing.T, to string, delay time.Duration) (l *line, addr string) {
+	l = &line{to: to, delay: delay, conns: map[net.Conn]struct{}{}}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close(); l.cut() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			d, err := net.Dial("tcp", to)
+			if err != nil {
+				_ = c.Close()
+				continue
+			}
+			l.mu.Lock()
+			l.conns[c], l.conns[d] = struct{}{}, struct{}{}
+			l.mu.Unlock()
+			go l.copy(c, d)
+			go l.copy(d, c)
+		}
+	}()
+	return l, ln.Addr().String()
+}
+
+func (l *line) copy(to, from net.Conn) {
+	type piece struct {
+		b  []byte
+		at time.Time
+	}
+	pieces := make(chan piece, 4096)
+	go func() {
+		for p := range pieces {
+			time.Sleep(time.Until(p.at))
+			_, _ = to.Write(p.b)
+		}
+		_ = to.Close()
+	}()
+	for {
+		b := make([]byte, 64<<10)
+		n, err := from.Read(b)
+		if n > 0 {
+			pieces <- piece{b[:n], time.Now().Add(l.delay)}
+		}
+		if err != nil {
+			close(pieces)
+			return
+		}
+	}
+}
+
+func (l *line) cut() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for c := range l.conns {
+		_ = c.Close()
+	}
+	clear(l.conns)
+}
+
+// device is the folder on the device.
+type deviceDir string
+
+func (d deviceDir) write(t *testing.T, name, data string) {
+	t.Helper()
+	tmp := filepath.Join(string(d), ".theirs")
+	if err := os.WriteFile(tmp, []byte(data), 0o666); err != nil { //nolint:gosec // G306: the device has other accounts
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(string(d), name)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (d deviceDir) all(t *testing.T) (contents []string) {
+	t.Helper()
+	list, err := os.ReadDir(string(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range list {
+		b, err := os.ReadFile(filepath.Join(string(d), e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents = append(contents, string(b))
+	}
+	slices.Sort(contents)
+	return contents
+}
+
+func withServer(t *testing.T, delay time.Duration) (*computer, *line, deviceDir) {
+	at := os.Getenv("PROCY_TEST_SERVER")
+	if at == "" {
+		t.Skip("PROCY_TEST_SERVER isn't set")
+	}
+	u, err := url.Parse(at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, addr := newLine(t, u.Host, delay)
+	u.Host = addr
+	sub := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
+	here := filepath.Join(os.Getenv("PROCY_TEST_FOLDER"), sub)
+	if err := os.Mkdir(here, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(here, 0o777); err != nil { //nolint:gosec // G302: the device has other accounts
+		t.Fatal(err)
+	}
+	target := remote.Target{Kind: remote.KindSFTP, ClientID: "c1", Path: os.Getenv("PROCY_TEST_PATH") + "/" + sub}
+	step := time.Second
+	if share := os.Getenv("PROCY_TEST_SHARE"); share != "" {
+		target = remote.Target{Kind: remote.KindSMB, ClientID: "c1", Share: share, Path: sub}
+		step = 100 * time.Nanosecond
+	}
+	p := &computer{t: t}
+	p.r = remote.New(remote.Options{URL: u.String(), Target: target, Header: func(context.Context) (http.Header, error) { return nil, nil }})
+	ctx, cancel := context.WithCancel(context.Background())
+	over := make(chan struct{})
+	go func() { p.r.Run(ctx); close(over) }()
+	t.Cleanup(func() { cancel(); <-over })
+	deadline := time.After(30 * time.Second)
+	for {
+		s, changed := p.r.State()
+		if s.Phase == remote.Connected {
+			break
+		}
+		select {
+		case <-changed:
+		case <-deadline:
+			t.Fatalf("not connected: %+v", s)
+		}
+	}
+	p.v, err = New(p.r, Options{Cache: cache.Options{
+		Dir: t.TempDir(), Computer: "pc", TimeStep: step, SaveAfter: 20 * time.Millisecond,
+		Notice: func(n cache.Notice) { p.mu.Lock(); p.notices = append(p.notices, n); p.mu.Unlock() },
+	}, WindowsNames: target.Kind == remote.KindSMB})
+	p.must(err)
+	t.Cleanup(p.v.Close)
+	return p, l, deviceDir(here)
+}
+
+func (p *computer) flush(limit time.Duration) {
+	p.t.Helper()
+	ctx, cancel := context.WithTimeout(p.ctx(), limit)
+	defer cancel()
+	if p.v.Cache().Flush(ctx) != nil {
+		p.t.Fatalf("not saved: %+v", p.v.Cache().Pending())
+	}
+}
+
+func TestServerWaysToSave(t *testing.T) {
+	for way, save := range ways {
+		t.Run(way, func(t *testing.T) {
+			p, _, dev := withServer(t, 0)
+			dev.write(t, "doc.txt", "one")
+			if got := p.read("doc.txt"); got != "one" {
+				t.Fatal(got)
+			}
+			for _, data := range []string{"two", "three", "four"} {
+				save(p, "doc.txt", data)
+				p.flush(20 * time.Second)
+			}
+			if got := dev.all(t); !slices.Equal(got, []string{"four"}) || len(p.told()) != 0 {
+				t.Fatal(got, p.told())
+			}
+			time.Sleep(time.Duration(700+rand.IntN(600)) * time.Millisecond) //nolint:gosec // G404: a test
+			dev.write(t, "doc.txt", "theirs")
+			save(p, "doc.txt", "five")
+			p.flush(20 * time.Second)
+			if got := dev.all(t); !slices.Equal(got, []string{"five", "theirs"}) || len(p.told()) != 1 {
+				t.Fatal(got, p.told())
+			}
+		})
+	}
+}
+
+// The line breaks again and again while files are saved. All of it arrives, and no file is ever half of two versions.
+func TestServerBreaks(t *testing.T) {
+	p, l, dev := withServer(t, time.Millisecond)
+	stop := make(chan struct{})
+	var cutting sync.WaitGroup
+	cutting.Go(func() {
+		for {
+			select {
+			case <-time.After(rand.N(700 * time.Millisecond)): //nolint:gosec // G404: a test
+				l.cut()
+			case <-stop:
+				return
+			}
+		}
+	})
+	want := []string{}
+	for i := range 6 {
+		last := ""
+		name := fmt.Sprintf("f%d", i)
+		for version := range 3 {
+			last = strings.Repeat(fmt.Sprintf("%s version %d|", name, version), 200_000)
+			for begin := time.Now(); ; time.Sleep(50 * time.Millisecond) { // a new file can't be made without a connection
+				h, err := p.dir(name).Create(p.ctx(), name, Mode{Write: true, Cut: true})
+				if err == nil {
+					_, err = h.WriteAt(p.ctx(), []byte(last), 0)
+					h.Close()
+					p.must(err)
+					break
+				}
+				if time.Since(begin) > 30*time.Second {
+					t.Fatal(err)
+				}
+			}
+			time.Sleep(rand.N(400 * time.Millisecond)) //nolint:gosec // G404: a test
+		}
+		want = append(want, last)
+	}
+	time.Sleep(3 * time.Second)
+	close(stop)
+	cutting.Wait()
+	p.flush(2 * time.Minute)
+	got := dev.all(t)
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Errorf("%.20s isn't there", w)
+		}
+	}
+	t.Logf("%d files, told: %v", len(got), p.told())
+	for _, g := range got {
+		if k := len("f0 version 0|"); len(g) != 200_000*k || strings.Count(g, g[:k]) != 200_000 {
+			t.Errorf("a file of %d bytes isn't one of the versions: %.20q", len(g), g)
+		}
+	}
+}
+
+func TestServerRestarts(t *testing.T) {
+	restart := os.Getenv("PROCY_TEST_RESTART")
+	if restart == "" {
+		t.Skip("PROCY_TEST_RESTART isn't set")
+	}
+	p, _, dev := withServer(t, 5*time.Millisecond)
+	data := strings.Repeat("0123456789abcdef", 4<<20/16*10)
+	p.write("big", data)
+	time.Sleep(60 * time.Millisecond)
+	res, err := http.Get(restart) //nolint:gosec // G107: a test
+	p.must(err)
+	_ = res.Body.Close()
+	p.write("small", "after")
+	p.flush(time.Minute)
+	if got := dev.all(t); !slices.Equal(got, []string{data, "after"}) {
+		t.Fatal(len(got), p.told())
+	}
+	if got := p.read("big"); got != data {
+		t.Fatal(len(got))
+	}
+}
+
+// 60 ms from here to the server and back.
+func TestServerSpeed(t *testing.T) {
+	p, _, dev := withServer(t, 30*time.Millisecond)
+	big := bytes.Repeat([]byte("0123456789abcdef"), 64<<20/16)
+	begin := time.Now()
+	p.write("big", string(big))
+	p.flush(2 * time.Minute)
+	t.Logf("64 MiB saved in %.1f s", time.Since(begin).Seconds())
+	p.v.Cache().Remove("big")
+	begin = time.Now()
+	h, err := p.v.Lookup(p.ctx(), "big")
+	p.must(err)
+	f, err := h.Open(p.ctx(), Mode{})
+	p.must(err)
+	buf, n := make([]byte, 128<<10), int64(0)
+	for {
+		k, err := f.ReadAt(p.ctx(), buf, n)
+		n += int64(k)
+		if err == io.EOF {
+			break
+		}
+		p.must(err)
+	}
+	f.Close()
+	t.Logf("%d MiB read in %.1f s", n>>20, time.Since(begin).Seconds())
+	begin = time.Now()
+	for i := range 300 {
+		p.write(fmt.Sprintf("small%03d", i), "something")
+	}
+	t.Logf("300 small files written in %.1f s", time.Since(begin).Seconds())
+	p.flush(2 * time.Minute)
+	t.Logf("and saved after %.1f s", time.Since(begin).Seconds())
+	if got := len(dev.all(t)); got != 301 {
+		t.Fatal(got)
+	}
+}
+
+func TestServerTree(t *testing.T) {
+	p, _, dev := withServer(t, 0)
+	_, err := p.dir("x").Mkdir(p.ctx(), "dir")
+	p.must(err)
+	p.write("dir/a", "1")
+	p.write("ünï cöde ☕", "2")
+	p.rename("dir/a", "dir/b")
+	p.flush(20 * time.Second)
+	p.rename("dir", "moved")
+	if got := p.read("moved/b"); got != "1" {
+		t.Fatal(got)
+	}
+	b, err := os.ReadFile(filepath.Join(string(dev), "moved", "b"))
+	if err != nil || string(b) != "1" {
+		t.Fatal(string(b), err)
+	}
+	if got := p.names(""); len(got) != 2 {
+		t.Fatal(got)
+	}
+	p.remove("moved/b")
+	p.remove("moved")
+	if got := dev.all(t); !slices.Equal(got, []string{"2"}) {
+		t.Fatal(got)
+	}
+}

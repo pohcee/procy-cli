@@ -375,8 +375,12 @@ func TestTwoComputers(t *testing.T) {
 	}
 	b.write("f", "from b, longer")
 	b.settle()
-	time.Sleep(10 * time.Millisecond)
-	a.v.o.Fresh = time.Millisecond
+	// What was read or saved is believed for a few seconds, which are over now.
+	n, err := a.v.Lookup(t.Context(), "f")
+	a.must(err)
+	a.v.mu.Lock()
+	n.at = n.at.Add(-freshToRead)
+	a.v.mu.Unlock()
 	if got := a.read("f"); got != "from b, longer" {
 		t.Fatal(got)
 	}
