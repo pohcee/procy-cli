@@ -335,8 +335,14 @@ func TestForgetInPart(t *testing.T) {
 	dir, _ := Dir(b.key)
 	stuck := filepath.Join(dir, "cache-of-somebody", "files")
 	require.NoError(t, os.MkdirAll(filepath.Join(stuck, "x"), 0o700))
-	require.NoError(t, os.Chmod(stuck, 0o500))       //nolint:gosec // G302: a test
-	t.Cleanup(func() { _ = os.Chmod(stuck, 0o700) }) //nolint:gosec // G302: a test
+	if runtime.GOOS == "windows" { // nothing deletes a file that a program has open
+		f, err := os.Create(filepath.Join(stuck, "x", "open"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+	} else {
+		require.NoError(t, os.Chmod(stuck, 0o500))       //nolint:gosec // G302: a test
+		t.Cleanup(func() { _ = os.Chmod(stuck, 0o700) }) //nolint:gosec // G302: a test
+	}
 	require.Error(t, Forget(b.key))
 	all, err := All()
 	require.NoError(t, err)

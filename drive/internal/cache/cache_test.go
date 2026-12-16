@@ -566,8 +566,8 @@ func TestCrash(t *testing.T) {
 		h, err := w.c.Open("f", nil, true, "")
 		must(t, err)
 		w.put(h, 0, "ours")
+		must(t, h.Sync()) // so that nothing writes the notes later
 		h.Close()
-		time.Sleep(50 * time.Millisecond)
 		names, _ := filepath.Glob(filepath.Join(w.dir, "files", "*.json"))
 		if len(names) != 1 {
 			t.Fatal(names)
