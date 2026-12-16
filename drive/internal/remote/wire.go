@@ -155,14 +155,15 @@ func parseEntries(b []byte) ([]Entry, error) {
 	}
 	good := all[:0]
 	for _, e := range all {
-		if goodName(e.Name) && e.Size >= 0 {
+		if GoodName(e.Name) && e.Size >= 0 {
 			good = append(good, e)
 		}
 	}
 	return good, nil
 }
 
-func goodName(name string) bool {
+// GoodName tells whether a file may have this name at all.
+func GoodName(name string) bool {
 	return name != "" && name != "." && name != ".." && len(name) <= 1024 && !strings.ContainsAny(name, "/\x00") &&
 		utf8.ValidString(name) && !strings.ContainsRune(name, utf8.RuneError)
 }
@@ -175,7 +176,7 @@ func checkPath(p string) error {
 		return &Error{Code: CodeBadName, Message: "The path is too long."}
 	}
 	for part := range strings.SplitSeq(p, "/") {
-		if !goodName(part) {
+		if !GoodName(part) {
 			return &Error{Code: CodeBadName, Message: "The device can't have a file with this name."}
 		}
 	}

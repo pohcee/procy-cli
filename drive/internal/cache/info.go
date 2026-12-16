@@ -37,6 +37,9 @@ func (v *Version) expect() *remote.Expect {
 	return &remote.Expect{Size: v.Size, MTime: v.MTime}
 }
 
+// Is tells whether an entry is this version.
+func (v *Version) Is(e *remote.Entry) bool { return v.is(e) }
+
 func (v *Version) is(e *remote.Entry) bool {
 	if v == nil || e == nil {
 		return v == nil && e == nil
@@ -91,6 +94,8 @@ type info struct {
 	Contents int64 `json:"contents,omitempty"`
 	// SaveAs is the name of the conflict copy that this is saved as.
 	SaveAs string `json:"save_as,omitempty"`
+	// NewCopy: nobody was told of that copy yet.
+	NewCopy bool `json:"new_copy,omitempty"`
 	// Recovered: found with Open after a crash. It never replaces what is on the device.
 	Recovered bool       `json:"recovered,omitempty"`
 	Leftover  []leftover `json:"leftover,omitempty"`

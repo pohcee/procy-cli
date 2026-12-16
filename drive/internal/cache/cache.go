@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,7 @@ const (
 	NoticeOther     = "other"     // ours has the name; what somebody else made of the file is in Copy
 	NoticeRecovered = "recovered" // found half written after a crash, saved as Copy
 	NoticeFailed    = "failed"    // can't be saved now, and is tried again
+	NoticeFolder    = "folder"    // can't be listed, for a reason that only the server's message explains
 	NoticeLost      = "lost"      // notes or contents were damaged; what is left is in Copy, on this computer
 )
 
@@ -514,6 +516,83 @@ func (c *Cache) seenOf(name string) *seen {
 	return s
 }
 
+// Key returns the same for all ways to write a path on the device.
+func (c *Cache) Key(name string) string { return c.key(name) }
+
+// Seen tells whether the cache knows which version of a file programs have seen.
+func (c *Cache) Seen(name string) bool {
+	c.mu.Lock()
+	s, it := c.seenOf(name), c.items[c.key(name)]
+	c.mu.Unlock()
+	if s != nil || it == nil {
+		return s != nil
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.info.Dirty
+}
+
+// Has tells whether contents of a file are here that may be out of date.
+func (c *Cache) Has(name string) bool {
+	c.mu.Lock()
+	it := c.items[c.key(name)]
+	c.mu.Unlock()
+	if it == nil {
+		return false
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return !it.info.Dirty && len(it.info.Parts) > 0
+}
+
+// Standing is where a file is.
+type Standing int
+
+// The standings.
+const (
+	OnDevice Standing = iota // the device has it, perhaps without the last changes
+	OnlyHere                 // it is new, and no save of it was begun
+	Unclear                  // it is new, and nobody knows what became of a save
+)
+
+// Standing tells whether the device has a file. The file should be on hold.
+func (c *Cache) Standing(name string) Standing {
+	c.mu.Lock()
+	it := c.items[c.key(name)]
+	c.mu.Unlock()
+	if it == nil {
+		return OnDevice
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	switch {
+	case !it.info.Dirty || it.info.Base != nil && it.info.SaveAs == "":
+		return OnDevice
+	case len(it.info.Sent) > 0:
+		return Unclear
+	}
+	return OnlyHere
+}
+
+// CopyOf returns the conflict copy of a file that a program has been saving to, and what it was then.
+func (c *Cache) CopyOf(name string) (string, *Version) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.seenOf(name); s != nil {
+		return s.copy, s.copyIs
+	}
+	return "", nil
+}
+
+// Copied says that a program's version of a file was put in a copy.
+func (c *Cache) Copied(name, to string, e *remote.Entry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if s := c.seen[c.key(name)]; s != nil {
+		s.copy, s.copyIs = to, VersionOf(e)
+	}
+}
+
 // Foreign tells whether now, which is what the device has, is a version that no program on this computer has seen,
 // although one has seen another one. So somebody else changed it.
 func (c *Cache) Foreign(name string, now *remote.Entry) bool {
@@ -821,7 +900,7 @@ func (c *Cache) copyName(name, kind string, n int) string {
 	}
 	mark += ", " + time.Now().Format("2006-01-02 15.04")
 	if n > 1 {
-		mark += ", " + itoa(n)
+		mark += ", " + strconv.Itoa(n)
 	}
 	mark += ")"
 	if room := 250 - len(mark) - len(ext); len(stem) > room {
@@ -843,11 +922,4 @@ func (c *Cache) FreeName(ctx context.Context, name, kind string) (string, error)
 		}
 	}
 	return "", fs.ErrExist
-}
-
-func itoa(n int) string {
-	if n < 10 {
-		return string(rune('0' + n))
-	}
-	return itoa(n/10) + string(rune('0'+n%10))
 }

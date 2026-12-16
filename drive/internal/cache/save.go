@@ -295,7 +295,7 @@ func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited in
 	if it.c.o.Stale != nil {
 		it.c.o.Stale(i.Name)
 	}
-	next, err := it.note(func(n *info) { n.SaveAs, n.Base, n.Sent = copyName, nil, nil })
+	next, err := it.note(func(n *info) { n.SaveAs, n.NewCopy, n.Base, n.Sent = copyName, true, nil, nil })
 	return next, false, err
 }
 
@@ -383,6 +383,7 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	it.mu.Lock()
 	it.info.From, it.info.Base, it.info.Sent = VersionOf(e), nil, nil
 	it.info.Dirty, it.info.Open, it.info.Recovered, it.info.SaveAs = false, false, false, ""
+	it.info.NewCopy = false
 	it.lastErr, it.told, it.sawn, it.changes = nil, false, true, 0
 	wantTime := it.info.ModTime
 	it.info.ModTime = e.MTime
@@ -438,7 +439,7 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	switch {
 	case i.Recovered && i.SaveAs != "":
 		c.notice(Notice{Kind: NoticeRecovered, Path: i.Name, Copy: name})
-	case i.SaveAs != "":
+	case i.NewCopy:
 		c.notice(Notice{Kind: NoticeConflict, Path: i.Name, Copy: name})
 	}
 	return nil

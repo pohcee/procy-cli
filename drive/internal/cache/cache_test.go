@@ -314,30 +314,52 @@ func TestTwoNewFilesWithOneName(t *testing.T) {
 }
 
 func TestSaveBreaksOff(t *testing.T) {
-	for _, p := range []fakeserver.Point{fakeserver.Asked, fakeserver.Data, fakeserver.Received, fakeserver.Done} {
-		for _, broken := range []error{fakeserver.ErrCut, fakeserver.ErrSilent} {
-			for _, size := range []int{10, 3 << 20} {
-				t.Run(fmt.Sprint(p, broken, size), func(t *testing.T) {
-					t.Parallel()
-					w := newWorld(t, nil)
-					w.s.Storage.Precision = time.Second
-					w.s.Storage.Write("f", "old")
-					w.read("f")
-					w.s.Once(p, "put", broken)
-					w.write("f", big(size))
-					w.settle()
-					w.device(map[string]string{"f": big(size)})
-					if n := w.told(); len(n) != 0 {
-						t.Fatalf("%+v", n)
-					}
-				})
+	for _, step := range []time.Duration{time.Second, 100} { // as times come back over SFTP and SMB
+		for _, p := range []fakeserver.Point{fakeserver.Asked, fakeserver.Data, fakeserver.Received, fakeserver.Done} {
+			for _, broken := range []error{fakeserver.ErrCut, fakeserver.ErrSilent} {
+				for _, size := range []int{10, 3 << 20} {
+					t.Run(fmt.Sprint(step, p, broken, size), func(t *testing.T) {
+						t.Parallel()
+						w := newWorld(t, nil)
+						w.s.Storage.Precision = step
+						w.s.Storage.Write("f", "old")
+						w.read("f")
+						w.s.Once(p, "put", broken)
+						w.write("f", big(size))
+						w.settle()
+						w.write("f", big(size)+"!") // on what the device answered, not on what was sent
+						w.settle()
+						w.device(map[string]string{"f": big(size) + "!"})
+						if n := w.told(); len(n) != 0 {
+							t.Fatalf("%+v", n)
+						}
+					})
+				}
 			}
+		}
+	}
+}
+
+func TestSameTime(t *testing.T) {
+	const at = 1797405547_987654321
+	for got, want := range map[int64]bool{
+		at: true, 1797405547_987654300: true, 1797405547_000000000: true,
+		1797405548_000000000: false, 1797405547_987654200: false, 1797405540_000000000: false,
+	} {
+		if sameTime(at, got) != want {
+			t.Error(got)
 		}
 	}
 }
 
 // A file that is rewritten in place on the device is damaged when the connection breaks, with the time that we sent.
 func TestDamagedByUs(t *testing.T) {
+	for _, step := range []time.Duration{time.Second, 100} {
+		t.Run(step.String(), func(t *testing.T) { damagedByUs(t, step) })
+	}
+}
+
+func damagedByUs(t *testing.T, step time.Duration) {
 	w := newWorld(t, nil)
 	w.s.Storage.Write("f", "old")
 	w.read("f")
@@ -345,7 +367,7 @@ func TestDamagedByUs(t *testing.T) {
 	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
 		if p == fakeserver.Received && r.Op == "put" && first {
 			first = false
-			go w.s.Storage.WriteAt("f", "ha", r.MTime)
+			go w.s.Storage.WriteAt("f", "ha", r.MTime-r.MTime%int64(step))
 			time.Sleep(20 * time.Millisecond)
 			return fakeserver.ErrCut
 		}
@@ -379,7 +401,7 @@ func TestManyChangesWithBreaks(t *testing.T) {
 	w := newWorld(t, nil)
 	n := 0
 	var mu sync.Mutex
-	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+	w.s.Hook(func(_ fakeserver.Point, r *fakeserver.Request, _ int64) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if n++; r.Op == "put" && n%7 == 0 {
