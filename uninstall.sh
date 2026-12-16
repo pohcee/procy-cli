@@ -84,11 +84,28 @@ main() {
     done
     echo
 
-    # 4. Final instructions
+    # 4. Remove the program for drives, unless it is in use or keeps files that aren't saved yet
+    local drive_program="${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive"
+    local drives_left=""
+    if [ -x "${drive_program}" ]; then
+        if [ "$("${drive_program}" mounts --json 2>/dev/null)" == "[]" ]; then
+            rm -f "${drive_program}"
+            info "Removed the program for drives."
+        else
+            drives_left=1
+        fi
+        echo
+    fi
+
+    # 5. Final instructions
     info "Uninstallation complete!"
     echo
     warn "Please perform the following manual steps:"
     echo "  - Remove the Procy environment variables (PROCY_HOST, PROCY_CREDENTIALS, or the legacy RPORT_HOST, RPORT_CREDENTIALS) from your shell profile."
+    if [ -n "${drives_left}" ]; then
+        echo "  - Drives are still mapped, or have files that aren't saved yet. Look with '${drive_program} mounts', unmap them"
+        echo "    with '${drive_program} unmount --all --forget', and remove ${drive_program}."
+    fi
     local config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/procy"
     if [ -f "${config_dir}/session.json" ]; then
         echo "  - You are still signed in: ${config_dir}/session.json holds your session. To revoke it, run"

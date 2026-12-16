@@ -892,3 +892,87 @@ procy_get_client_metadata_json() {
 }
 
 # --- End Helper Functions ---
+# --- Drives ---
+#
+# procy mount, unmount and mounts are done by the program procy-drive (drive/ in this repository). It is downloaded from
+# the release of this version when a drive is mapped for the first time. PROCY_DRIVE_PROGRAM names another one.
+
+PROCY_DRIVE_RELEASES="https://github.com/pohcee/procy-cli/releases"
+
+# It has one place for all versions, as the drives that are mapped at sign-in are started from there.
+procy_drive_path() {
+    printf '%s' "${PROCY_DRIVE_PROGRAM:-${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive}"
+}
+
+procy_drive_version() {
+    sed -n 's/^ *"version": *"\([0-9A-Za-z.+-]*\)".*/\1/p' "${BASH_SOURCE[0]%/*}/package.json" 2>/dev/null | head -n 1
+}
+
+procy_drive_system() {
+    local arch
+    case "$(uname -s)" in
+        Linux) ;;
+        Darwin) fail "Drives work on Linux and Windows, not on macOS yet. procy sshfs may do instead." ;;
+        *) fail "On Windows, drives need procy.exe. Install it in PowerShell: irm ${PROCY_DRIVE_RELEASES}/latest/download/install.ps1 | iex" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64 | amd64) arch=amd64 ;;
+        aarch64 | arm64) arch=arm64 ;;
+        *) fail "There is no procy-drive for this computer ($(uname -m))." ;;
+    esac
+    printf 'linux-%s' "$arch"
+}
+
+# Downloads the program, and puts it in its place only if it has the checksum of the release.
+procy_drive_download() {
+    local path="$1" version="$2" system file url dir want got
+    system="$(procy_drive_system)" || exit 1
+    file="procy-drive-${system}"
+    url="${PROCY_DRIVE_RELEASES}/download/${version}"
+    command -v curl >/dev/null || fail "'curl' is required but not installed. Please install it."
+    echo "procy: downloading procy-drive ${version}..." >&2
+    mkdir -p "${path%/*}"
+    dir="$(mktemp -d "${path%/*}/.download.XXXXXX")"
+    # shellcheck disable=SC2064 # the directory of now
+    trap "rm -rf '${dir//\'/\'\\\'\'}'" EXIT
+    local name
+    for name in checksums.txt "$file"; do
+        curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 20 -o "${dir}/${name}" "${url}/${name}" ||
+            fail "Can't download ${url}/${name}. If version ${version} was released only now, try again in a few minutes."
+    done
+    want="$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 }' "${dir}/checksums.txt")"
+    if command -v sha256sum >/dev/null; then
+        got="$(sha256sum <"${dir}/${file}")"
+    else
+        got="$(shasum -a 256 <"${dir}/${file}")"
+    fi
+    if [ -z "$want" ] || [ "${got%% *}" != "$want" ]; then
+        fail "The download of procy-drive is damaged: its checksum isn't that of the release. Nothing was installed."
+    fi
+    chmod 755 "${dir}/${file}"
+    mv -f "${dir}/${file}" "$path"
+    rm -rf "$dir"
+    trap - EXIT
+}
+
+# Runs procy-drive. Without it nothing can be mapped, so only mount needs the download.
+procy_drive() {
+    local path version
+    path="$(procy_drive_path)"
+    if [ ! -x "$path" ] && [ "$1" != mount ]; then
+        case " $* " in
+            " unmount "*) fail "No drives are mapped." ;;
+            *" --json "*) echo "[]" ;;
+            *) echo "No drives are mapped." ;;
+        esac
+        return 0
+    fi
+    if [ -z "${PROCY_DRIVE_PROGRAM:-}" ]; then
+        version="$(procy_drive_version)"
+        if [ ! -x "$path" ] || { [ "$1" == mount ] && [ -n "$version" ] && [ "$("$path" version 2>/dev/null)" != "$version" ]; }; then
+            [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version of procy-drive isn't known."
+            procy_drive_download "$path" "$version" || exit 1
+        fi
+    fi
+    exec "$path" "$@"
+}

@@ -16,7 +16,7 @@ fi
 source "$UTILS_FILE"
 
 # The procy-* commands procy runs as subcommands.
-PROCY_SUBCOMMANDS=(clients ssh rdp scp rsync sshfs tunnel status metadata credentials)
+PROCY_SUBCOMMANDS=(clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials)
 
 usage() {
     local exit_code="${1:-0}"
@@ -43,6 +43,10 @@ Commands (the procy-* commands, same arguments):
                      Mount a client directory.
   tunnel CLIENT [port] [host]
                      Create or reuse a tunnel.
+  mount CLIENT:path FOLDER
+                     Map a folder of a client, or a share on its network (CLIENT://nas/share), as a drive.
+  unmount FOLDER     Unmap it, when all is saved.
+  mounts             List the mapped drives, and what isn't saved yet.
   status             Server status.
   metadata CLIENT    A client's metadata.
   credentials CLIENT [--json]

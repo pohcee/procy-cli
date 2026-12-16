@@ -486,6 +486,67 @@ assert_contains "it says the client is offline" "$ERR" "not connected"
 run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" -u $'a\nb' dev1
 assert_eq "a username with control characters is refused" "1:" "$RC:$SSH_LOG"
 
+echo "# drives"
+# A release with a program that prints its arguments, one to a line.
+DRIVES="${WORK}/drives"
+mkdir -p "${DRIVES}/bin" "${DRIVES}/release"
+DRIVE_VERSION="$(jq -r .version "${ROOT}/package.json")"
+cat >"${DRIVES}/release/procy-drive-linux-amd64" <<EOF2
+#!/bin/bash
+if [ "\$1" == version ]; then echo "${DRIVE_VERSION}"; exit; fi
+echo "org=\${PROCY_ORG:-}"
+printf '<%s>\n' "\$@"
+EOF2
+(cd "${DRIVES}/release" && sha256sum procy-drive-linux-amd64 >checksums.txt)
+cat >"${DRIVES}/bin/curl" <<'EOF2'
+#!/bin/bash
+echo "$*" >>"${STUB_LOG_DIR}/curl.log"
+while [ $# -gt 1 ]; do [ "$1" == -o ] && to="$2"; shift; done
+cp "${RELEASE}/${1##*/}" "$to" 2>/dev/null || exit 22
+EOF2
+cat >"${DRIVES}/bin/uname" <<'EOF2'
+#!/bin/bash
+if [ "$1" == -s ]; then echo "${SYSTEM:-Linux}"; else echo "${MACHINE:-x86_64}"; fi
+EOF2
+chmod +x "${DRIVES}/bin/"*
+DENV=(PATH="${DRIVES}/bin:/usr/bin:/bin" RELEASE="${DRIVES}/release" XDG_DATA_HOME="${DRIVES}/data")
+PROGRAM="${DRIVES}/data/procy/bin/procy-drive"
+run "${DENV[@]}" "${ROOT}/procy.sh" mounts
+assert_eq "procy mounts needs no program when nothing is mapped" "0:No drives are mapped.::" "$RC:$OUT:$ERR:$CURL_LOG"
+run "${DENV[@]}" "${ROOT}/procy.sh" mounts --json
+assert_eq "nor with --json" "0:[]:" "$RC:$OUT:$CURL_LOG"
+run "${DENV[@]}" "${ROOT}/procy.sh" unmount /mnt/x
+assert_eq "nor does procy unmount" "1:" "$RC:$CURL_LOG"
+run "${DENV[@]}" "${ROOT}/procy.sh" help mount
+assert_contains "nor does the help" "$RC:$OUT" "0:Usage: procy mount"
+run "${DENV[@]}" SYSTEM=Darwin "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "macOS has no drives yet" "$RC:$ERR" "macOS"
+run "${DENV[@]}" SYSTEM=MINGW64_NT-10.0 "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "Windows has another program" "$RC:$ERR" "install.ps1"
+run "${DENV[@]}" MACHINE=riscv64 "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "an unknown processor is named" "$RC:$ERR" "riscv64"
+run "${DENV[@]}" MACHINE=aarch64 "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "a missing file is explained" "$RC:$ERR" "try again in a few minutes"
+echo "$(printf '0%.0s' {1..64})  procy-drive-linux-arm64" >>"${DRIVES}/release/checksums.txt"
+cp "${DRIVES}/release/procy-drive-linux-amd64" "${DRIVES}/release/procy-drive-linux-arm64"
+run "${DENV[@]}" MACHINE=aarch64 "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "a wrong checksum is refused" "$RC:$ERR" "damaged"
+assert_eq "and nothing is left of it" "" "$(find "${DRIVES}/data" -type f)"
+run "${DENV[@]}" "${ROOT}/procy.sh" --org Beta mount --read-only --as 'CORP\jo' -- '-rf:/a b' '~/it'\''s'
+assert_eq "procy mount downloads the program and passes all on" \
+    "0:org=Beta|<mount>|<--read-only>|<--as>|<CORP\jo>|<-->|<-rf:/a b>|<~/it's>" "$RC:$(paste -sd'|' <<<"$OUT")"
+assert_contains "from the release of this version" "$CURL_LOG" "https://github.com/pohcee/procy-cli/releases/download/${DRIVE_VERSION}/procy-drive-linux-amd64"
+assert_eq "with nothing left but the program" "$PROGRAM" "$(find "${DRIVES}/data" -type f)"
+run "${DENV[@]}" "${ROOT}/procy-mount.sh" dev1:/x y
+assert_eq "the second time it is there" "0:" "$RC:$CURL_LOG"
+sed -i 's/echo "[0-9.]*"; exit/echo "0.0.1"; exit/' "$PROGRAM"
+run "${DENV[@]}" "${ROOT}/procy.sh" unmount --all
+assert_eq "an older one still unmaps" "0:" "$RC:$CURL_LOG"
+run "${DENV[@]}" "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "and is replaced for the next drive" "$RC:$CURL_LOG" "procy-drive-linux-amd64"
+run PATH=/usr/bin:/bin PROCY_DRIVE_PROGRAM=/bin/echo "${ROOT}/procy.sh" mount a b
+assert_eq "PROCY_DRIVE_PROGRAM names another program" "mount a b" "$OUT"
+
 echo "# completion"
 comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     source "$1"
@@ -499,17 +560,35 @@ comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     for c in procy-scp rport-scp; do
         COMP_WORDS=("$c" "dev1:/tmp/x" "de"); COMP_CWORD=2; _procy_completion; echo "$c:${COMPREPLY[*]:-none}"
     done
+    d() { COMP_WORDS=("$@"); COMP_CWORD=$((${#COMP_WORDS[@]} - 1)); _procy_completion; echo "${COMP_WORDS[*]}=>${COMPREPLY[*]:-none}"; }
+    cd "$2" && mkdir -p a-folder
+    d procy-mount de
+    d procy-mount --read-only de
+    d procy-mount dev1 : /x
+    d procy-mount dev1 : /x a-f
+    d procy-mount --as de
+    d procy-mount --r
+    d procy-unmount --f
+    d procy-unmount /mnt/
     for w in de --; do
         COMP_WORDS=(procy-credentials "$w"); COMP_CWORD=1; _procy_completion; echo "procy-credentials $w:${COMPREPLY[*]}"
     done
     for c in procy-sshfs rport-sshfs; do
         COMP_WORDS=("$c" "dev1:/x" "de"); COMP_CWORD=2; _procy_completion; echo "$c:${COMPREPLY[*]:-none}"
     done
-' _ "${ROOT}/completion.sh")"
+' _ "${ROOT}/completion.sh" "${WORK}")"
 assert_not_contains "completion is registered for both names" "$comp_out" "missing:"
 
 assert_contains "procy-ssh completes client names" "$comp_out" "procy-ssh:dev1 dev2"
 assert_contains "rport-ssh completes client names" "$comp_out" "rport-ssh:dev1 dev2"
+assert_contains "procy-mount completes client names" "$comp_out" "procy-mount de=>dev1 dev2"
+assert_contains "procy-mount completes client names after options" "$comp_out" "procy-mount --read-only de=>dev1 dev2"
+assert_contains "procy-mount completes no remote folder" "$comp_out" "procy-mount dev1 : /x=>none"
+assert_contains "procy-mount completes where the drive goes" "$comp_out" "procy-mount dev1 : /x a-f=>a-folder"
+assert_contains "procy-mount completes no account" "$comp_out" "procy-mount --as de=>none"
+assert_contains "procy-mount completes options" "$comp_out" "procy-mount --r=>--read-only"
+assert_contains "procy-unmount completes options" "$comp_out" "procy-unmount --f=>--forget"
+assert_contains "procy-unmount completes nothing without the program" "$comp_out" "procy-unmount /mnt/=>none"
 assert_contains "procy-credentials completes client names" "$comp_out" "procy-credentials de:dev1 dev2"
 assert_contains "procy-credentials completes --json" "$comp_out" "procy-credentials --:--json"
 assert_contains "procy-scp stops after a remote arg" "$comp_out" "procy-scp:none"
