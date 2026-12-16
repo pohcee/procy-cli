@@ -48,7 +48,7 @@ func newLine(t *testing.T, to string, delay time.Duration) (l *line, addr string
 			if err != nil {
 				return
 			}
-			d, err := net.Dial("tcp", to)
+			d, err := net.Dial("tcp", to) //nolint:gosec // G704: a test
 			if err != nil {
 				_ = c.Close()
 				continue
@@ -142,7 +142,7 @@ func withServer(t *testing.T, delay time.Duration) (*computer, *line, deviceDir)
 	u.Host = addr
 	sub := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
 	here := filepath.Join(os.Getenv("PROCY_TEST_FOLDER"), sub)
-	if err := os.Mkdir(here, 0o700); err != nil {
+	if err := os.Mkdir(here, 0o700); err != nil { //nolint:gosec // G703: a test
 		t.Fatal(err)
 	}
 	if err := os.Chmod(here, 0o777); err != nil { //nolint:gosec // G302: the device has other accounts
