@@ -2,10 +2,12 @@ module github.com/pohcee/procy-cli/drive
 
 go 1.26.0
 
-require github.com/gorilla/websocket v1.5.3
-
 require (
-	github.com/stretchr/testify v1.12.1 // indirect
-	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/sys v0.51.0 // indirect
+	bazil.org/fuse v0.0.0-20230120002735-62a210ff1fd5
+	github.com/gorilla/websocket v1.5.3
+	github.com/stretchr/testify v1.12.1
+	github.com/winfsp/cgofuse v1.6.1-0.20260531120352-2fa812d1bdc7
+	golang.org/x/sys v0.51.0
 )
+
+require go.yaml.in/yaml/v3 v3.0.5 // indirect

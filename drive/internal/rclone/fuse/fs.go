@@ -2,61 +2,63 @@
 
 //go:build linux
 
-package mount
+package fuse
 
 import (
 	"context"
-	"syscall"
+	"os"
+	"sync"
 
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
-	"github.com/rclone/rclone/cmd/mountlib"
-	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/log"
-	"github.com/rclone/rclone/vfs"
+
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
 // FS represents the top level filing system
 type FS struct {
-	*vfs.VFS
-	f      fs.Fs
-	opt    *mountlib.Options
-	server *fusefs.Server
+	vfs      *vfs.VFS
+	server   *fusefs.Server
+	uid, gid uint32
+	readOnly bool
+	mu       sync.Mutex // for the Aux of nodes
 }
 
 // Check interface satisfied
 var _ fusefs.FS = (*FS)(nil)
 
-// NewFS makes a new FS
-func NewFS(VFS *vfs.VFS, opt *mountlib.Options) *FS {
-	fsys := &FS{
-		VFS: VFS,
-		f:   VFS.Fs(),
-		opt: opt,
+func newFS(v *vfs.VFS, readOnly bool) *FS {
+	return &FS{vfs: v, uid: uint32(os.Getuid()), gid: uint32(os.Getgid()), readOnly: readOnly} //nolint:gosec // G115: ids
+}
+
+// node returns the fuse node for a vfs one, which must always be the same
+func (f *FS) node(n *vfs.Node) fusefs.Node {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if x, ok := n.Aux.(fusefs.Node); ok {
+		return x
 	}
-	return fsys
+	var x fusefs.Node
+	if n.IsDir() {
+		x = &Dir{n, f}
+	} else {
+		x = &File{n, f}
+	}
+	n.Aux = x
+	return x
 }
 
 // Root returns the root node
-func (f *FS) Root() (node fusefs.Node, err error) {
-	defer log.Trace("", "")("node=%+v, err=%v", &node, &err)
-	root, err := f.VFS.Root()
-	if err != nil {
-		return nil, translateError(err)
-	}
-	return &Dir{root, f}, nil
-}
+func (f *FS) Root() (fusefs.Node, error) { return f.node(f.vfs.Root()), nil }
 
 // Check interface satisfied
 var _ fusefs.FSStatfser = (*FS)(nil)
 
 // Statfs is called to obtain file system metadata.
 // It should write that data to resp.
-func (f *FS) Statfs(ctx context.Context, req *fuse.StatfsRequest, resp *fuse.StatfsResponse) (err error) {
-	defer log.Trace("", "")("stat=%+v, err=%v", resp, &err)
+func (f *FS) Statfs(ctx context.Context, _ *fuse.StatfsRequest, resp *fuse.StatfsResponse) error {
 	const blockSize = 4096
-	total, _, free := f.VFS.Statfs()
+	total, free := f.vfs.Space(ctx)
 	resp.Blocks = uint64(total) / blockSize // Total data blocks in file system.
 	resp.Bfree = uint64(free) / blockSize   // Free blocks in file system.
 	resp.Bavail = resp.Bfree                // Free blocks in file system if you're not root.
@@ -65,44 +67,13 @@ func (f *FS) Statfs(ctx context.Context, req *fuse.StatfsRequest, resp *fuse.Sta
 	resp.Bsize = blockSize                  // Block size
 	resp.Namelen = 255                      // Maximum file name length?
 	resp.Frsize = blockSize                 // Fragment size, smallest addressable data size in the file system.
-	mountlib.ClipBlocks(&resp.Blocks)
-	mountlib.ClipBlocks(&resp.Bfree)
-	mountlib.ClipBlocks(&resp.Bavail)
 	return nil
 }
 
-// Translate errors from mountlib
+// translateError makes of an error what a program gets
 func translateError(err error) error {
 	if err == nil {
 		return nil
 	}
-	_, uErr := fserrors.Cause(err)
-	switch uErr {
-	case vfs.OK:
-		return nil
-	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
-		return fuse.Errno(syscall.ENOENT)
-	case vfs.EEXIST, fs.ErrorDirExists:
-		return fuse.Errno(syscall.EEXIST)
-	case vfs.EPERM, fs.ErrorPermissionDenied:
-		return fuse.Errno(syscall.EPERM)
-	case vfs.ECLOSED:
-		return fuse.Errno(syscall.EBADF)
-	case vfs.ENOTEMPTY:
-		return fuse.Errno(syscall.ENOTEMPTY)
-	case vfs.ESPIPE:
-		return fuse.Errno(syscall.ESPIPE)
-	case vfs.EBADF:
-		return fuse.Errno(syscall.EBADF)
-	case vfs.EROFS:
-		return fuse.Errno(syscall.EROFS)
-	case vfs.ENOSYS, fs.ErrorNotImplemented:
-		return syscall.ENOSYS
-	case vfs.EINVAL:
-		return fuse.Errno(syscall.EINVAL)
-	case vfs.ELOOP:
-		return fuse.Errno(syscall.ELOOP)
-	}
-	fs.Errorf(nil, "IO error: %v", err)
-	return err
+	return fuse.Errno(vfs.Errno(err))
 }

@@ -222,6 +222,9 @@ func (n *Node) Truncate(ctx context.Context, size int64) error {
 	return h.Truncate(ctx, size)
 }
 
+// Sync returns when the changes of a file are safe on this computer.
+func (n *Node) Sync() error { return n.v.c.Sync(n.Path()) }
+
 // SetTime sets when the node was changed.
 func (n *Node) SetTime(ctx context.Context, t time.Time) error {
 	v := n.v

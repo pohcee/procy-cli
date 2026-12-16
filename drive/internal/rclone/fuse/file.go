@@ -1,22 +1,19 @@
 //go:build linux
 
-package mount
+package fuse
 
 import (
 	"context"
-	"os"
-	"syscall"
-	"time"
 
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
-	"github.com/rclone/rclone/fs/log"
-	"github.com/rclone/rclone/vfs"
+
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
 // File represents a file
 type File struct {
-	*vfs.File
+	n    *vfs.Node
 	fsys *FS
 }
 
@@ -24,20 +21,8 @@ type File struct {
 var _ fusefs.Node = (*File)(nil)
 
 // Attr fills out the attributes for the file
-func (f *File) Attr(ctx context.Context, a *fuse.Attr) (err error) {
-	defer log.Trace(f, "")("a=%+v, err=%v", a, &err)
-	a.Valid = time.Duration(f.fsys.opt.AttrTimeout)
-	modTime := f.File.ModTime()
-	Size := uint64(f.File.Size())
-	Blocks := (Size + 511) / 512
-	a.Gid = f.VFS().Opt.GID
-	a.Uid = f.VFS().Opt.UID
-	a.Mode = f.File.Mode() &^ os.ModeAppend
-	a.Size = Size
-	a.Atime = modTime
-	a.Mtime = modTime
-	a.Ctime = modTime
-	a.Blocks = Blocks
+func (f *File) Attr(_ context.Context, a *fuse.Attr) error {
+	f.fsys.attr(f.n, a)
 	return nil
 }
 
@@ -45,95 +30,36 @@ func (f *File) Attr(ctx context.Context, a *fuse.Attr) (err error) {
 var _ fusefs.NodeSetattrer = (*File)(nil)
 
 // Setattr handles attribute changes from FUSE. Currently supports ModTime and Size only
-func (f *File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) (err error) {
-	defer log.Trace(f, "a=%+v", req)("err=%v", &err)
-	if !f.VFS().Opt.NoModTime {
-		if req.Valid.Mtime() {
-			err = f.File.SetModTime(req.Mtime)
-		} else if req.Valid.MtimeNow() {
-			err = f.File.SetModTime(time.Now())
-		}
-	}
+func (f *File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	var err error
 	if req.Valid.Size() {
-		err = f.File.Truncate(int64(req.Size))
+		err = f.n.Truncate(ctx, int64(req.Size)) //nolint:gosec // G115: Linux has no larger files
 	}
+	if err == nil {
+		err = f.fsys.setTime(ctx, f.n, req)
+	}
+	f.fsys.attr(f.n, &resp.Attr)
 	return translateError(err)
 }
 
 // Check interface satisfied
 var _ fusefs.NodeOpener = (*File)(nil)
 
-// Open the file for read or write
-func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, resp *fuse.OpenResponse) (fh fusefs.Handle, err error) {
-	defer log.Trace(f, "flags=%v", req.Flags)("fh=%v, err=%v", &fh, &err)
+func mode(flags fuse.OpenFlags) vfs.Mode {
+	return vfs.Mode{Write: !flags.IsReadOnly(), Cut: flags&fuse.OpenTruncate != 0, End: flags&fuse.OpenAppend != 0}
+}
 
-	// fuse flags are based off syscall flags as are os flags, so
-	// should be compatible
-	handle, err := f.File.Open(int(req.Flags))
+// Open the file for read or write
+func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, _ *fuse.OpenResponse) (fusefs.Handle, error) {
+	h, err := f.n.Open(ctx, mode(req.Flags))
 	if err != nil {
 		return nil, translateError(err)
 	}
-
-	// If size unknown then use direct io to read
-	if entry := handle.Node().DirEntry(); entry != nil && entry.Size() < 0 {
-		resp.Flags |= fuse.OpenDirectIO
-	}
-	if f.fsys.opt.DirectIO {
-		resp.Flags |= fuse.OpenDirectIO
-	}
-
-	return &FileHandle{handle}, nil
+	return &FileHandle{h}, nil
 }
 
 // Check interface satisfied
 var _ fusefs.NodeFsyncer = (*File)(nil)
 
-// Fsync the file
-//
-// Note that we don't do anything except return OK
-func (f *File) Fsync(ctx context.Context, req *fuse.FsyncRequest) (err error) {
-	defer log.Trace(f, "")("err=%v", &err)
-	return nil
-}
-
-// Getxattr gets an extended attribute by the given name from the
-// node.
-//
-// If there is no xattr by that name, returns fuse.ErrNoXattr.
-func (f *File) Getxattr(ctx context.Context, req *fuse.GetxattrRequest, resp *fuse.GetxattrResponse) error {
-	return syscall.ENOSYS // we never implement this
-}
-
-var _ fusefs.NodeGetxattrer = (*File)(nil)
-
-// Listxattr lists the extended attributes recorded for the node.
-func (f *File) Listxattr(ctx context.Context, req *fuse.ListxattrRequest, resp *fuse.ListxattrResponse) error {
-	return syscall.ENOSYS // we never implement this
-}
-
-var _ fusefs.NodeListxattrer = (*File)(nil)
-
-// Setxattr sets an extended attribute with the given name and
-// value for the node.
-func (f *File) Setxattr(ctx context.Context, req *fuse.SetxattrRequest) error {
-	return syscall.ENOSYS // we never implement this
-}
-
-var _ fusefs.NodeSetxattrer = (*File)(nil)
-
-// Removexattr removes an extended attribute for the name.
-//
-// If there is no xattr by that name, returns fuse.ErrNoXattr.
-func (f *File) Removexattr(ctx context.Context, req *fuse.RemovexattrRequest) error {
-	return syscall.ENOSYS // we never implement this
-}
-
-var _ fusefs.NodeRemovexattrer = (*File)(nil)
-
-var _ fusefs.NodeReadlinker = (*File)(nil)
-
-// Readlink read symbolic link target.
-func (f *File) Readlink(ctx context.Context, req *fuse.ReadlinkRequest) (ret string, err error) {
-	defer log.Trace(f, "")("ret=%v, err=%v", &ret, &err)
-	return f.VFS().Readlink(f.Path())
-}
+// Fsync the file. It is safe on this computer then; the device gets it soon.
+func (f *File) Fsync(context.Context, *fuse.FsyncRequest) error { return translateError(f.n.Sync()) }

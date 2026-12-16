@@ -1,46 +1,51 @@
 //go:build linux
 
-package mount
+package fuse
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"os"
-	"path"
 	"syscall"
 	"time"
 
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
-	"github.com/rclone/rclone/cmd/mountlib"
-	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/log"
-	"github.com/rclone/rclone/vfs"
+
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
+
+// attrValid is how long Linux may believe what it was told about a file
+const attrValid = time.Second
 
 // Dir represents a directory entry
 type Dir struct {
-	*vfs.Dir
+	n    *vfs.Node
 	fsys *FS
+}
+
+func (f *FS) attr(n *vfs.Node, a *fuse.Attr) {
+	x := n.Attr()
+	a.Valid = attrValid
+	a.Uid, a.Gid = f.uid, f.gid
+	a.Mtime, a.Ctime, a.Atime = x.ModTime, x.ModTime, x.ModTime
+	if x.Dir {
+		a.Mode = os.ModeDir | 0o755
+	} else {
+		a.Mode = 0o644
+		a.Size = uint64(x.Size) //nolint:gosec // G115: never negative
+		a.Blocks = (a.Size + 511) / 512
+	}
+	if x.ReadOnly || f.readOnly {
+		a.Mode &^= 0o222
+	}
 }
 
 // Check interface satisfied
 var _ fusefs.Node = (*Dir)(nil)
 
 // Attr updates the attributes of a directory
-func (d *Dir) Attr(ctx context.Context, a *fuse.Attr) (err error) {
-	defer log.Trace(d, "")("attr=%+v, err=%v", a, &err)
-	a.Valid = time.Duration(d.fsys.opt.AttrTimeout)
-	a.Gid = d.VFS().Opt.GID
-	a.Uid = d.VFS().Opt.UID
-	a.Mode = d.Mode()
-	modTime := d.ModTime()
-	a.Atime = modTime
-	a.Mtime = modTime
-	a.Ctime = modTime
-	// FIXME include Valid so get some caching?
-	// FIXME fs.Debugf(d.path, "Dir.Attr %+v", a)
+func (d *Dir) Attr(_ context.Context, a *fuse.Attr) error {
+	d.fsys.attr(d.n, a)
 	return nil
 }
 
@@ -48,19 +53,19 @@ func (d *Dir) Attr(ctx context.Context, a *fuse.Attr) (err error) {
 var _ fusefs.NodeSetattrer = (*Dir)(nil)
 
 // Setattr handles attribute changes from FUSE. Currently supports ModTime only.
-func (d *Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) (err error) {
-	defer log.Trace(d, "stat=%+v", req)("err=%v", &err)
-	if d.VFS().Opt.NoModTime {
-		return nil
-	}
-
-	if req.Valid.MtimeNow() {
-		err = d.SetModTime(time.Now())
-	} else if req.Valid.Mtime() {
-		err = d.SetModTime(req.Mtime)
-	}
-
+func (d *Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	err := d.fsys.setTime(ctx, d.n, req)
+	d.fsys.attr(d.n, &resp.Attr)
 	return translateError(err)
+}
+
+func (f *FS) setTime(ctx context.Context, n *vfs.Node, req *fuse.SetattrRequest) error {
+	if req.Valid.MtimeNow() {
+		return n.SetTime(ctx, time.Now())
+	} else if req.Valid.Mtime() {
+		return n.SetTime(ctx, req.Mtime)
+	}
+	return nil
 }
 
 // Check interface satisfied
@@ -72,108 +77,62 @@ var _ fusefs.NodeRequestLookuper = (*Dir)(nil)
 // name does not exist in the directory, Lookup should return ENOENT.
 //
 // Lookup need not to handle the names "." and "..".
-func (d *Dir) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.LookupResponse) (node fusefs.Node, err error) {
-	defer log.Trace(d, "name=%q", req.Name)("node=%+v, err=%v", &node, &err)
-	mnode, err := d.Dir.Stat(req.Name)
+func (d *Dir) Lookup(ctx context.Context, req *fuse.LookupRequest, resp *fuse.LookupResponse) (fusefs.Node, error) {
+	n, err := d.n.Lookup(ctx, req.Name)
 	if err != nil {
 		return nil, translateError(err)
 	}
-	resp.EntryValid = time.Duration(d.fsys.opt.AttrTimeout)
-	// Check the mnode to see if it has a fuse Node cached
-	// We must return the same fuse nodes for vfs Nodes
-	node, ok := mnode.Aux(d.fsys).(fusefs.Node)
-	if ok {
-		return node, nil
-	}
-	switch x := mnode.(type) {
-	case *vfs.File:
-		node = &File{x, d.fsys}
-	case *vfs.Dir:
-		node = &Dir{x, d.fsys}
-	default:
-		panic("bad type")
-	}
-	// Cache the node for later
-	mnode.SetAux(d.fsys, node)
-	return node, nil
+	resp.EntryValid = attrValid
+	return d.fsys.node(n), nil
 }
 
 // Check interface satisfied
 var _ fusefs.HandleReadDirAller = (*Dir)(nil)
 
 // ReadDirAll reads the contents of the directory
-func (d *Dir) ReadDirAll(ctx context.Context) (dirents []fuse.Dirent, err error) {
-	itemsRead := -1
-	defer log.Trace(d, "")("item=%d, err=%v", &itemsRead, &err)
-	items, err := d.Dir.ReadDirAll()
+func (d *Dir) ReadDirAll(ctx context.Context) ([]fuse.Dirent, error) {
+	items, err := d.n.List(ctx)
 	if err != nil {
 		return nil, translateError(err)
 	}
-	dirents = append(dirents, fuse.Dirent{
-		Type: fuse.DT_Dir,
-		Name: ".",
-	}, fuse.Dirent{
-		Type: fuse.DT_Dir,
-		Name: "..",
-	})
-	for _, node := range items {
-		name := node.Name()
-		if len(name) > mountlib.MaxLeafSize {
-			fs.Errorf(d, "Name too long (%d bytes) for FUSE, skipping: %s", len(name), name)
+	dirents := make([]fuse.Dirent, 0, len(items)+2)
+	dirents = append(dirents, fuse.Dirent{Type: fuse.DT_Dir, Name: "."}, fuse.Dirent{Type: fuse.DT_Dir, Name: ".."})
+	for _, item := range items {
+		if len(item.Name) > 255 { // Linux can't have it
 			continue
 		}
-		var dirent = fuse.Dirent{
-			// Inode FIXME ???
-			Type: fuse.DT_File,
-			Name: name,
+		e := fuse.Dirent{Type: fuse.DT_File, Name: item.Name}
+		if item.Dir {
+			e.Type = fuse.DT_Dir
 		}
-		if node.IsDir() {
-			dirent.Type = fuse.DT_Dir
-		}
-		switch node := node.(type) {
-		case *vfs.File:
-			if node.IsSymlink() {
-				dirent.Type = fuse.DT_Link
-			}
-		}
-		dirents = append(dirents, dirent)
+		dirents = append(dirents, e)
 	}
-	itemsRead = len(dirents)
 	return dirents, nil
 }
 
 var _ fusefs.NodeCreater = (*Dir)(nil)
 
 // Create makes a new file
-func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (node fusefs.Node, handle fusefs.Handle, err error) {
-	defer log.Trace(d, "name=%q", req.Name)("node=%v, handle=%v, err=%v", &node, &handle, &err)
-	// translate the fuse flags to os flags
-	osFlags := int(req.Flags) | os.O_CREATE
-	file, err := d.Dir.Create(req.Name, osFlags)
+func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (fusefs.Node, fusefs.Handle, error) {
+	m := mode(req.Flags)
+	m.New = req.Flags&fuse.OpenExclusive != 0
+	h, err := d.n.Create(ctx, req.Name, m)
 	if err != nil {
 		return nil, nil, translateError(err)
 	}
-	fh, err := file.Open(osFlags)
-	if err != nil {
-		return nil, nil, translateError(err)
-	}
-	node = &File{file, d.fsys}
-	file.SetAux(d.fsys, node) // cache the FUSE node for later
-	return node, &FileHandle{fh}, err
+	resp.EntryValid = attrValid
+	return d.fsys.node(h.Node()), &FileHandle{h}, nil
 }
 
 var _ fusefs.NodeMkdirer = (*Dir)(nil)
 
 // Mkdir creates a new directory
-func (d *Dir) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (node fusefs.Node, err error) {
-	defer log.Trace(d, "name=%q", req.Name)("node=%+v, err=%v", &node, &err)
-	dir, err := d.Dir.Mkdir(req.Name)
+func (d *Dir) Mkdir(ctx context.Context, req *fuse.MkdirRequest) (fusefs.Node, error) {
+	n, err := d.n.Mkdir(ctx, req.Name)
 	if err != nil {
 		return nil, translateError(err)
 	}
-	node = &Dir{dir, d.fsys}
-	dir.SetAux(d.fsys, node) // cache the FUSE node for later
-	return node, nil
+	return d.fsys.node(n), nil
 }
 
 var _ fusefs.NodeRemover = (*Dir)(nil)
@@ -181,36 +140,20 @@ var _ fusefs.NodeRemover = (*Dir)(nil)
 // Remove removes the entry with the given name from
 // the receiver, which must be a directory.  The entry to be removed
 // may correspond to a file (unlink) or to a directory (rmdir).
-func (d *Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) (err error) {
-	defer log.Trace(d, "name=%q", req.Name)("err=%v", &err)
-	err = d.Dir.RemoveName(req.Name)
-	if err != nil {
-		return translateError(err)
-	}
-	return nil
-}
-
-// Invalidate a leaf in a directory
-func (d *Dir) invalidateEntry(dirNode fusefs.Node, leaf string) {
-	fs.Debugf(dirNode, "Invalidating %q", leaf)
-	err := d.fsys.server.InvalidateEntry(dirNode, leaf)
-	if err != nil {
-		fs.Debugf(dirNode, "Failed to invalidate %q: %v", leaf, err)
-	}
+func (d *Dir) Remove(ctx context.Context, req *fuse.RemoveRequest) error {
+	return translateError(d.n.Remove(ctx, req.Name))
 }
 
 // Check interface satisfied
 var _ fusefs.NodeRenamer = (*Dir)(nil)
 
 // Rename the file
-func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs.Node) (err error) {
-	defer log.Trace(d, "oldName=%q, newName=%q, newDir=%+v", req.OldName, req.NewName, newDir)("err=%v", &err)
+func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs.Node) error {
 	destDir, ok := newDir.(*Dir)
 	if !ok {
-		return fmt.Errorf("unknown Dir type %T", newDir)
+		return syscall.EINVAL
 	}
-	err = d.Dir.Rename(req.OldName, req.NewName, destDir.Dir)
-	if err != nil {
+	if err := d.n.Rename(ctx, req.OldName, destDir.n, req.NewName, true); err != nil {
 		return translateError(err)
 	}
 
@@ -218,79 +161,12 @@ func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs
 	// the background otherwise we cause a deadlock)
 	//
 	// See https://github.com/rclone/rclone/issues/4977 for why
-	go d.invalidateEntry(newDir, req.NewName)
-	//go d.invalidateEntry(d, req.OldName)
-
+	go func() { _ = d.fsys.server.InvalidateEntry(newDir, req.NewName) }()
 	return nil
 }
 
 // Check interface satisfied
 var _ fusefs.NodeFsyncer = (*Dir)(nil)
 
-// Fsync the directory
-func (d *Dir) Fsync(ctx context.Context, req *fuse.FsyncRequest) (err error) {
-	defer log.Trace(d, "")("err=%v", &err)
-	err = d.Dir.Sync()
-	if err != nil {
-		return translateError(err)
-	}
-	return nil
-}
-
-// Check interface satisfied
-var _ fusefs.NodeLinker = (*Dir)(nil)
-
-// Link creates a new directory entry in the receiver based on an
-// existing Node. Receiver must be a directory.
-func (d *Dir) Link(ctx context.Context, req *fuse.LinkRequest, old fusefs.Node) (newNode fusefs.Node, err error) {
-	defer log.Trace(d, "req=%v, old=%v", req, old)("new=%v, err=%v", &newNode, &err)
-	return nil, syscall.ENOSYS
-}
-
-var _ fusefs.NodeSymlinker = (*Dir)(nil)
-
-// Symlink create a symbolic link.
-func (d *Dir) Symlink(ctx context.Context, req *fuse.SymlinkRequest) (node fusefs.Node, err error) {
-	defer log.Trace(d, "newname=%v, target=%v", req.NewName, req.Target)("node=%v, err=%v", &node, &err)
-
-	newName := path.Join(d.Path(), req.NewName)
-	target := req.Target
-
-	n, err := d.VFS().CreateSymlink(target, newName)
-	if err != nil {
-		return nil, err
-	}
-
-	node = &File{n.(*vfs.File), d.fsys}
-	return node, nil
-}
-
-// Check interface satisfied
-var _ fusefs.NodeMknoder = (*Dir)(nil)
-
-// Mknod is called to create a file. Since we define create this will
-// be called in preference, however NFS likes to call it for some
-// reason. We don't actually create a file here just the Node.
-func (d *Dir) Mknod(ctx context.Context, req *fuse.MknodRequest) (node fusefs.Node, err error) {
-	defer log.Trace(d, "name=%v, mode=%d, rdev=%d", req.Name, req.Mode, req.Rdev)("node=%v, err=%v", &node, &err)
-	if req.Rdev != 0 {
-		fs.Errorf(d, "Can't create device node %q", req.Name)
-		return nil, fuse.Errno(syscall.EIO)
-	}
-	var cReq = fuse.CreateRequest{
-		Name:  req.Name,
-		Flags: fuse.OpenFlags(os.O_CREATE | os.O_WRONLY),
-		Mode:  req.Mode,
-		Umask: req.Umask,
-	}
-	var cResp fuse.CreateResponse
-	node, handle, err := d.Create(ctx, &cReq, &cResp)
-	if err != nil {
-		return nil, err
-	}
-	err = handle.(io.Closer).Close()
-	if err != nil {
-		return nil, err
-	}
-	return node, nil
-}
+// Fsync the directory. All changes of folders are on the device already.
+func (d *Dir) Fsync(context.Context, *fuse.FsyncRequest) error { return nil }

@@ -763,6 +763,17 @@ func (c *Cache) SetTime(name string, t int64) bool {
 	return true
 }
 
+// Sync returns when the changes of a file are safe on this computer, and has them saved soon.
+func (c *Cache) Sync(name string) error {
+	c.mu.Lock()
+	it := c.items[c.key(name)]
+	c.mu.Unlock()
+	if it == nil {
+		return nil
+	}
+	return (&Handle{it: it}).Sync()
+}
+
 // Same says that e is the same contents as was, after its time was set.
 func (c *Cache) Same(name string, was, e *remote.Entry) {
 	c.mu.Lock()
