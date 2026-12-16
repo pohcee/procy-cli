@@ -273,6 +273,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	c := &Conn{s: s, ws: ws, calls: map[uint32]*call{}}
 	s.mu.Lock()
 	s.conns[c] = struct{}{}
+	down = s.down // since it was let in: then Down didn't know it
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -285,7 +286,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		c.mu.Unlock()
 	}()
 	var open Open
-	if ws.ReadJSON(&open) != nil {
+	if down || ws.ReadJSON(&open) != nil {
 		return
 	}
 	if s.SignIn != nil {
