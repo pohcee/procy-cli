@@ -2,51 +2,51 @@ package cache
 
 import (
 	"fmt"
-	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestTiming(t *testing.T) {
-	for _, dir := range []string{"", "D:\\"} {
-		if dir != "" {
-			if _, err := os.Stat(dir); err != nil {
-				continue
+	const n = 1000
+	for _, load := range []int{0, 4} { // other programs that sync
+		for _, k := range []int{1, 2, 4, 64} {
+			w := newWorld(t, nil)
+			w.c.syncs = make(chan struct{}, k)
+			stop := make(chan struct{})
+			var wg sync.WaitGroup
+			dir := t.TempDir()
+			for i := range load {
+				wg.Go(func() {
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							_ = (&info{Name: "x"}).write(filepath.Join(dir, fmt.Sprint(i)), true)
+						}
+					}
+				})
 			}
-			t.Setenv("TMP", dir)
-		}
-		t.Log("in", os.TempDir())
-		w := newWorld(t, nil)
-		begin := time.Now()
-		for i := range 2000 {
-			done := tick("program: open")
-			h, err := w.c.Open(fmt.Sprint("f", i), nil, true, "")
-			must(t, err)
-			done()
-			done = tick("program: write")
-			w.put(h, 0, "xx")
-			done()
-			done = tick("program: close")
-			h.Close()
-			done()
-			if i%500 == 499 {
-				n, _ := w.c.Unsaved()
-				t.Logf("%d written after %v, %d not saved", i+1, time.Since(begin).Round(time.Millisecond), n)
-				for _, s := range tickText() {
-					t.Log("   ", s)
-				}
+			begin := time.Now()
+			var worst time.Duration
+			for i := range n {
+				b := time.Now()
+				h, err := w.c.Open(fmt.Sprint("f", i), nil, true, "")
+				must(t, err)
+				w.put(h, 0, "xx")
+				h.Close()
+				worst = max(worst, time.Since(b))
 			}
-		}
-		for {
-			n, _ := w.c.Unsaved()
-			t.Logf("after %v, %d not saved", time.Since(begin).Round(time.Millisecond), n)
-			for _, s := range tickText() {
-				t.Log("   ", s)
+			here := time.Since(begin)
+			for left := 1; left > 0; time.Sleep(10 * time.Millisecond) {
+				left, _ = w.c.Unsaved()
 			}
-			if n == 0 {
-				break
-			}
-			time.Sleep(10 * time.Second)
+			t.Logf("%d others, %d at once: a program waits %v for a file, at worst %v; saved %v for each", load, k,
+				(here / n).Round(10*time.Microsecond), worst.Round(time.Millisecond), (time.Since(begin) / n).Round(10*time.Microsecond))
+			close(stop)
+			wg.Wait()
 		}
 	}
 }
