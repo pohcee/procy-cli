@@ -72,14 +72,30 @@ func (w *world) start() {
 func (w *world) crash() {
 	w.t.Helper()
 	dir := w.t.TempDir()
-	must(w.t, os.CopyFS(dir, os.DirFS(w.dir)))
 	old := w.c
+	// A crash leaves the files of one moment, so nothing may write to them while they are copied.
+	old.seenMu.Lock()
+	old.mu.Lock()
+	items := old.all()
+	for _, it := range items {
+		it.mu.Lock()
+	}
+	err := os.CopyFS(dir, os.DirFS(w.dir))
+	for _, it := range items {
+		it.mu.Unlock()
+	}
+	old.mu.Unlock()
+	old.seenMu.Unlock()
+	must(w.t, err)
 	old.stop()
 	old.work.Wait()
-	for _, it := range old.items {
+	for _, it := range items {
 		it.mu.Lock()
 		it.closeData()
 		it.mu.Unlock()
+	}
+	if old.seenLog != nil {
+		_ = old.seenLog.Close()
 	}
 	w.dir, w.o.Dir = dir, dir
 	w.start()

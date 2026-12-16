@@ -303,6 +303,8 @@ What you save is kept on this computer until the device has it, also if the conn
 `procy unmount` waits for that; `--now` doesn't, and then the files are saved when you map the drive again. If the drive
 needs you, or can't save for some minutes, a message on the screen says so.
 
+What others make, change or delete on the device shows here within half a minute, or a few minutes in huge folders.
+
 If somebody else changed a file after a program here read it, and that program saves it, nothing is overwritten: what you
 saved goes to a copy beside it, such as `plan (conflict, office-pc, 2026-12-16 10.30).txt`, and `procy mounts` lists it.
 So do your next saves, until you rename or delete the copy. A program that has read the newest version replaces it as

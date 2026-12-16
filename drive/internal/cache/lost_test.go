@@ -93,6 +93,13 @@ func TestHalfOfANewFile(t *testing.T) {
 // noNotes lets no notes be written, as on a full disk.
 func (w *world) noNotes(file string) (again func()) {
 	w.t.Helper()
+	w.c.mu.Lock()
+	items := w.c.all()
+	w.c.mu.Unlock()
+	for _, it := range items { // one may be writing them now
+		it.mu.Lock()
+		defer it.mu.Unlock()
+	}
 	must(w.t, os.Mkdir(file+".new", 0o700))
 	return func() { must(w.t, os.Remove(file+".new")) }
 }

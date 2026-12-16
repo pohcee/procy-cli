@@ -40,10 +40,13 @@ func setup(t *testing.T) *bench {
 		t.Setenv(name, "")
 	}
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("PROCY_DRIVES_DIR", t.TempDir())
+	dir, err := os.MkdirTemp("", "procy") // t.TempDir has the name of the test, and Windows takes no socket with a long path
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("PROCY_DRIVES_DIR", dir)
 	b := &bench{t: t, s: fakeserver.New(t), v: make(chan *vfs.VFS, 1), gone: make(chan error, 1)}
 	b.api = b.s.API()
-	_, err := auth.SaveSession(&auth.Session{Host: b.s.URL, Token: "session", Org: "o1", Expires: time.Now().Add(time.Hour).Unix()})
+	_, err = auth.SaveSession(&auth.Session{Host: b.s.URL, Token: "session", Org: "o1", Expires: time.Now().Add(time.Hour).Unix()})
 	require.NoError(t, err)
 	src, err := address.Parse("nas:/data")
 	require.NoError(t, err)
@@ -311,13 +314,13 @@ func TestNoSecretInFiles(t *testing.T) {
 func TestManyNotices(t *testing.T) {
 	var told []string
 	var mu sync.Mutex
-	notifyUser, noticePause = func(s string) { mu.Lock(); told = append(told, s); mu.Unlock() }, 50*time.Millisecond
+	notifyUser, noticePause = func(s string) { mu.Lock(); told = append(told, s); mu.Unlock() }, time.Second
 	t.Cleanup(func() { notifyUser, noticePause = notify, 15*time.Second })
 	m := &mounted{spec: &Spec{Mount: "P:"}, dir: t.TempDir(), log: slog.New(slog.DiscardHandler), more: -1}
 	for range 100 {
 		m.notice(cache.Notice{Kind: cache.NoticeConflict, Path: "a", Copy: "b"})
 	}
-	require.Eventually(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.more == -1 }, 5*time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.more == -1 }, 20*time.Second, time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, "a was changed by somebody else too. Your version is in b.", told[0])

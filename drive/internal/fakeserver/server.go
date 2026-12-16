@@ -306,6 +306,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}}) != nil {
 		return
 	}
+	over := make(chan struct{})
+	defer close(over)
+	go func() {
+		for {
+			select {
+			case <-time.After(2 * time.Second): // as the server does, only more often
+				_ = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+			case <-over:
+				return
+			}
+		}
+	}()
 	for {
 		kind, b, err := ws.ReadMessage()
 		if err != nil {

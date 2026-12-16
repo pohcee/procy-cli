@@ -174,9 +174,7 @@ func TestRealDrive(t *testing.T) {
 
 	require.Contains(t, ok(t, "unmount", c.at), "is unmapped")
 	require.Equal(t, "No drives are mapped.\n", ok(t, "mounts"))
-	if runtime.GOOS != "windows" {
-		require.NoError(t, os.Remove(c.at))
-	}
+	require.NoDirExists(t, c.dir) // it wasn't there before
 }
 
 // saves are the ways in which programs save a file.
@@ -213,12 +211,12 @@ func TestRealSaves(t *testing.T) {
 	for way, save := range saves(c) {
 		for _, changed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, changed there %t", way, changed), func(t *testing.T) {
-				for _, name := range c.s.Storage.Names() {
-					c.s.Storage.Delete(name)
-				}
-				name := fmt.Sprintf("plan-%d.txt", rand.Uint32()) //nolint:gosec // G404: a test
-				c.s.Storage.Write(name, "one")
-				require.Eventually(t, func() bool { b, err := os.ReadFile(c.path(name)); return err == nil && string(b) == "one" }, 10*time.Second, 50*time.Millisecond)
+				before := c.s.Storage.Names()
+				name := fmt.Sprintf("plan-%d.txt", len(before))
+				c.write(name, "one") // from here: what somebody else makes may take half a minute to be seen
+				c.has(name, "one")
+				require.Eventually(t, func() bool { return c.state().Left == 0 }, 5*time.Second, 10*time.Millisecond)
+				require.Equal(t, "one", c.read(name))
 				if changed {
 					f, err := os.Open(c.path(name)) // the program has it open meanwhile
 					require.NoError(t, err)
@@ -235,8 +233,9 @@ func TestRealSaves(t *testing.T) {
 				for begin := time.Now(); time.Since(begin) < 15*time.Second; time.Sleep(20 * time.Millisecond) {
 					got = nil
 					for _, n := range c.s.Storage.Names() {
-						data, _ := c.s.Storage.Read(n)
-						got = append(got, data)
+						if data, _ := c.s.Storage.Read(n); !slices.Contains(before, n) {
+							got = append(got, data)
+						}
 					}
 					slices.Sort(got)
 					if slices.Equal(got, want) && c.state().Left == 0 {
@@ -290,9 +289,10 @@ func TestRealEnds(t *testing.T) {
 		require.Equal(t, "one", c.read("a.txt"))
 	}
 	require.NoError(t, f.Close())
-	fails(t, "already", "mount", source, freePlace(t))
+	other := freePlace(t)
+	fails(t, "already", "mount", source, other)
 	ok(t, "unmount", source)
-	fails(t, "nothing is mapped", "unmount", "--forget", freePlace(t))
+	fails(t, "nothing is mapped", "unmount", "--forget", other)
 	ok(t, "unmount", "--forget", source)
 
 	ok(t, "mount", "--read-only", source, c.at)
@@ -349,6 +349,10 @@ func TestRealNames(t *testing.T) {
 	for _, n := range names {
 		c.s.Storage.Write("there/"+n, n)
 	}
+	odd := []string{"a:b", "what?", "aux.txt", "end."}
+	for _, n := range odd {
+		c.s.Storage.Write("odd/"+n, n)
+	}
 	ok(t, "mount", source, c.at)
 	for _, n := range names {
 		require.Equal(t, n, c.read("there/"+n))
@@ -356,15 +360,12 @@ func TestRealNames(t *testing.T) {
 		c.has("here "+n, n)
 	}
 	if runtime.GOOS == "windows" {
-		for _, n := range []string{"a:b", "what?", "aux.txt", "end."} {
-			c.s.Storage.Write("odd/"+n, n)
-		}
 		got := c.names("odd")
 		require.Len(t, got, 4)
 		for _, n := range got {
 			c.write("odd/"+n, "changed")
 		}
-		for _, n := range []string{"a:b", "what?", "aux.txt", "end."} {
+		for _, n := range odd {
 			c.has("odd/"+n, "changed")
 		}
 	}

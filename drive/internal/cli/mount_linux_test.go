@@ -196,6 +196,7 @@ func TestRealOldHandles(t *testing.T) {
 func TestRealEject(t *testing.T) {
 	c := withDrives(t)
 	ok(t, "mount", source, c.at)
+	require.Empty(t, c.names("")) // a folder that was never listed can't be used without the device
 	c.s.Down(true)
 	c.write("a.txt", "one")
 	require.NoError(t, exec.Command("fusermount3", "-u", c.at).Run()) //nolint:gosec // G204: a test
