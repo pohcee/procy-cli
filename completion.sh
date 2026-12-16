@@ -19,11 +19,12 @@ _procy_get_clients() {
     else
         # The --nostatus flag is assumed to be a faster, completion-friendly version.
         # Redirect stderr to /dev/null to prevent API error messages from breaking completion.
+        # One try only: the terminal waits while this runs.
         # Prefer procy-clients; fall back to the legacy name if only that is on PATH.
         local clients_cmd=procy-clients
         command -v procy-clients >/dev/null 2>&1 || clients_cmd=rport-clients
         local clients
-        clients=$(PROCY_ORG="${org:-${PROCY_ORG:-}}" PROCY_PROFILE="${profile:-${PROCY_PROFILE:-}}" \
+        clients=$(PROCY_CURL_TRIES=1 PROCY_ORG="${org:-${PROCY_ORG:-}}" PROCY_PROFILE="${profile:-${PROCY_PROFILE:-}}" \
             "$clients_cmd" --nostatus 2>/dev/null | jq -cr '.data[]?.name | select(. != null)')
         if [ -n "$clients" ]; then
             echo "$clients" >"$cache_file"

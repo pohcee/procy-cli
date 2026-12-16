@@ -294,6 +294,25 @@ Pass a third argument to instead forward through the client to another host reac
 $ procy-tunnel client-01 104 192.168.1.50
 ```
 
+## When the network fails for a moment
+
+The commands get over a short network failure or server error (such as HTTP 503) by themselves, and say so on stderr:
+
+```
+$ procy clients
+procy: no answer from procy.example.com (curl error 7); trying again (2 of 4)...
+```
+
+- Requests that only read are tried up to four times, with short pauses; after 20 seconds no new try starts. Then the
+  command fails with the last error. An answer that stops for 12 seconds counts as a failure.
+- Requests that change something are sent once. The exception is a new tunnel: without a clear answer, procy looks
+  whether the server has created it, and asks once more only if not.
+- `procy login` keeps waiting for your approval until the code expires.
+- A refused sign-in or a block (HTTP 401, 403, 423, 429), an unknown client and a certificate that isn't trusted are
+  never tried again.
+- If one of your organizations can't be searched for a client, the command names it instead of saying that the client
+  doesn't exist.
+
 ## Tests
 
 ```bash
@@ -302,6 +321,8 @@ npm test        # or: bash test/run.sh
 
 The tests stub `curl`, `ssh`, `sleep` and friends, so they need no server; they need `bash` and `jq`. They cover
 the sign-in flow, organizations, profiles and credential precedence against a stubbed API as well.
+With `python3` and `openssl`, some also run the real `curl` against a local server that drops connections and cuts
+answers short (`test/flaky-server.py`).
 
 ## Contributing
 

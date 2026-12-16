@@ -17,7 +17,8 @@ EOF
 fi
 
 # Make `set -e` apply inside command substitutions too, so a `fail` in a helper
-# called as $(func) stops the script instead of continuing with empty output.
+# called as $(func) stops the script instead of continuing with empty output. Bash before 4.4 (macOS has 3.2) can't,
+# and set -e is off in a function called with && or ||: where going on would do harm, `|| exit 1` says it again.
 shopt -s inherit_errexit 2>/dev/null || true
 
 # --- Configuration ---
@@ -104,17 +105,97 @@ procy_curl_config() {
     esac
 }
 
+# Tell the user something while a command goes on. procy-ssh holds back procy-tunnel's stderr until it has finished,
+# so it passes a file descriptor for these messages in PROCY_NOTICE_FD.
+procy_notice() {
+    local fd
+    fd="$(procy_uint "${PROCY_NOTICE_FD:-}" 2 2 255)"
+    { : >&"$fd"; } 2>/dev/null || fd=2 # not open here
+    printf 'procy: %s\n' "$1" >&"$fd"
+}
+
+# Whether a curl exit status is a passing network failure (not e.g. 60, a certificate that isn't trusted).
+procy_curl_transient() {
+    case "$1" in
+        5|6|7|16|18|28|35|52|55|56|92) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Whether an HTTP status is a passing failure of the server. 401, 403, 423 and 429 never are: the server counts
+# failed attempts and bans the address.
+procy_http_transient() {
+    case "$1" in
+        408|500|502|503|504) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Wait before try TRY + 1: 0.5, 1, 2, 4 s and up to half of that more at random.
+procy_retry_pause() {
+    local ms=$((500 << ($1 - 1))) random
+    random="$(od -An -N2 -tu2 /dev/urandom 2>/dev/null | tr -d '[:space:]')" || true
+    ms=$((ms + $(procy_uint "$random" "$RANDOM") % (ms / 2)))
+    sleep "$(printf '%d.%03d' $((ms / 1000)) $((ms % 1000)))" 2>/dev/null || sleep 1 # a sleep without fractions
+}
+
+# A GET is tried up to PROCY_CURL_TRIES times (default and most: 4). No new try starts after PROCY_CURL_SECONDS.
+PROCY_CURL_SECONDS=20
+
 # procy_curl METHOD URL AUTH_TYPE SECRET [JSON_BODY]
-# One HTTP request. Prints the response body, a newline and the HTTP status code. The credentials reach curl
-# through a config file on a file descriptor (-K <(...), printf is a shell builtin) and the body through stdin,
-# so neither shows in the process list.
+# One HTTP request. Prints the response body, a newline and the HTTP status code. Without a complete answer it prints
+# no body and the status 000, and returns curl's exit status.
+# A GET that fails in passing is repeated, and says so on stderr. Other methods are sent once: the server may have
+# done what they ask although its answer got lost.
 procy_curl() {
-    local method="$1" url="$2" auth_type="$3" secret="$4"
-    if [ $# -ge 5 ]; then
-        curl -s -X "$method" -w "\n%{http_code}" -K <(procy_curl_config "$auth_type" "$secret") \
-            -H "Content-Type: application/json" --data-binary @- "$url" <<<"$5"
+    local method="$1" url="$2" host tries=1 try=1 started="$SECONDS" left response code rc why
+    host="${url#https://}"
+    host="${host%%/*}"
+    [ "$method" == GET ] && tries="$(procy_uint "${PROCY_CURL_TRIES:-}" 4 1 4)"
+    while :; do
+        left=$((PROCY_CURL_SECONDS - (SECONDS - started)))
+        rc=0
+        response="$(procy_curl_once "$left" "$@")" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            procy_curl_transient "$rc" || break
+            why="no answer from ${host} (curl error ${rc})"
+        else
+            code="${response: -3}"
+            procy_http_transient "$code" || break
+            why="${host} answered HTTP ${code}"
+        fi
+        [ "$try" -ge "$tries" ] && break
+        [ $((SECONDS - started)) -ge "$PROCY_CURL_SECONDS" ] && break
+        procy_notice "${why}; trying again ($((try + 1)) of ${tries})..."
+        procy_retry_pause "$try"
+        try=$((try + 1))
+    done
+    if [ "$rc" -ne 0 ]; then
+        printf '\n000'
+        return "$rc"
+    fi
+    printf '%s' "$response"
+}
+
+# procy_curl_once SECONDS_LEFT METHOD URL AUTH_TYPE SECRET [JSON_BODY]: one try of procy_curl. The credentials reach
+# curl through a config file on a file descriptor (-K <(...), printf is a shell builtin) and the body through stdin,
+# so neither shows in the process list.
+procy_curl_once() {
+    local left="$1" method="$2" url="$3" auth_type="$4" secret="$5"
+    [ "$left" -lt 3 ] && left=3
+    local -a limits
+    limits=(--connect-timeout $((left < 10 ? left : 10)))
+    if [ "$method" == GET ]; then
+        # give up when nothing arrives for 12 s; a long answer over a slow connection may take its time
+        limits+=(--speed-limit 1 --speed-time $((left < 12 ? left : 12)))
     else
-        curl -s -X "$method" -w "\n%{http_code}" -K <(procy_curl_config "$auth_type" "$secret") "$url"
+        limits+=(--max-time 60)
+    fi
+    if [ $# -ge 6 ]; then
+        curl -s -X "$method" -w "\n%{http_code}" "${limits[@]}" -K <(procy_curl_config "$auth_type" "$secret") \
+            -H "Content-Type: application/json" --data-binary @- "$url" <<<"$6"
+    else
+        curl -s -X "$method" -w "\n%{http_code}" "${limits[@]}" -K <(procy_curl_config "$auth_type" "$secret") "$url"
     fi
 }
 
@@ -375,7 +456,7 @@ procy_session_org_token() {
     [ "$lifetime" -gt "$PROCY_TOKEN_MAX_SECONDS" ] && lifetime="$PROCY_TOKEN_MAX_SECONDS"
     [ "$lifetime" -lt 60 ] && fail "Your session for $(procy_session_get .host) has expired: run 'procy login'."
     local token
-    token="$(procy_session_mint_org_token "$org" "$lifetime")"
+    token="$(procy_session_mint_org_token "$org" "$lifetime")" || exit 1
     procy_session_cache_org_token "$org" "$token" "$((now + lifetime))"
     printf '%s' "$token"
 }
@@ -397,28 +478,33 @@ procy_session_cache_org_token() {
 }
 
 # procy_session_mint_org_token ORG_ID [LIFETIME] [soft]: a new token for an organization (not cached). Without
-# LIFETIME the server's default (short) lifetime. With "soft", prints nothing and returns 1 when the server
-# refuses (no membership, sign-in policy).
+# LIFETIME the server's default (short) lifetime. With "soft", prints the reason and returns 3 when there is no token
+# (no membership, sign-in policy, no answer), unless no other request would work either.
 procy_session_mint_org_token() {
     local org="$1" lifetime="${2:-}" soft="${3:-}"
     local host session_token query=""
     host="$(procy_session_get .host)"
     session_token="$(procy_session_get .token)"
     [ -n "$lifetime" ] && query="?token-lifetime=$(procy_uint "$lifetime" 0)"
-    local response code body
+    local response code body rc=0
     response="$(procy_curl POST "$(procy_api_root "$host")/me/organization${query}" bearer "$session_token" \
-        "$(jq -nc --arg o "$org" '{organization: $o}')")"
+        "$(jq -nc --arg o "$org" '{organization: $o}')")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        [ -n "$soft" ] && { printf 'no answer, curl error %s' "$rc"; return 3; }
+        fail "Cannot reach ${host} (curl error ${rc})."
+    fi
     code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     body="$(sed '$ d' <<<"$response")"
     case "$code" in
         401) fail "Your session for ${host} has expired or was revoked: run 'procy login'." ;;
-        429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
+        423|429) procy_fail_banned "$code" ;;
     esac
-    local token
+    local token reason
     token="$(jq -r '(.data // .).token // empty | strings' <<<"$body" 2>/dev/null || true)"
     if [[ "$code" -lt 200 || "$code" -ge 300 || -z "$token" ]]; then
-        [ -n "$soft" ] && return 1
-        fail "Cannot use organization ${org}: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")"
+        reason="HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")"
+        [ -n "$soft" ] && { printf '%s' "$reason"; return 3; }
+        fail "Cannot use organization ${org}: ${reason}"
     fi
     printf '%s' "$token"
 }
@@ -429,15 +515,16 @@ procy_session_fetch_orgs() {
     local host token response code body orgs
     host="$(procy_session_get .host)"
     token="$(procy_session_get .token)"
-    response="$(procy_curl GET "$(procy_api_root "$host")/me/organizations" bearer "$token")"
+    response="$(procy_curl GET "$(procy_api_root "$host")/me/organizations" bearer "$token")" ||
+        fail "Cannot reach ${host} (curl error $?)."
     code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
     body="$(sed '$ d' <<<"$response")"
     case "$code" in
         401) fail "Your session for ${host} has expired or was revoked: run 'procy login'." ;;
-        429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
+        423|429) procy_fail_banned "$code" ;;
         404) orgs="$(procy_session_read | jq -c '[{id: .organization, name: .organization}]')" ;;
-        2??) orgs="$(jq -c '[(.data // [])[] | {id, name}]' <<<"$body")" ;;
-        *) fail "Cannot list your organizations: HTTP ${code} - $(procy_error_text "$body")" ;;
+        2??) orgs="$(jq -c '[(.data // [])[] | {id, name}]' <<<"$body" 2>/dev/null)" || fail "Unexpected answer from ${host} for /me/organizations." ;;
+        *) fail "Cannot list your organizations: HTTP ${code} - $(procy_printable "$(procy_error_text "$body")")" ;;
     esac
     # shellcheck disable=SC2016 # a jq filter: $o is a jq variable
     procy_session_update '.organizations = $orgs' --argjson orgs "$orgs"
@@ -448,7 +535,9 @@ procy_session_fetch_orgs() {
 procy_session_orgs() {
     local orgs
     orgs="$(procy_session_read | jq -c '.organizations // empty')"
-    [ -z "$orgs" ] && orgs="$(procy_session_fetch_orgs)"
+    if [ -z "$orgs" ]; then
+        orgs="$(procy_session_fetch_orgs)" || exit 1
+    fi
     printf '%s' "$orgs"
 }
 
@@ -463,9 +552,13 @@ procy_match_org() {
 
 # Resolve an organization id or name to its id (cached list first, then a fresh one).
 procy_session_resolve_org() {
-    local value="$1" id
-    id="$(procy_match_org "$value" "$(procy_session_orgs)")"
-    [ -z "$id" ] && id="$(procy_match_org "$value" "$(procy_session_fetch_orgs)")"
+    local value="$1" id orgs
+    orgs="$(procy_session_orgs)" || exit 1
+    id="$(procy_match_org "$value" "$orgs")"
+    if [ -z "$id" ]; then
+        orgs="$(procy_session_fetch_orgs)" || exit 1
+        id="$(procy_match_org "$value" "$orgs")"
+    fi
     [ -z "$id" ] && fail "You are not a member of an organization '${value}' ('procy orgs' lists yours)."
     printf '%s' "$id"
 }
@@ -491,9 +584,14 @@ urlencode() {
     echo -n "$1" | jq -sRr @uri
 }
 
+# 429: too many requests. 423: too many failed sign-ins from this address.
+procy_fail_banned() {
+    fail "Rate limited / temporarily banned (HTTP $1). Wait before retrying."
+}
+
 # Fail immediately on HTTP codes where retrying or falling back can't help.
 # Each failed attempt counts toward the server's brute-force ban, so callers
-# must not issue further requests after a 401 or 429.
+# must not issue further requests after a 401, 423 or 429.
 procy_check_fatal_status() {
     local http_code="$1"
     case "$http_code" in
@@ -513,7 +611,7 @@ procy_check_fatal_status() {
                     ;;
             esac
             ;;
-        429) fail "Rate limited / temporarily banned (HTTP 429). Wait before retrying." ;;
+        423|429) procy_fail_banned "$http_code" ;;
     esac
 }
 
@@ -539,7 +637,7 @@ procy_api() {
 }
 
 # A function to make authenticated API calls to the Procy server without failing on errors
-# (except 401/429, see procy_check_fatal_status).
+# (except 401/423/429, see procy_check_fatal_status).
 # Returns both the HTTP status code and response body separated by newline.
 # First line: HTTP status code
 # Remaining lines: response body
@@ -600,9 +698,11 @@ procy_can_ask() {
 
 procy_find_client_in_other_orgs() {
     local client_name="$1" endpoint="$2"
-    local orgs org token response code body minted
+    local orgs org token response code body minted rc not_searched=""
+    local PROCY_CURL_TRIES="${PROCY_CURL_TRIES:-}"
     local -a match_orgs=() match_ids=() match_tokens=() match_minted=()
-    orgs="$(procy_session_fetch_orgs)"
+    # the caller's && turns set -e off in here, so failures are passed on by hand
+    orgs="$(procy_session_fetch_orgs)" || exit 1
     while IFS= read -r org; do
         [ -z "$org" ] && continue
         [ "$org" == "${PROCY_AUTH_ORG}" ] && continue
@@ -613,17 +713,32 @@ procy_find_client_in_other_orgs() {
             token="$(procy_session_cached_org_token "$org")"
             if [ -z "$token" ]; then
                 # short-lived (the server's default lifetime) and not cached unless this organization is chosen
-                token="$(procy_session_mint_org_token "$org" "" soft)" || continue
+                rc=0
+                token="$(procy_session_mint_org_token "$org" "" soft)" || rc=$?
+                if [ "$rc" -eq 3 ]; then
+                    not_searched+="${not_searched:+, }$(procy_org_label "$org"): ${token}"
+                    continue
+                fi
+                [ "$rc" -eq 0 ] || exit "$rc" # said already
                 minted=1
             fi
         fi
-        response="$(procy_curl GET "${PROCY_URL_ROOT}${endpoint}" bearer "$token")"
+        rc=0
+        response="$(procy_curl GET "${PROCY_URL_ROOT}${endpoint}" bearer "$token")" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            not_searched+="${not_searched:+, }$(procy_org_label "$org"): no answer, curl error ${rc}"
+            PROCY_CURL_TRIES=1 # the same server: don't wait as long again for every other organization
+            continue
+        fi
         code="$(procy_uint "$(tail -n1 <<<"$response")" 0)"
         body="$(sed '$ d' <<<"$response")"
         case "$code" in
-            401|429) procy_check_fatal_status "$code" ;;
+            401|423|429) procy_check_fatal_status "$code" ;;
         esac
-        [[ "$code" -ge 200 && "$code" -lt 300 ]] || continue
+        if [[ "$code" -lt 200 || "$code" -ge 300 ]]; then
+            not_searched+="${not_searched:+, }$(procy_org_label "$org"): HTTP ${code}"
+            continue
+        fi
         if [ "$(procy_uint "$(jq -r '.data | length' <<<"$body")" 0)" -eq 1 ]; then
             match_orgs+=("$org")
             match_ids+=("$(jq -r '.data[0].id' <<<"$body")")
@@ -634,14 +749,19 @@ procy_find_client_in_other_orgs() {
 
     local default_label
     default_label="$(procy_org_label "${PROCY_AUTH_ORG}")"
+    [ -n "$not_searched" ] && not_searched=" Some organizations could not be searched (${not_searched})."
     case "${#match_orgs[@]}" in
-        0) return 1 ;;
+        0)
+            [ -z "$not_searched" ] && return 1
+            fail "Client '${client_name}' is not in ${default_label}, and it may be in another organization.${not_searched} Try again, or choose one with --org ORG (or PROCY_ORG)."
+            ;;
         1)
             local label answer=""
             label="$(procy_org_label "${match_orgs[0]}")"
             if ! procy_can_ask; then
-                fail "Client '${client_name}' is not in ${default_label}; it is in ${label}. To use it, pass --org ${match_orgs[0]} (or PROCY_ORG=${match_orgs[0]})."
+                fail "Client '${client_name}' is not in ${default_label}; it is in ${label}. To use it, pass --org ${match_orgs[0]} (or PROCY_ORG=${match_orgs[0]}).${not_searched}"
             fi
+            [ -n "$not_searched" ] && printf 'procy:%s\n' "$not_searched" >/dev/tty
             printf "procy: '%s' is not in %s; use the one in %s? [y/N] " "$client_name" "$default_label" "$label" >/dev/tty
             IFS= read -r answer </dev/tty || answer=""
             case "$answer" in
@@ -660,7 +780,7 @@ procy_find_client_in_other_orgs() {
         *)
             local labels="" o
             for o in "${match_orgs[@]}"; do labels+="${labels:+, }$(procy_org_label "$o")"; done
-            fail "Client '${client_name}' is not in ${default_label}; it is in several organizations: ${labels}. Choose one with --org ORG (or PROCY_ORG)."
+            fail "Client '${client_name}' is not in ${default_label}; it is in several organizations: ${labels}. Choose one with --org ORG (or PROCY_ORG).${not_searched}"
             ;;
     esac
 }
@@ -684,7 +804,7 @@ procy_get_vault_item_id_by_key() {
     local key="$2"
 
     local vault_items_json
-    vault_items_json=$(procy_get_client_vault_items "${client_id}")
+    vault_items_json=$(procy_get_client_vault_items "${client_id}") || exit 1
 
     echo "${vault_items_json}" | jq -r --arg key "${key}" '.data[]? | select(.key == $key) | .id' | head -n1
 }
@@ -693,7 +813,7 @@ procy_get_vault_item_id_by_key() {
 procy_get_vault_value_by_item_id() {
     local item_id="$1"
     local value_json
-    value_json=$(procy_api "GET" "/vault/${item_id}")
+    value_json=$(procy_api "GET" "/vault/${item_id}") || exit 1
     echo "${value_json}" | jq -r '.data.value // ""'
 }
 
@@ -703,11 +823,11 @@ procy_get_client_vault_value_by_key() {
     local key="$2"
 
     local item_id
-    item_id=$(procy_get_vault_item_id_by_key "${client_id}" "${key}")
+    item_id=$(procy_get_vault_item_id_by_key "${client_id}" "${key}") || exit 1
     [ -z "${item_id}" ] && fail "Client ${client_id}: Failed to look up '${key}' in vault."
 
     local value
-    value=$(procy_get_vault_value_by_item_id "${item_id}")
+    value=$(procy_get_vault_value_by_item_id "${item_id}") || exit 1
     [ -z "${value}" ] && fail "Client ${client_id}: Vault key '${key}' has no value."
 
     echo "${value}"
@@ -720,7 +840,7 @@ procy_get_client_ssh_username() {
     local client_id="$1" client_name="$2"
     local endpoint="/clients/${client_id}/ssh-username"
     local response http_code body
-    response=$(procy_api_raw "GET" "$endpoint")
+    response=$(procy_api_raw "GET" "$endpoint") || exit 1
     http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
     body=$(sed '$ d' <<<"$response")
     if [ "$http_code" -eq 403 ] || procy_route_missing "$http_code" "$body"; then
@@ -742,7 +862,7 @@ procy_get_client_ssh_username() {
 procy_get_client_metadata_json() {
     local client_id="$1"
     local vault_items_json
-    vault_items_json=$(procy_get_client_vault_items "${client_id}")
+    vault_items_json=$(procy_get_client_vault_items "${client_id}") || exit 1
 
     local item_count
     item_count=$(echo "${vault_items_json}" | jq -r '.data | length')
@@ -759,7 +879,7 @@ procy_get_client_metadata_json() {
         local item_key
         item_key=$(echo "${item_line}" | jq -r '.key')
         local item_value
-        item_value=$(procy_get_vault_value_by_item_id "${item_id}")
+        item_value=$(procy_get_vault_value_by_item_id "${item_id}") || exit 1
 
         metadata_json=$(jq -nc \
             --argjson obj "${metadata_json}" \

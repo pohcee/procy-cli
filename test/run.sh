@@ -37,7 +37,7 @@ run() {
     : >"${WORK}/jq.argv"
     : >"${WORK}/ssh.log"
     : >"${WORK}/sleep.log"
-    rm -f "${WORK}/login.count"
+    rm -f "${WORK}/login.count" "${WORK}/flaky.count" "${WORK}/tunnel.created"
     local envs=()
     while [[ "${1:-}" == *=* ]]; do envs+=("$1"); shift; done
     env -i PATH="${STUBS}:/usr/local/bin:/usr/bin:/bin" HOME="${WORK}/home" STUB_LOG_DIR="${WORK}" \
@@ -140,6 +140,135 @@ run "${OLD[@]}" STUB_NO_TUNNELS=1 STUB_TUNNEL_HOST=node3.example "${ROOT}/rport-
 assert_eq "rport-tunnel remote_host stdout is byte-identical" "$NEW_REMOTE_OUT" "$(cat "${WORK}/out")"
 assert_eq "rport-tunnel remote_host stdout is exactly host|port (golden)" "node3.example|20002" "$OUT"
 assert_contains "remote_host mode PUTs remote=host:port, scheme=other, the ACL and a 60 min idle timeout" "$CURL_LOG" "PUT https://old.example/api/v1/clients/c1/tunnels?remote=192.168.1.50%3A104&scheme=other&acl=203.0.113.9&idle-timeout-minutes=60&protocol=tcp"
+
+echo "# passing network failures"
+LIST="GET https://new.example/api/v1/clients"
+run "${NEW[@]}" STUB_FLAKY="$LIST" STUB_FLAKY_SEQ=e7,503,cut,ok "${ROOT}/procy-clients.sh" --json
+assert_eq "a GET works on the fourth try" 0 "$RC"
+assert_eq "nothing of the failed tries gets through" "$NEW_JSON_OUT" "$OUT"
+assert_eq "it says why it takes longer" "procy: no answer from new.example (curl error 7); trying again (2 of 4)...
+procy: new.example answered HTTP 503; trying again (3 of 4)...
+procy: no answer from new.example (curl error 18); trying again (4 of 4)..." "$ERR"
+assert_eq "the pauses grow: 0.5, 1 and 2 s, and up to half more" yes "$(awk '{ b = 0.5 * 2 ^ (NR - 1); if ($2 < b || $2 >= b * 1.5) bad = 1 } END { print NR == 3 && !bad ? "yes" : "no" }' <<<"$SLEEP_LOG")"
+assert_not_contains "no credentials on a command line" "$CURL_ARGV" "newpass"
+for code in 5 6 7 16 18 28 35 52 55 56 92; do
+    run "${NEW[@]}" STUB_FLAKY="$LIST" STUB_FLAKY_SEQ="e${code},ok" "${ROOT}/procy-clients.sh" --json
+    assert_eq "curl error ${code} is tried again" "0:2" "$RC:$(wc -l <"${WORK}/curl.log")"
+done
+for code in 408 500 502 503 504; do
+    run "${NEW[@]}" STUB_FLAKY="$LIST" STUB_FLAKY_SEQ="${code},ok" "${ROOT}/procy-clients.sh" --json
+    assert_eq "HTTP ${code} is tried again" "0:2" "$RC:$(wc -l <"${WORK}/curl.log")"
+done
+for code in e60 400 401 403 404 423 429; do
+    for args in --json --status=online; do
+        [[ "$code$args" == 40[04]--status* ]] && continue # an older server: asks without the fields
+        run "${NEW[@]}" STUB_FLAKY="${LIST}*" STUB_FLAKY_SEQ="$code" "${ROOT}/procy-clients.sh" "$args"
+        assert_eq "${code} ends 'procy clients ${args}' after one request" "1:1::1" "$RC:$(wc -l <"${WORK}/curl.log"):$SLEEP_LOG:$(wc -l <"${WORK}/err")"
+    done
+done
+run "${NEW[@]}" STUB_FLAKY="$LIST" STUB_FLAKY_SEQ=503,e6 "${ROOT}/procy-clients.sh" --json
+assert_eq "a lasting failure ends after four tries" "1::4" "$RC:$OUT:$(wc -l <"${WORK}/curl.log")"
+assert_contains "with the last error" "$ERR" "❌ Error: Cannot reach new.example (curl error 6)."
+run "${NEW[@]}" STUB_FLAKY="$LIST" STUB_FLAKY_SEQ=503 "${ROOT}/procy-clients.sh" --json
+assert_contains "a lasting HTTP 503 is the error shown" "$ERR" "❌ Error: API request failed for /clients: HTTP 503"
+run "${NEW[@]}" STUB_FLAKY="$LIST" STUB_FLAKY_SEQ=e7 PROCY_CURL_TRIES=1 "${ROOT}/procy-clients.sh" --json
+assert_eq "PROCY_CURL_TRIES=1 (shell completion) tries once" "1:1" "$RC:$(wc -l <"${WORK}/curl.log")"
+
+PUT="PUT https://new.example/api/v1/clients/c1/tunnels*"
+NT=("${NEW[@]}" STUB_NO_TUNNELS=1)
+for step in e28 e52 e55 e56 502 503 504; do
+    run "${NT[@]}" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ="lost+${step}" "${ROOT}/procy-tunnel.sh" dev1
+    assert_eq "a tunnel created although the answer was ${step} is used" "admin|new.example|20002" "$OUT"
+    assert_eq "and not asked for again (${step})" 1 "$(grep -c '^PUT' <<<"$CURL_LOG")"
+done
+run "${NT[@]}" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=e56,ok "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a tunnel that wasn't created is asked for once more" "admin|new.example|20002:2" "$OUT:$(grep -c '^PUT' <<<"$CURL_LOG")"
+assert_contains "it says so" "$ERR" "no clear answer when creating the tunnel (curl error 56); checking whether it exists..."
+run "${NT[@]}" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=e28 "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "and not a third time" "1::2" "$RC:$OUT:$(grep -c '^PUT' <<<"$CURL_LOG")"
+assert_contains "then it fails" "$ERR" "Cannot reach new.example to create a tunnel (curl error 28)."
+run "${NT[@]}" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=502 "${ROOT}/procy-tunnel.sh" dev1
+assert_contains "an HTML error page is no reason to end without a message" "$ERR" "Failed to create tunnel for dev1: HTTP 502 - <html>"
+for step in e60 400 401 403 423 429 500; do
+    run "${NT[@]}" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ="$step" "${ROOT}/procy-tunnel.sh" dev1
+    assert_eq "${step} to the tunnel request is final" "1::1" "$RC:$OUT:$(grep -c '^PUT' <<<"$CURL_LOG")"
+    assert_contains "with a message (${step})" "$ERR" "❌ Error:"
+done
+
+IP="GET https://checkip.amazonaws.com"
+run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e6,e22,ok "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "the public IP address is looked up three times" "admin|new.example|20002" "$OUT"
+run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e28 "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "without it there is no tunnel" "1::3:0" "$RC:$OUT:$(grep -c "^$IP" <<<"$CURL_LOG"):$(grep -c '^PUT' <<<"$CURL_LOG")"
+assert_contains "and it says why" "$ERR" "Could not determine public IP address, which the tunnel is limited to: no usable answer from checkip.amazonaws.com (curl error 28)."
+run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e60 "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a certificate error there is final" "1:1" "$RC:$(grep -c "^$IP" <<<"$CURL_LOG")"
+for ip in 198.51.100.255 2001:db8::1 ::ffff:c000:201 1:2:3:4:5:6:7:8; do
+    run "${NT[@]}" STUB_IP="$ip" "${ROOT}/procy-tunnel.sh" dev1
+    assert_contains "${ip} is an address" "$CURL_LOG" "acl=${ip}&"
+done
+for ip in '' 256.1.1.1 1.2.3 1.2.3.4.5 '<html>Sign in</html>' 1:2 $'1.2.3.4\n5.6.7.8' 1.2.3.4,0.0.0.0/0; do
+    run "${NT[@]}" STUB_IP="$ip" "${ROOT}/procy-tunnel.sh" dev1
+    assert_eq "$(printf %q "$ip") is not an address" "1:0" "$RC:$(grep -c '^PUT' <<<"$CURL_LOG")"
+done
+run "${NT[@]}" STUB_FLAKY="GET */clients/c1" STUB_FLAKY_SEQ=503,ok "${ROOT}/procy-ssh.sh" dev1 uptime
+assert_eq "procy-ssh works after a passing failure" "0:ssh://admin@new.example:20002 uptime" "$RC:$(grep -o 'ssh://.*' <<<"$SSH_LOG")"
+assert_eq "and passes the message on, once" 1 "$(grep -c "trying again" <<<"$ERR")"
+run "${NT[@]}" STUB_FLAKY="GET */vault/7" STUB_FLAKY_SEQ=429 "${ROOT}/procy-metadata.sh" dev1
+assert_eq "procy-metadata ends with the one error" "1::1" "$RC:$OUT:$(wc -l <"${WORK}/err")"
+
+echo "# the real curl against a local server that fails"
+# ~/.curlrc sends every connection to the local server, whatever the host name: nothing leaves this computer.
+if command -v python3 >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+    F="${WORK}/flaky"
+    mkdir -p "${F}/home" "${F}/bin"
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=flaky.example -keyout "${F}/key" -out "${F}/cert" \
+        -addext "subjectAltName=DNS:flaky.example,DNS:checkip.amazonaws.com" 2>/dev/null
+    python3 "${ROOT}/test/flaky-server.py" "${F}/cert" "${F}/key" "$F" &
+    FLAKY_PID=$!
+    trap 'kill "${FLAKY_PID}" 2>/dev/null; rm -rf "${WORK}"' EXIT
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -e "${F}/port" ] && break; /bin/sleep 0.2; done
+    ln -sf "${STUBS}/sleep" "${F}/bin/sleep"
+    # flaky "STEPS" CMD [args...]: run with the real curl (without real pauses); STEPS is the server's plan.
+    flaky() {
+        tr ' ' '\n' <<<"$1" >"${F}/plan"
+        : >"${F}/requests"
+        shift
+        run PROCY_HOST=flaky.example PROCY_CREDENTIALS=u:p HOME="${F}/home" PATH="${F}/bin:/usr/local/bin:/usr/bin:/bin" "$@"
+        REQUESTS="$(tr '\n' ';' <"${F}/requests")"
+    }
+    curlrc() { printf 'connect-to = "::127.0.0.1:%s"\n' "$1"; printf 'cacert = "%s"\n' "$2"; }
+    curlrc "$(cat "${F}/port")" "${F}/cert" >"${F}/home/.curlrc"
+
+    flaky "drop cut 503 ok" "${ROOT}/procy-clients.sh" --json
+    assert_eq "a dropped connection, half an answer and HTTP 503, then it works" '0:{"data": [{"id": "c1", "name": "dev1"}]}' "$RC:$OUT"
+    assert_eq "after four requests" "GET /clients;GET /clients;GET /clients;GET /clients;" "$REQUESTS"
+    flaky "drop drop drop cut ok" "${ROOT}/procy-clients.sh" --json
+    assert_eq "a lasting failure prints nothing on stdout" "1:" "$RC:$OUT"
+    assert_contains "and says so" "$ERR" "Cannot reach flaky.example (curl error"
+    for code in 401 403 404 423 429; do
+        flaky "$code" "${ROOT}/procy-clients.sh" --json
+        assert_eq "HTTP ${code}: exactly one request" "1:GET /clients;" "$RC:$REQUESTS"
+    done
+    flaky "ok ok ok ok lost" "${ROOT}/procy-tunnel.sh" dev1
+    assert_eq "a tunnel whose answer got lost is found" "admin|flaky.example|20002" "$OUT"
+    assert_eq "and not created twice" "GET /clients;GET /clients/c1;GET /clients/c1/ssh-username;GET /;PUT /clients/c1/tunnels;GET /clients/c1;" "$REQUESTS"
+    flaky "ok drop 503 cut ok" "${ROOT}/procy.sh" login --host flaky.example
+    assert_eq "procy login survives failed polls" 0 "$RC"
+    assert_contains "and signs in" "$ERR" "Signed in to flaky.example as jo"
+    curlrc "$(cat "${F}/port")" /dev/null >"${F}/home/.curlrc"
+    flaky ok "${ROOT}/procy-clients.sh" --json
+    assert_eq "a certificate that isn't trusted is not tried again" "1::" "$RC:$REQUESTS:$SLEEP_LOG"
+    kill "${FLAKY_PID}"
+    wait "${FLAKY_PID}" 2>/dev/null
+    trap 'rm -rf "${WORK}"' EXIT
+    curlrc "$(cat "${F}/port")" "${F}/cert" >"${F}/home/.curlrc"
+    flaky ok "${ROOT}/procy-clients.sh" --json
+    assert_contains "nothing listening: four tries, then the error" "$ERR" "trying again (4 of 4)...
+❌ Error: Cannot reach flaky.example (curl error 7)."
+else
+    echo "skip the tests with the real curl (no python3 or openssl)"
+fi
 
 echo "# ssh / scp"
 run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "${ROOT}/procy-ssh.sh" dev1 uptime
@@ -510,6 +639,38 @@ run "$P" login
 assert_eq "login without a host exits 1" 1 "$RC"
 assert_contains "login without a host asks for one" "$ERR" "procy login --host"
 
+POLL="POST */cli-login/token"
+run STUB_FLAKY="POST */cli-login" STUB_FLAKY_SEQ=e7 "$P" login --host srv.example
+assert_eq "login without a connection exits 1" 1 "$RC"
+assert_eq "it says so" "❌ Error: Cannot reach srv.example (curl error 7)." "$ERR"
+assert_eq "starting a sign-in is not repeated" 1 "$(wc -l <"${WORK}/curl.log")"
+run STUB_FLAKY="$POLL" STUB_FLAKY_SEQ=e60 "$P" login --host srv.example
+assert_contains "a certificate error ends the wait" "$ERR" "Lost the connection to srv.example (curl error 60)."
+assert_eq "at once" "sleep 5" "$SLEEP_LOG"
+for code in 423 429; do
+    run STUB_FLAKY="$POLL" STUB_FLAKY_SEQ=$code "$P" login --host srv.example
+    assert_contains "HTTP ${code} ends the wait" "$ERR" "temporarily banned (HTTP ${code})"
+    assert_eq "at once (${code})" "sleep 5" "$SLEEP_LOG"
+done
+run STUB_FLAKY="$POLL" STUB_FLAKY_SEQ=e56,ok STUB_LOGIN_SEQ=expired "$P" login --host srv.example
+assert_contains "an approval whose answer got lost is not called expired" "$ERR" "The connection to srv.example failed during the sign-in"
+# A clock that moves 100 s with every look, for the deadline.
+mkdir -p "${WORK}/clock"
+# shellcheck disable=SC2016 # for the script that is written
+printf '#!/bin/bash\nn=$(($(cat "%s/clock/n" 2>/dev/null || echo 1000) + 100)); echo $n | tee "%s/clock/n"\n' "${WORK}" "${WORK}" >"${WORK}/clock/date"
+chmod +x "${WORK}/clock/date"
+run PATH="${WORK}/clock:${STUBS}:/usr/local/bin:/usr/bin:/bin" STUB_FLAKY="$POLL" STUB_FLAKY_SEQ=e7 "$P" login --host srv.example
+assert_eq "login without a connection ends at the deadline" 1 "$RC"
+assert_contains "and names the failure" "$ERR" "The sign-in code expired, and the last answer was missing: no answer from srv.example (curl error 7)."
+assert_eq "the failure is reported once while waiting" 1 "$(grep -c "still waiting" <<<"$ERR")"
+assert_eq "a login that failed stores no session" no "$([ -e "${SESSION}" ] && echo yes || echo no)"
+
+run STUB_FLAKY="$POLL" STUB_FLAKY_SEQ=ok,e28,503,e7,ok STUB_LOGIN_SEQ=pending,slow_down,ok "$P" login --host srv.example
+assert_eq "login goes on after failed polls" 0 "$RC"
+assert_eq "it waits longer after each, and as usual once it has an answer" "$(printf 'sleep %s\n' 5 5 8 11 14 10)" "$SLEEP_LOG"
+assert_contains "it says that it still waits" "$ERR" "procy: no answer from srv.example (curl error 28); still waiting for approval..."
+rm -f "${SESSION}"
+
 run STUB_LOGIN_SEQ=pending,slow_down,ok "$P" login --host srv.example --lifetime 7d
 assert_eq "login exits 0 after pending, slow_down, approval" 0 "$RC"
 assert_eq "login waits the interval, and 5 s longer after slow_down" "$(printf 'sleep 5\nsleep 5\nsleep 10')" "$SLEEP_LOG"
@@ -670,6 +831,34 @@ run_tty() {
     SSH_LOG="$(cat "${WORK}/ssh.log")"
 }
 jq '.org_tokens = {}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+MINT="POST https://srv.example/api/v1/me/organization"
+run STUB_FLAKY="${MINT}" STUB_FLAKY_SEQ=e7,ok "$P" tunnel far2
+assert_eq "an organization whose token request fails: exits 1" 1 "$RC"
+assert_contains "it says which organization wasn't searched and why" "$ERR" "Some organizations could not be searched (Beta (o2): no answer, curl error 7)."
+assert_not_contains "it doesn't claim that the client doesn't exist" "$ERR" "Unable to find"
+assert_eq "a token request is sent once" 2 "$(grep -c "^${MINT}" <<<"$CURL_LOG")"
+run STUB_FLAKY="${MINT}" STUB_FLAKY_SEQ=ok,503 "$P" tunnel far2
+assert_contains "a client found while another organization failed is still reported" "$ERR" "it is in Beta (o2). To use it, pass --org o2"
+assert_contains "with the organization that wasn't searched" "$ERR" "could not be searched (Gamma (o3): HTTP 503"
+for code in 401 423 429; do
+    run STUB_FLAKY="${MINT}" STUB_FLAKY_SEQ=$code "$P" tunnel far2
+    assert_eq "HTTP ${code} to a token request ends the search" 1 "$(grep -c "^${MINT}" <<<"$CURL_LOG")"
+    assert_eq "HTTP ${code} is the only error" 1 "$(grep -c "Error:" <<<"$ERR")"
+done
+LOOKUP="GET https://srv.example/api/v1/clients?filter*"
+run STUB_FLAKY="$LOOKUP" STUB_FLAKY_SEQ=ok,e52,cut,ok "$P" tunnel far2
+assert_contains "a passing failure of the search itself is tried again" "$ERR" "it is in Beta (o2). To use it, pass --org o2"
+assert_not_contains "and then every organization was searched" "$ERR" "could not be searched"
+run STUB_FLAKY="$LOOKUP" STUB_FLAKY_SEQ=ok,e7 "$P" tunnel far2
+assert_contains "a lasting failure names every organization that wasn't searched" "$ERR" "(Beta (o2): no answer, curl error 7, Gamma (o3): no answer, curl error 7)"
+assert_eq "the second one is tried once only" 6 "$(grep -c 'filter%5Bname' <<<"$CURL_LOG")"
+run STUB_FLAKY="GET */me/organizations" STUB_FLAKY_SEQ=e6 "$P" tunnel far2
+assert_eq "without the list of organizations there is one error" 1 "$(grep -c "Error:" <<<"$ERR")"
+assert_contains "which says that the server can't be reached" "$ERR" "Cannot reach srv.example (curl error 6)"
+run STUB_FLAKY="GET */me/organizations" STUB_FLAKY_SEQ=429 "$P" --org Nope clients --json
+assert_eq "a refused list of organizations is asked for once" 1 "$(grep -c '/me/organizations' <<<"$CURL_LOG")"
+assert_contains "and is the error shown" "$ERR" "(HTTP 429)"
+assert_not_contains "not a missing membership" "$ERR" "not a member"
 run "$P" tunnel far2
 assert_eq "without a terminal, a client only in another organization is not used" 1 "$RC"
 assert_contains "the error names the organization and --org" "$ERR" "Client 'far2' is not in Acme (o1); it is in Beta (o2). To use it, pass --org o2"
@@ -689,6 +878,9 @@ if command -v script >/dev/null 2>&1; then
     assert_contains "at a terminal, procy asks before using another organization's client" "$OUT" "'far2' is not in Acme (o1); use the one in Beta (o2)? [y/N]"
     assert_contains "answering no stops" "$OUT" "Not using 'far2' in Beta (o2)"
     assert_not_contains "answering no runs nothing on the client" "$CURL_LOG" "clients/c1"
+    run_tty n STUB_FLAKY="${LOOKUP}" STUB_FLAKY_SEQ=ok,ok,403 "$P" tunnel far2
+    rm -f "${WORK}/flaky.count"
+    assert_contains "the question names the organizations that weren't searched" "$OUT" "could not be searched (Gamma (o3): HTTP 403)."
     run_tty y "$P" tunnel far2
     assert_contains "answering yes uses it" "$OUT" "admin|srv.example|20001"
     assert_contains "the rest of the command runs in that organization" "$CURL_LOG" "GET https://srv.example/api/v1/clients/c1 -H Bearer orgtok-o2-"

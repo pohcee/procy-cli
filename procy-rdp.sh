@@ -56,7 +56,7 @@ find_rdp_program() {
 # saves typing, so a server without credentials or a user who may not list them is no error.
 saved_username() {
     local response http_code
-    response=$(procy_api_raw "GET" "/clients/${PROCY_CLIENT_ID}/credentials")
+    response=$(procy_api_raw "GET" "/clients/${PROCY_CLIENT_ID}/credentials") || exit 1
     http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
     [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]] || return 0
     sed '$ d' <<<"$response" | jq -r '
