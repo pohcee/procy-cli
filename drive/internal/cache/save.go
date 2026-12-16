@@ -227,17 +227,23 @@ func (it *Item) send(ctx context.Context) error {
 			}
 			ask = true
 			continue
-		case code == remote.CodeChanged, code == remote.CodeIncomplete, code == remote.CodeExists, code == remote.CodeIsDir:
+		case code == remote.CodeIncomplete:
 			ask = true
 			continue
 		}
-		// It wasn't saved for sure.
-		if i, _ = it.note(func(n *info) {
+		// Nothing of it was written for sure. Without the note, a file that somebody else saved in the same second can't be
+		// taken for ours.
+		var noteErr error
+		if i, noteErr = it.note(func(n *info) {
 			if len(n.Sent) > 0 {
 				n.Sent = n.Sent[:len(n.Sent)-1]
 			}
-		}); i == nil {
+		}); noteErr != nil {
 			return err
+		}
+		if code == remote.CodeChanged || code == remote.CodeExists || code == remote.CodeIsDir {
+			ask = true
+			continue
 		}
 		if code == remote.CodeNotFound && !madeDirs {
 			madeDirs = true

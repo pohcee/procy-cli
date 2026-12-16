@@ -378,6 +378,25 @@ func damagedByUs(t *testing.T, step time.Duration) {
 	w.device(map[string]string{"f": "half of it isn't enough"})
 }
 
+// Somebody else saves in the same second as we, where files have no finer times. The device's answer says that nothing of
+// ours was written, so the file isn't ours.
+func TestChangedInTheSameSecond(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.Storage.Precision = time.Second
+	w.s.Storage.Write("f", "old")
+	w.read("f")
+	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if p == fakeserver.Received && r.Op == "put" {
+			w.s.Hook(nil)
+			w.s.Storage.WriteAt("f", "theirs", r.MTime)
+		}
+		return nil
+	})
+	w.write("f", "ours")
+	w.settle()
+	w.device(map[string]string{"f": "theirs", "f (conflict": "ours"})
+}
+
 func TestChangedAfterASaveThatBrokeOff(t *testing.T) {
 	w := newWorld(t, nil)
 	w.s.Storage.Write("f", "old")
