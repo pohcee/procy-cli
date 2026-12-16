@@ -451,8 +451,13 @@ func (it *Item) _begin(ctx context.Context, h *Handle, drop bool, off int64) (*o
 	}
 	it.info.Open, it.info.By = true, h.by
 	it.info.Contents = it.c.next()
-	// The notes first: else a crash would leave contents that look as if they were the device's, or complete.
-	if err := it.store(); err != nil {
+	// The notes first: else a crash would leave contents that look as if they were the device's, or complete. They needn't
+	// be on the disk yet if the old ones say nothing of contents: what is found without a mark and without notes is kept.
+	write := it.store
+	if !before.Dirty && !it.marked {
+		write = it.jot
+	}
+	if err := write(); err != nil {
 		it.info = before
 		if before.Dirty { // the save that this has stopped goes on when the file is closed
 			it.unqueued = true
