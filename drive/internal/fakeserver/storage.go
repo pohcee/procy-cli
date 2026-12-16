@@ -255,6 +255,9 @@ func (s *Storage) small(r *Request) (*Entry, error) {
 		case n.dir != (r.Op == "rmdir"):
 			return nil, fail("not_dir")
 		}
+		if err := s.met(r.Path, r.Expect); err != nil {
+			return nil, err
+		}
 		for f := range s.files {
 			if strings.HasPrefix(f, k+"/") {
 				return nil, fail("not_empty")

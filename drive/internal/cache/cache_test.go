@@ -862,3 +862,25 @@ func TestCleanUpSparesANewSave(t *testing.T) {
 		t.Fatalf("%+v", n)
 	}
 }
+
+// Somebody else replaces what an earlier save left under an old name, after the clean-up has looked at it.
+func TestCleanUpSparesWhatOthersSave(t *testing.T) {
+	w := newWorld(t, nil)
+	hit := w.s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
+	w.write("a", "left")
+	<-hit
+	release := w.c.Hold("a")
+	w.c.Rename("a", "b", Renamed{})
+	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if p == fakeserver.Asked && r.Op == "remove" {
+			w.s.Storage.Write("a", "theirs")
+		}
+		return nil
+	})
+	release()
+	w.settle()
+	w.device(map[string]string{"a": "theirs", "b": "left"})
+	if n := w.told(); len(n) != 0 {
+		t.Fatalf("%+v", n)
+	}
+}

@@ -32,6 +32,7 @@ type Remote interface {
 	SetTime(ctx context.Context, path string, mtime int64, expect *remote.Expect) (*remote.Entry, error)
 	Mkdir(ctx context.Context, path string) error
 	Remove(ctx context.Context, path string, dir bool) error
+	RemoveIf(ctx context.Context, path string, expect *remote.Expect) error
 	WaitConnected(ctx context.Context) error
 }
 

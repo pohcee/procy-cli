@@ -441,8 +441,17 @@ func (c *Client) Remove(ctx context.Context, path string, dir bool) error {
 	if dir {
 		op = "rmdir"
 	}
-	_, err := c.lost(ctx, &request{Op: op, Path: path}, func() (bool, error) {
-		_, err := c.Stat(ctx, path)
+	return c.remove(ctx, &request{Op: op, Path: path})
+}
+
+// RemoveIf deletes a file that is still as expected. Else the error is CodeChanged.
+func (c *Client) RemoveIf(ctx context.Context, path string, expect *Expect) error {
+	return c.remove(ctx, &request{Op: "remove", Path: path, Expect: expect})
+}
+
+func (c *Client) remove(ctx context.Context, r *request) error {
+	_, err := c.lost(ctx, r, func() (bool, error) {
+		_, err := c.Stat(ctx, r.Path)
 		if Code(err) == CodeNotFound {
 			return true, nil
 		}

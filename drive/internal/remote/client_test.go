@@ -120,7 +120,10 @@ func TestRequests(t *testing.T) {
 	if err := c.Remove(ctx, "new", true); Code(err) != CodeNotEmpty {
 		t.Fatal(err)
 	}
-	must(t, c.Remove(ctx, "new/c.txt", false))
+	if err := c.RemoveIf(ctx, "new/c.txt", &Expect{Size: e.Size, MTime: e.MTime + 1}); Code(err) != CodeChanged {
+		t.Fatal(err)
+	}
+	must(t, c.RemoveIf(ctx, "new/c.txt", e.Expected()))
 	must(t, c.Remove(ctx, "new", true))
 	e, err = c.SetTime(ctx, "dir/b.txt", 99, nil)
 	must(t, err)

@@ -77,7 +77,11 @@
             Write-Host 'Installing the driver for drives, for which Windows asks for an administrator:'
             Write-Host 'WinFsp 2.2 - Windows File System Proxy, Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp'
             $msi = Join-Path $temp 'winfsp.msi'
-            Invoke-WebRequest -UseBasicParsing $winfspUrl -OutFile $msi
+            try {
+                Invoke-WebRequest -UseBasicParsing $winfspUrl -OutFile $msi
+            } catch {
+                throw "procy.exe is installed, but WinFsp couldn't be downloaded: $($_.Exception.Message) Run this again later, or install WinFsp 2.2 from https://winfsp.dev/rel/"
+            }
             $signature = Get-AuthenticodeSignature -LiteralPath $msi
             if ((Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash -ne $winfspHash -or $signature.Status -ne 'Valid' -or
                 $signature.SignerCertificate.Subject -notlike 'CN=NAVIMATICS LLC,*') {

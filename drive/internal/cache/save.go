@@ -387,7 +387,9 @@ func (c *Cache) cleanOne(ctx context.Context, l leftover) error {
 		}
 	}
 	if ours {
-		if err := c.r.Remove(ctx, l.Name, false); err != nil && remote.Code(err) != remote.CodeNotFound {
+		// If somebody else has just replaced it, it stays.
+		err := c.r.RemoveIf(ctx, l.Name, now.Expected())
+		if code := remote.Code(err); err != nil && code != remote.CodeNotFound && code != remote.CodeChanged {
 			return err
 		}
 	}
@@ -558,7 +560,7 @@ func (it *Item) deleteAfter(ctx context.Context) error {
 		a := all[0]
 		now, err := c.r.Stat(ctx, a.Name)
 		if err == nil && a.Version == *VersionOf(now) && !now.Dir {
-			err = c.r.Remove(ctx, a.Name, false)
+			err = c.r.RemoveIf(ctx, a.Name, now.Expected())
 		}
 		if err != nil && remote.Code(err) == "" { // of the connection
 			return err
