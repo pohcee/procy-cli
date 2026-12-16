@@ -1,0 +1,130 @@
+package cache
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func (w *world) notes() string {
+	w.t.Helper()
+	all, _ := filepath.Glob(filepath.Join(w.dir, "files", "*.json"))
+	if len(all) != 1 {
+		w.t.Fatal(all)
+	}
+	return all[0]
+}
+
+// It doesn't matter how many other files were read since, nor how long ago it was: there is no such limit.
+func TestReadManyFilesAgo(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.Storage.Write("doc", "v1")
+	w.read("doc")
+	w.c.mu.Lock()
+	for i := range 30000 {
+		w.c.saw(fmt.Sprint("f", i), Version{1, 1}, "")
+	}
+	w.c.mu.Unlock()
+	w.s.Storage.Write("doc", "colleague")
+	w.write("doc", "mine")
+	w.settle()
+	w.device(map[string]string{"doc": "colleague", "doc (conflict": "mine"})
+}
+
+// After a power cut the notes may be older than the contents. These are kept then.
+func TestPowerCut(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		w := newWorld(t, func(o *Options) { o.SaveAfter = time.Hour })
+		var before []byte
+		if known {
+			w.s.Storage.Write("doc", "v1 v1")
+			w.read("doc")
+			before, _ = os.ReadFile(w.notes())
+		}
+		h := w.open("doc", true)
+		w.put(h, 0, "MY SAVE")
+		must(t, h.Sync())
+		h.Close()
+		if known {
+			must(t, os.WriteFile(w.notes(), before, 0o600))
+		} else {
+			must(t, os.Remove(w.notes()))
+		}
+		w.crash()
+		n := w.told()
+		if len(n) != 1 || n[0].Kind != NoticeLost {
+			t.Fatalf("%v: %+v", known, n)
+		}
+		if b, _ := os.ReadFile(n[0].Copy); string(b) != "MY SAVE" {
+			t.Fatalf("%q", b)
+		}
+	}
+}
+
+func TestCrashWhileReading(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.Storage.Write("film.mp4", "film")
+	h := w.open("film.mp4", false)
+	w.readAll(h)
+	w.crash()
+	if n := w.told(); len(n) != 0 || Left(w.dir) != 0 {
+		t.Fatalf("%+v", n)
+	}
+	if left, _ := filepath.Glob(filepath.Join(w.dir, "*", "*.data")); len(left) != 0 {
+		t.Fatal(left)
+	}
+}
+
+// A new file that was perhaps half written is told, though it has its own name.
+func TestHalfOfANewFile(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
+	h := w.open("big.iso", true)
+	w.put(h, 0, "only half")
+	w.crash()
+	w.settle()
+	w.device(map[string]string{"big.iso": "only half"})
+	if n := w.told(); len(n) != 1 || n[0].Kind != NoticeRecovered || n[0].Path != "big.iso" {
+		t.Fatalf("%+v", n)
+	}
+}
+
+// noNotes lets no notes be written, as on a full disk.
+func (w *world) noNotes(file string) (again func()) {
+	w.t.Helper()
+	must(w.t, os.Mkdir(file+".new", 0o700))
+	return func() { must(w.t, os.Remove(file+".new")) }
+}
+
+func TestSavingNeedsNoSpace(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.SaveAfter = 200 * time.Millisecond })
+	w.write("doc", "complete contents")
+	again := w.noNotes(w.notes())
+	defer again()
+	w.settle()
+	w.device(map[string]string{"doc": "complete contents"})
+}
+
+// A change that can't be noted fails, and what was saved before it goes on to the device.
+func TestFailedChangeLeavesTheSave(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.SaveAfter = 300 * time.Millisecond })
+	w.write("doc", "first save")
+	time.Sleep(50 * time.Millisecond)
+	again := w.noNotes(w.notes())
+	h, err := w.c.Open("doc", nil, true, "")
+	must(t, err)
+	if _, err := h.WriteAt(t.Context(), []byte("x"), 3); err == nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	again()
+	for limit := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if got, _ := w.s.Storage.Read("doc"); got == "first save" {
+			return
+		}
+		if time.Now().After(limit) {
+			t.Fatalf("%+v", w.c.Pending())
+		}
+	}
+}

@@ -57,12 +57,15 @@ type VFS struct {
 
 // Node is a file or a folder. It stays the same when it is renamed.
 type Node struct {
-	v      *VFS
-	parent *Node
-	entry  remote.Entry
-	at     time.Time // when that was so
-	own    time.Time // when we changed it here; a listing that began before doesn't count
-	guard  string    // see VFS.Rename
+	v       *VFS
+	parent  *Node
+	entry   remote.Entry
+	at      time.Time // when that was so
+	own     time.Time // when we changed it here; a listing that began before doesn't count
+	guard   string    // see VFS.Rename
+	from    string    // where it was before a program moved it away
+	by      string    // that program
+	handles []*Handle
 
 	kids    map[string]*Node
 	listed  time.Time
@@ -169,12 +172,55 @@ func (a *Attr) local(l cache.Local) {
 	a.Size, a.ModTime = l.Size, time.Unix(0, l.ModTime)
 }
 
+// here tells whether the node is in the tree. Else its file was deleted or replaced, and its path leads to another file
+// or to none. Programs that have it open go on with it. Called with the lock.
+func (n *Node) here() bool {
+	if n.parent == nil {
+		return true
+	}
+	if n.parent.kids[n.entry.Name] == n {
+		return true
+	}
+	for _, k := range n.parent.kids {
+		if k == n {
+			return true
+		}
+	}
+	return false
+}
+
+// opened returns an open handle of the node, if there is one: rather that of the program by, and one that may write.
+// Called with the lock.
+func (n *Node) opened(by string) (best *Handle) {
+	points := -1
+	for _, h := range n.handles {
+		p := 0
+		if h.write {
+			p += 2
+		}
+		if h.by == by {
+			p++
+		}
+		if p >= points {
+			best, points = h, p
+		}
+	}
+	return best
+}
+
 // Attr returns how the node is now.
 func (n *Node) Attr() Attr {
 	n.v.mu.Lock()
 	a, path := attrOf(&n.entry), n.path()
+	var h *Handle
+	if !a.Dir && !n.here() {
+		h = n.opened("")
+	}
 	n.v.mu.Unlock()
-	if !a.Dir {
+	switch {
+	case h != nil:
+		a.local(h.Info())
+	case !a.Dir:
 		if l, ok := n.v.c.Changed(path); ok {
 			a.local(l)
 		}
@@ -301,6 +347,9 @@ func (n *Node) load(l *loading, path string) {
 		if t, ok := n.removed[e.Name]; ok && t.After(begin) {
 			continue
 		}
+		if len(n.removed) > 0 && v.c.Withheld(join(path, e.Name), begin) {
+			continue
+		}
 		there[e.Name] = true
 		if k := n.kids[e.Name]; k != nil && k.own.After(begin) && k.IsDir() == e.Dir {
 			continue
@@ -320,7 +369,7 @@ func (n *Node) load(l *loading, path string) {
 		}
 	}
 	for name, t := range n.removed {
-		if t.Before(begin) {
+		if t.Before(begin) && !v.c.Withheld(join(path, name), begin) {
 			delete(n.removed, name)
 		}
 	}

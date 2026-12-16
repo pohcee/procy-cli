@@ -385,9 +385,21 @@ func (c *Client) Space(ctx context.Context) (total, free int64, err error) {
 	return res.Total, res.Free, nil
 }
 
-// SetTime sets when a file was changed.
-func (c *Client) SetTime(ctx context.Context, path string, mtime int64) (*Entry, error) {
-	return entryOf(c.small(ctx, &request{Op: "set_time", Path: path, MTime: mtime}))
+// SetTime sets when a file was changed. It answers CodeChanged if the file isn't as expect says.
+func (c *Client) SetTime(ctx context.Context, path string, mtime int64, expect *Expect) (*Entry, error) {
+	r := &request{Op: "set_time", Path: path, MTime: mtime, Expect: expect}
+	if expect == nil {
+		return entryOf(c.small(ctx, r))
+	}
+	var now *Entry
+	res, err := c.lost(ctx, r, func() (done bool, err error) {
+		now, err = c.Stat(ctx, path)
+		return err == nil && now.Size == expect.Size && now.MTime != expect.MTime && SameTime(mtime, now.MTime), err
+	})
+	if err == nil && res.Entry == nil {
+		return now, nil
+	}
+	return entryOf(res, err)
 }
 
 // lost runs a request that must not just be done twice. check finds out after ErrLost whether it was done.

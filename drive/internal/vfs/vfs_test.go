@@ -349,10 +349,12 @@ func waysWithBreaks(t *testing.T, save func(p *computer, name, data string), inP
 	p := newComputer(t, s, "pc", nil)
 	p.read("doc.txt")
 	var mu sync.Mutex
+	calm := 0 // a request that breaks off four times in a row fails
 	s.Hook(func(fakeserver.Point, *fakeserver.Request, int64) error {
 		mu.Lock()
 		defer mu.Unlock()
-		if rand.N(25) == 0 { //nolint:gosec // G404: a test
+		if calm--; calm < 0 && rand.N(20) == 0 { //nolint:gosec // G404: a test
+			calm = 6
 			return fakeserver.ErrCut
 		}
 		return nil

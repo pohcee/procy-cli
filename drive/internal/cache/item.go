@@ -3,8 +3,10 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"syscall"
@@ -38,13 +40,22 @@ type Item struct {
 
 	streams []*stream
 	changes int  // how often it changed on the device while it was read
-	sawn    bool // the cache knows that a program read this version
+	marked  bool // see cleanSuffix
+	// gen counts how often what somebody else made of the file took the place of the contents. A handle that has read or
+	// written older ones can't change the new ones.
+	gen int
 }
 
 // Handle is an open file.
 type Handle struct {
 	it     *Item
 	write  bool
+	by     string // the program
+	gen    int    // of the item, when it was opened or first used
+	used   bool   // it has read or written
+	known  bool   // the cache knows what it has read
+	asked  bool   // it may change what is there; see _begin
+	sight  *sight // under the lock of the cache
 	once   sync.Once
 	end    int64 // of the last read
 	ahead  int64 // how much to read at once
@@ -54,6 +65,8 @@ type Handle struct {
 var (
 	// ErrGone: the file was deleted on the device or replaced, and the part that is asked for was never read.
 	ErrGone = errors.New("the file isn't there any more")
+	// ErrOld: somebody else changed the file since it was opened, so a change would mix two versions.
+	ErrOld = fmt.Errorf("the file was changed by somebody else since it was opened: %w", syscall.ESTALE)
 	// ErrClosed: the drive is being unmounted.
 	ErrClosed = errors.New("the drive is closed")
 
@@ -109,13 +122,52 @@ func (it *Item) closeData() {
 	}
 }
 
-// unlink removes the files of an item that isn't needed any more. On all systems an open one can still be used.
+func (it *Item) markFile() string { return filepath.Join(it.c.dir, it.id+cleanSuffix) }
+
+// mark says that all contents are on the device too.
+func (it *Item) mark() {
+	if it.marked {
+		return
+	}
+	f, err := os.OpenFile(it.markFile(), os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: our own folder
+	if err == nil {
+		err = f.Close()
+	}
+	it.marked = err == nil
+}
+
+// jot writes the notes. They may be lost in a power cut.
+func (it *Item) jot() error { return it.info.write(it.meta, false) }
+
+// store writes the notes about changes, so that they are there after a power cut too.
+func (it *Item) store() error {
+	if err := it.info.write(it.meta, true); err != nil {
+		return err
+	}
+	if it.marked {
+		it.marked = false
+		_ = patiently(func() error { return os.Remove(it.markFile()) })
+	}
+	syncDir(it.c.dir)
+	return nil
+}
+
+// unlink removes the files of an item that isn't needed any more. On all systems an open one can still be used. The notes
+// go last: if the contents can't be deleted now, the next start does it.
 func (it *Item) unlink() {
 	if it.opens == 0 && it.job == nil {
 		it.closeData()
 	}
-	_ = patiently(func() error { return os.Remove(it.data) })
-	_ = patiently(func() error { return os.Remove(it.meta) })
+	if it.info.Dirty {
+		i := it.info.clone()
+		i.Dirty = false
+		_ = i.write(it.meta, false)
+	}
+	it.mark()
+	if err := patiently(func() error { return os.Remove(it.data) }); err == nil || errors.Is(err, os.ErrNotExist) {
+		_ = patiently(func() error { return os.Remove(it.meta) })
+		_ = patiently(func() error { return os.Remove(it.markFile()) })
+	}
 }
 
 // retire ends the life of an item that no path leads to any more.
@@ -150,11 +202,22 @@ func (it *Item) discard() {
 func (it *Item) reset(e *remote.Entry) {
 	it.discard()
 	it.info.From, it.info.Size, it.info.ModTime = VersionOf(e), e.Size, e.MTime
-	it.sawn = false
+	it.gen++
 }
 
-// Open opens a file. now is what the device has, and nil if there is nothing: then the file is made.
-func (c *Cache) Open(name string, now *remote.Entry, write bool) (*Handle, error) {
+// known returns the version of the device's file that somebody has seen who reads this one, or nil.
+func (it *Item) known() *Version {
+	if it.info.Dirty {
+		if it.info.Missed {
+			return nil
+		}
+		return it.info.Over
+	}
+	return it.info.From
+}
+
+// Open opens a file for the program by. now is what the device has, and nil if there is nothing: then the file is made.
+func (c *Cache) Open(name string, now *remote.Entry, write bool, by string) (*Handle, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -173,16 +236,22 @@ func (c *Cache) Open(name string, now *remote.Entry, write bool) (*Handle, error
 		it.writers++
 	}
 	it.info.Used = time.Now()
-	h := &Handle{it: it, write: write}
+	h := &Handle{it: it, write: write, by: by}
 	create := now == nil && !it.info.Dirty
 	if now != nil && !it.info.Dirty && !it.info.From.is(now) {
 		it.reset(now)
+	}
+	h.gen = it.gen
+	if now != nil && !it.info.Dirty && now.Size == 0 { // there is nothing to read, so this is when it was seen
+		h.known = true
+		h.sight = c.saw(name, *it.info.From, by)
+		h.sight.open++
 	}
 	c.mu.Unlock()
 	var err error
 	if create {
 		it.info.From = nil
-		_, err = it._begin(context.Background(), true, 0)
+		_, err = it._begin(context.Background(), h, true, 0)
 		if err == nil {
 			it.info.ModTime = c.clock()
 			it.touched()
@@ -191,7 +260,7 @@ func (c *Cache) Open(name string, now *remote.Entry, write bool) (*Handle, error
 	it.mu.Unlock()
 	if err != nil {
 		h.Close()
-		c.Remove(name)
+		c.Remove(name, nil)
 		return nil, err
 	}
 	return h, nil
@@ -237,12 +306,39 @@ func (h *Handle) Close() {
 				it.changes = 0
 			}
 			it.info.Used = time.Now()
-			if err := it.info.write(it.meta, false); err != nil {
+			if err := it.jot(); err != nil {
 				it.c.log.Warn("notes about a file", "err", err)
 			}
 			it.closeData()
 		}
 	})
+	h.it.c.mu.Lock()
+	if h.sight != nil {
+		h.sight.open--
+		h.sight = nil
+	}
+	h.it.c.mu.Unlock()
+}
+
+// SetTime sets the modification time, if the file has changes or no name any more.
+func (h *Handle) SetTime(t int64) bool {
+	it := h.it
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.setTime(t)
+}
+
+func (it *Item) setTime(t int64) bool {
+	if !it.gone && !it.info.Dirty {
+		return false
+	}
+	it.info.ModTime = t - t%int64(it.c.o.TimeStep)
+	if !it.gone {
+		if err := it.jot(); err != nil {
+			it.c.log.Error("time", "err", err)
+		}
+	}
+	return true
 }
 
 // Sync returns when the changes are safe on this computer, and has them saved soon.
@@ -274,7 +370,7 @@ func (it *Item) finish() error {
 		return err
 	}
 	it.info.Open = false
-	if err := it.info.write(it.meta, true); err != nil {
+	if err := it.store(); err != nil {
 		it.info.Open = true
 		return err
 	}
@@ -292,11 +388,15 @@ func (it *Item) touched() {
 }
 
 // _begin makes the item ready for a change of the contents from off on. With drop all of them are thrown away.
-func (it *Item) _begin(ctx context.Context, drop bool, off int64) (*os.File, error) {
-	for {
+func (it *Item) _begin(ctx context.Context, h *Handle, drop bool, off int64) (*os.File, error) {
+	var based *basis
+	for asked := false; ; {
 		if it.job != nil {
 			it._stop()
 			continue
+		}
+		if h.gen != it.gen {
+			return nil, ErrOld
 		}
 		if !it.info.Dirty && !drop && !it.info.whole() {
 			if err := it._fetch(ctx, ranges.Range{Pos: 0, Size: it.info.Size}, it.info.Size, true); err != nil {
@@ -304,33 +404,59 @@ func (it *Item) _begin(ctx context.Context, drop bool, off int64) (*os.File, err
 			}
 			continue
 		}
-		break
+		if asked {
+			h.asked = true
+			break
+		}
+		// What is only added at the end replaces nothing.
+		based = nil
+		now := it.known()
+		if it.gone || now == nil || it.info.SaveAs != "" || it.info.Dirty && h.asked || !drop && off >= it.info.Size {
+			break
+		}
+		name, version, was := it.info.Name, *now, it.info.Contents
+		it.mu.Unlock()
+		it.c.mu.Lock()
+		based = it.c.basisOf(name, version, h.by)
+		it.c.mu.Unlock()
+		it.mu.Lock()
+		now = it.known()
+		asked = it.info.Name == name && now != nil && *now == version && it.info.Contents == was
+	}
+	if based != nil && it.info.Dirty {
+		// Another program knew the version on the device, and its changes aren't saved yet. They must not be lost.
+		return nil, syscall.EBUSY
 	}
 	fd, err := it.file()
 	if err != nil {
 		return nil, err
 	}
+	h.used = true
 	if it.gone {
 		it.info.Dirty = true // so that reads don't ask the device
 		return fd, it.cut(fd, drop)
 	}
 	if it.info.Dirty && it.info.Open {
+		it.info.By = h.by
 		return fd, it.cut(fd, drop)
 	}
 	before := it.info.clone()
 	if !it.info.Dirty {
-		it.info.Dirty, it.info.Sent, it.info.SaveAs = true, nil, ""
-		it.info.Base = it.info.From
-		if drop || off < it.info.Size || it.info.From == nil {
-			it._base()
+		it.info.Dirty, it.info.Sent, it.info.SaveAs, it.info.After = true, nil, "", nil
+		it.info.Base, it.info.Over, it.info.Missed = it.info.From, it.info.From, false
+		if based != nil {
+			it.info.Base, it.info.SaveAs, it.info.Missed = based.version, based.saveAs, true
 		}
 		it.info.Seq = it.c.next()
 	}
-	it.info.Open = true
-	it.info.Contents++
+	it.info.Open, it.info.By = true, h.by
+	it.info.Contents = it.c.next()
 	// The notes first: else a crash would leave contents that look as if they were the device's, or complete.
-	if err := it.info.write(it.meta, before.Dirty); err != nil {
+	if err := it.store(); err != nil {
 		it.info = before
+		if before.Dirty { // the save that this has stopped goes on when the file is closed
+			it.unqueued = true
+		}
 		return nil, err
 	}
 	return fd, it.cut(fd, drop)
@@ -348,30 +474,6 @@ func (it *Item) cut(fd *os.File, drop bool) error {
 	return nil
 }
 
-// _base finds out what somebody who overwrites the file believes to overwrite: what was last read.
-func (it *Item) _base() {
-	name := it.info.Name
-	it.mu.Unlock()
-	it.c.mu.Lock()
-	var s seen
-	if p := it.c.seenOf(name); p != nil {
-		s = *p
-	}
-	it.c.mu.Unlock()
-	it.mu.Lock()
-	if s.at.IsZero() || it.info.From != nil && s.version == *it.info.From {
-		return
-	}
-	if it.info.From == nil {
-		return // it was deleted, so there is nothing to lose
-	}
-	if s.copy != "" {
-		it.info.SaveAs, it.info.Base = s.copy, s.copyIs
-		return
-	}
-	it.info.Base = &s.version
-}
-
 // WriteAt writes.
 func (h *Handle) WriteAt(ctx context.Context, b []byte, off int64) (int, error) {
 	if off < 0 {
@@ -379,17 +481,25 @@ func (h *Handle) WriteAt(ctx context.Context, b []byte, off int64) (int, error) 
 	}
 	it := h.it
 	for try := 0; ; try++ {
-		n, err := it.writeAt(ctx, b, off)
-		if err == nil || try > 0 || !diskFull(err) || !it.c.tidy(true) {
-			return n, err
+		n, err := h.writeAt(ctx, b, off)
+		if diskFull(err) {
+			if try == 0 && it.c.tidy(true) {
+				continue
+			}
+			err = syscall.ENOSPC
 		}
+		return n, err
 	}
 }
 
-func (it *Item) writeAt(ctx context.Context, b []byte, off int64) (int, error) {
+func (h *Handle) writeAt(ctx context.Context, b []byte, off int64) (int, error) {
+	it := h.it
+	if !it.c.room(int64(len(b)), it.c.o.Reserve) {
+		return 0, syscall.ENOSPC
+	}
 	it.mu.Lock()
 	defer it.mu.Unlock()
-	fd, err := it._begin(ctx, false, off)
+	fd, err := it._begin(ctx, h, false, off)
 	if err != nil {
 		return 0, err
 	}
@@ -416,7 +526,7 @@ func (h *Handle) Truncate(ctx context.Context, size int64) error {
 	if it.info.Size == size && (size > 0 || it.info.Dirty) {
 		return nil
 	}
-	fd, err := it._begin(ctx, size == 0, size)
+	fd, err := it._begin(ctx, h, size == 0, size)
 	if err != nil {
 		return err
 	}
@@ -444,16 +554,21 @@ func (h *Handle) ReadAt(ctx context.Context, b []byte, off int64) (int, error) {
 
 	it.mu.Lock()
 	n, err := it._readAt(ctx, b, off, ahead)
-	saw := err == nil && !it.info.Dirty && !it.sawn && !it.gone && it.info.From != nil && n > 0
-	var name string
-	var v Version
-	if saw {
-		it.sawn = true
-		name, v = it.info.Name, *it.info.From
+	var saw *Version
+	if err == nil && n > 0 {
+		if !h.used {
+			h.used, h.gen = true, it.gen
+		}
+		// Who has read parts of two versions knows neither.
+		if h.gen == it.gen && !h.known && !it.gone {
+			if v := it.known(); v != nil {
+				saw, h.known = v, true
+			}
+		}
 	}
 	it.mu.Unlock()
-	if saw {
-		it.c.saw(name, v)
+	if saw != nil {
+		h.saw(*saw)
 	}
 	h.endsMu.Lock()
 	h.end = off + int64(n)
@@ -462,6 +577,23 @@ func (h *Handle) ReadAt(ctx context.Context, b []byte, off int64) (int, error) {
 		err = io.EOF
 	}
 	return n, err
+}
+
+// saw notes that the program has read a version.
+func (h *Handle) saw(v Version) {
+	it, c := h.it, h.it.c
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it.mu.Lock()
+	name, gone := it.info.Name, it.gone
+	if now := it.known(); now != nil && h.gen == it.gen { // it may have been saved just now
+		v = *now
+	}
+	it.mu.Unlock()
+	if !gone && h.sight == nil {
+		h.sight = c.saw(name, v, h.by)
+		h.sight.open++
+	}
 }
 
 func (it *Item) _readAt(ctx context.Context, b []byte, off, ahead int64) (int, error) {
@@ -609,7 +741,13 @@ func (it *Item) came(s *stream, b []byte) error {
 			it.mu.Unlock()
 			return errStopped
 		}
+		if !it.info.Dirty {
+			it.mark()
+		}
 		fd, err := it.file()
+		if err == nil && !it.c.room(int64(len(b)), it.c.o.Reserve/4) {
+			err = syscall.ENOSPC
+		}
 		if err == nil {
 			_, err = fd.WriteAt(b, s.pos)
 		}

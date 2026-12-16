@@ -122,7 +122,7 @@ func TestRequests(t *testing.T) {
 	}
 	must(t, c.Remove(ctx, "new/c.txt", false))
 	must(t, c.Remove(ctx, "new", true))
-	e, err = c.SetTime(ctx, "dir/b.txt", 99)
+	e, err = c.SetTime(ctx, "dir/b.txt", 99, nil)
 	must(t, err)
 	if e.MTime != 99 {
 		t.Fatalf("%+v", e)
@@ -174,7 +174,7 @@ func TestBreakDuringRequests(t *testing.T) {
 			run("list", func() error { _, err := c.List(ctx, "d"); return err })
 			run("stat", func() error { _, err := c.Stat(ctx, "d/old"); return err })
 			run("space", func() error { _, _, err := c.Space(ctx); return err })
-			run("set_time", func() error { _, err := c.SetTime(ctx, "d/old", 5); return err })
+			run("set_time", func() error { _, err := c.SetTime(ctx, "d/old", 5, nil); return err })
 			run("mkdir", func() error { return c.Mkdir(ctx, "d/sub") })
 			run("rename", func() error { _, err := c.Rename(ctx, "d/old", "d/sub/new", false); return err })
 			run("remove", func() error { return c.Remove(ctx, "d/sub/new", false) })
@@ -614,6 +614,18 @@ func TestNoPlaceForADrive(t *testing.T) {
 			if time.Now().After(limit) {
 				t.Fatal("not connected again")
 			}
+		}
+	}
+}
+
+func TestSameTime(t *testing.T) {
+	const at = 1797405547_987654321
+	for got, want := range map[int64]bool{
+		at: true, 1797405547_987654300: true, 1797405547_000000000: true,
+		1797405548_000000000: false, 1797405547_987654200: false, 1797405540_000000000: false,
+	} {
+		if SameTime(at, got) != want {
+			t.Error(got)
 		}
 	}
 }

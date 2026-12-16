@@ -31,9 +31,14 @@ var _ fusefs.NodeSetattrer = (*File)(nil)
 
 // Setattr handles attribute changes from FUSE. Currently supports ModTime and Size only
 func (f *File) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
+	ctx = by(ctx, &req.Header)
+	truncate := f.n.Truncate
+	if req.Valid.Handle() { // ftruncate, also of a file that was replaced or deleted
+		truncate = f.n.TruncateOpen
+	}
 	var err error
 	if req.Valid.Size() {
-		err = f.n.Truncate(ctx, int64(req.Size)) //nolint:gosec // G115: Linux has no larger files
+		err = truncate(ctx, int64(req.Size)) //nolint:gosec // G115: Linux has no larger files
 	}
 	if err == nil {
 		err = f.fsys.setTime(ctx, f.n, req)
@@ -51,7 +56,7 @@ func mode(flags fuse.OpenFlags) vfs.Mode {
 
 // Open the file for read or write
 func (f *File) Open(ctx context.Context, req *fuse.OpenRequest, _ *fuse.OpenResponse) (fusefs.Handle, error) {
-	h, err := f.n.Open(ctx, mode(req.Flags))
+	h, err := f.n.Open(by(ctx, &req.Header), mode(req.Flags))
 	if err != nil {
 		return nil, translateError(err)
 	}

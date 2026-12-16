@@ -15,6 +15,7 @@ import (
 	"github.com/winfsp/cgofuse/fuse"
 
 	"github.com/pohcee/procy-cli/drive/internal/names"
+	"github.com/pohcee/procy-cli/drive/internal/program"
 	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
@@ -38,6 +39,12 @@ func newFS(v *vfs.VFS, readOnly bool) *FS {
 }
 
 var bg = context.Background()
+
+// asker tells the vfs which program asks. WinFsp knows it only when a file is opened, created, or renamed over another.
+func asker() context.Context {
+	_, _, pid := fuse.Getcontext()
+	return vfs.As(bg, program.ID(pid))
+}
 
 // Open a handle returning an integer file handle
 func (fsys *FS) openHandle(handle *vfs.Handle) (fh uint64) {
@@ -120,7 +127,12 @@ func (fsys *FS) Destroy() { fsys.destroyed.Store(true) }
 
 // Getattr reads the attributes for path
 func (fsys *FS) Getattr(path string, stat *fuse.Stat_t, fh uint64) (errc int) {
-	node, errc := fsys.getNode(path, fh)
+	if h := fsys.getHandle(fh, false); h != nil { // its file may be replaced or deleted
+		a := h.Attr()
+		fsys.stat(&a, stat)
+		return 0
+	}
+	node, errc := fsys.lookupNode(path)
 	if errc == 0 {
 		a := node.Attr()
 		fsys.stat(&a, stat)
@@ -202,7 +214,7 @@ func (fsys *FS) Open(path string, flags int) (errc int, fh uint64) {
 	if errc != 0 {
 		return errc, fhUnset
 	}
-	handle, err := node.Open(bg, mode(flags))
+	handle, err := node.Open(asker(), mode(flags))
 	if err != nil {
 		return translateError(err), fhUnset
 	}
@@ -215,7 +227,7 @@ func (fsys *FS) Create(filePath string, flags int, _ uint32) (errc int, fh uint6
 	if errc != 0 {
 		return errc, fhUnset
 	}
-	handle, err := parentDir.Create(bg, leaf, mode(flags))
+	handle, err := parentDir.Create(asker(), leaf, mode(flags))
 	if err != nil {
 		return translateError(err), fhUnset
 	}
@@ -303,7 +315,7 @@ func (fsys *FS) Rename(oldPath string, newPath string) (errc int) {
 	if errc != 0 {
 		return errc
 	}
-	return translateError(dir.Rename(bg, leaf, newDir, newLeaf, true))
+	return translateError(dir.Rename(asker(), leaf, newDir, newLeaf, true))
 }
 
 // Windows sometimes seems to send times that are the epoch which is
@@ -313,18 +325,28 @@ var invalidDateCutoff = time.Date(1601, 1, 2, 0, 0, 0, 0, time.UTC)
 
 // Utimens changes the access and modification times of a file.
 func (fsys *FS) Utimens(path string, tmsp []fuse.Timespec) (errc int) {
-	node, errc := fsys.lookupNode(path)
-	if errc != 0 {
+	return fsys.Utimens3(path, tmsp, fhUnset)
+}
+
+// Utimens3 is Utimens for a file that may be open.
+func (fsys *FS) Utimens3(path string, tmsp []fuse.Timespec, fh uint64) (errc int) {
+	var file interface {
+		Attr() vfs.Attr
+		SetTime(ctx context.Context, t time.Time) error
+	}
+	if h := fsys.getHandle(fh, false); h != nil {
+		file = h
+	} else if file, errc = fsys.lookupNode(path); errc != 0 {
 		return errc
 	}
 	if len(tmsp) < 2 {
 		return 0
 	}
 	t := tmsp[1].Time()
-	if t.Before(invalidDateCutoff) || t.Equal(node.Attr().ModTime) {
+	if t.Before(invalidDateCutoff) || t.Equal(file.Attr().ModTime) {
 		return 0
 	}
-	return translateError(node.SetTime(bg, t))
+	return translateError(file.SetTime(bg, t))
 }
 
 // Fsync synchronizes file contents. They are safe on this computer then; the device gets them soon.
@@ -379,4 +401,5 @@ func translateError(err error) (errc int) {
 var (
 	_ fuse.FileSystemInterface = (*FS)(nil)
 	_ fuse.FileSystemGetpath   = (*FS)(nil)
+	_ fuse.FileSystemUtimens3  = (*FS)(nil)
 )

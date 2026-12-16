@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/remote"
@@ -85,8 +86,8 @@ func (it *Item) save(j *job, delay time.Duration) {
 	}
 	it.rest()
 	it.mu.Unlock()
-	if err != nil {
-		it.failed(err)
+	if err != nil { // a full disk, perhaps; then it is all the more needed on the device
+		it.c.log.Warn("a file isn't safe from a power cut", "err", err)
 	}
 	if !it.pause(j, delay, j.now) {
 		return
@@ -143,15 +144,16 @@ func (it *Item) failed(err error) {
 	}
 }
 
-// note changes the notes, and writes them.
-func (it *Item) note(change func(i *info)) (*info, error) {
+// note changes the notes about a save, and writes them. On a full disk it goes on without: a save is the way out of that.
+// If the program crashed then, there would be a conflict copy more, and nothing lost.
+func (it *Item) note(change func(i *info)) *info {
 	it.mu.Lock()
 	defer it.mu.Unlock()
 	change(it.info)
-	if err := it.info.write(it.meta, false); err != nil {
-		return nil, err
+	if err := it.jot(); err != nil {
+		it.c.log.Warn("notes about a save", "err", err)
 	}
-	return it.info.clone(), nil
+	return it.info.clone()
 }
 
 const maxRounds = 10
@@ -159,10 +161,10 @@ const maxRounds = 10
 // send saves the file, or a copy beside it if somebody else changed it. Until the device has confirmed that, nothing here
 // is given up. What was sent is noted before it is sent: after a break that tells our own file from somebody else's.
 func (it *Item) send(ctx context.Context) error {
-	i, err := it.note(func(*info) {})
-	if err != nil {
-		return err
-	}
+	it.mu.Lock()
+	i := it.info.clone()
+	it.mu.Unlock()
+	var err error
 	if len(i.Leftover) > 0 {
 		if i, err = it.clean(ctx, i); err != nil {
 			return err
@@ -177,7 +179,7 @@ func (it *Item) send(ctx context.Context) error {
 	if fd == nil {
 		return errors.New("the file in the cache can't be read")
 	}
-	ask, asked, waited, madeDirs := len(i.Sent) > 0, false, 0, false
+	ask, asked, waited, madeDirs := len(i.Sent) > 0 || i.Base != nil && *i.Base == never, false, 0, false
 	for range maxRounds {
 		if ask {
 			if asked { // the server may still be busy with a save that was cut off
@@ -210,14 +212,12 @@ func (it *Item) send(ctx context.Context) error {
 			mtime += int64(2 * time.Second)
 		}
 		added := false
-		if i, err = it.note(func(n *info) {
+		i = it.note(func(n *info) {
 			s := sent{Version{i.Size, mtime}, i.Contents}
 			if added = !slices.Contains(n.Sent, s); added {
 				n.Sent = append(n.Sent, s)
 			}
-		}); err != nil {
-			return err
-		}
+		})
 		e, err := it.c.r.Put(ctx, i.target(), i.Size, mtime, i.Base.expect(), fd)
 		code := remote.Code(err)
 		switch {
@@ -238,16 +238,16 @@ func (it *Item) send(ctx context.Context) error {
 			ask = true
 			continue
 		}
+		if code == "" || code == remote.CodeCanceled { // a new change stopped it: the device may have all of it, or a part
+			return err
+		}
 		// Nothing of it was written for sure. Without the note, a file that somebody else saved in the same second can't be
 		// taken for ours.
-		var noteErr error
-		if i, noteErr = it.note(func(n *info) {
+		i = it.note(func(n *info) {
 			if added && len(n.Sent) > 0 {
 				n.Sent = n.Sent[:len(n.Sent)-1]
 			}
-		}); noteErr != nil {
-			return err
-		}
+		})
 		if code == remote.CodeChanged || code == remote.CodeExists || code == remote.CodeIsDir {
 			ask = true
 			continue
@@ -267,7 +267,7 @@ func (it *Item) send(ctx context.Context) error {
 // ambiguous tells whether a file of our size with this time couldn't be told from one that is or may be on the device.
 func (i *info) ambiguous(mtime int64) bool {
 	like := func(v Version) bool {
-		return v.Size == i.Size && (sameTime(mtime, v.MTime) || sameTime(v.MTime, mtime))
+		return v.Size == i.Size && (remote.SameTime(mtime, v.MTime) || remote.SameTime(v.MTime, mtime))
 	}
 	if i.Base != nil && like(*i.Base) {
 		return true
@@ -280,8 +280,7 @@ func (i *info) ambiguous(mtime int64) bool {
 func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited int) (_ *info, done bool, err error) {
 	// What was sent stays in the notes: the server may finish a save after the connection is gone.
 	again := func(base *Version) (*info, bool, error) {
-		i, err := it.note(func(n *info) { n.Base = base })
-		return i, false, err
+		return it.note(func(n *info) { n.Base = base }), false, nil
 	}
 	if now == nil {
 		return again(nil)
@@ -318,13 +317,12 @@ func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited in
 	if it.c.o.Stale != nil {
 		it.c.o.Stale(i.Name)
 	}
-	next, err := it.note(func(n *info) { n.SaveAs, n.NewCopy, n.Base, n.Sent = copyName, true, nil, nil })
-	return next, false, err
+	return it.note(func(n *info) { n.SaveAs, n.NewCopy, n.Base, n.Sent = copyName, true, nil, nil }), false, nil
 }
 
 // arrived tells whether what the device has is the file that was sent.
 func (s *sent) arrived(now *remote.Entry) bool {
-	return !now.Dir && s.Size == now.Size && sameTime(s.MTime, now.MTime)
+	return !now.Dir && s.Size == now.Size && remote.SameTime(s.MTime, now.MTime)
 }
 
 // damaged tells whether a save of ours that broke off left a file as it is now. The server gives a file that it rewrites
@@ -345,7 +343,7 @@ func (c *Cache) damaged(ctx context.Context, name string, now *remote.Entry, all
 func (it *Item) recovered(ctx context.Context, i *info) (*info, error) {
 	_, err := it.c.r.Stat(ctx, i.Name)
 	if remote.Code(err) == remote.CodeNotFound && len(i.Sent) == 0 {
-		return it.note(func(n *info) { n.Base, n.Recovered = nil, false })
+		return it.note(func(n *info) { n.Base, n.Recovered, n.Half = nil, false, true }), nil
 	}
 	if err != nil && remote.Code(err) != remote.CodeNotFound {
 		return nil, err
@@ -354,7 +352,7 @@ func (it *Item) recovered(ctx context.Context, i *info) (*info, error) {
 	if err != nil {
 		return nil, err
 	}
-	return it.note(func(n *info) { n.SaveAs, n.Base, n.Sent = name, nil, nil })
+	return it.note(func(n *info) { n.SaveAs, n.Base, n.Sent = name, nil, nil }), nil
 }
 
 // clean removes what earlier saves may have left under a name that the file no longer has.
@@ -382,7 +380,7 @@ func (it *Item) clean(ctx context.Context, i *info) (*info, error) {
 			it.c.o.Stale(l.Name)
 		}
 	}
-	return it.note(func(n *info) { n.Leftover = nil })
+	return it.note(func(n *info) { n.Leftover = nil }), nil
 }
 
 func (c *Cache) mkdirs(ctx context.Context, dir string) error {
@@ -422,17 +420,152 @@ func (it *Item) fdNow() (fd interface {
 	return f
 }
 
+// Withhold has the device keep a file that a program deletes until another one is saved, which the device doesn't have
+// now. It returns false if there is no such other one.
+func (c *Cache) Withhold(name string, v *Version, until string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it := c.items[c.key(until)]
+	if it == nil || v == nil {
+		return false
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	if it.gone || !it.info.Dirty || it.info.Base != nil || it.info.SaveAs != "" {
+		return false
+	}
+	it.info.After = append(it.info.After, after{name, *v})
+	if err := it.jot(); err != nil {
+		c.log.Warn("notes about a file", "err", err)
+	}
+	c.withheld[c.key(name)] = withheld{it: it}
+	return true
+}
+
+type withheld struct {
+	it   *Item
+	over time.Time // when it was deleted on the device
+}
+
+// Withheld tells whether the device had a file since a time only because of Withhold.
+func (c *Cache) Withheld(name string, since time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w, ok := c.withheld[c.key(name)]
+	return ok && (w.over.IsZero() || w.over.After(since))
+}
+
+// Release ends a Withhold, as the name is used again, and returns what the device has under it. Nil: there was none.
+func (c *Cache) Release(name string) *Version {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w, ok := c.withheld[c.key(name)]
+	if !ok || !w.over.IsZero() {
+		return nil
+	}
+	delete(c.withheld, c.key(name))
+	w.it.mu.Lock()
+	defer w.it.mu.Unlock()
+	var v *Version
+	w.it.info.After = slices.DeleteFunc(w.it.info.After, func(a after) bool {
+		if c.key(a.Name) == c.key(name) {
+			v = &a.Version
+			return true
+		}
+		return false
+	})
+	if err := w.it.jot(); err != nil {
+		c.log.Warn("notes about a file", "err", err)
+	}
+	return v
+}
+
+// ReleaseIn ends all Withholds in a folder, and those until a file that is saved. It returns their names.
+func (c *Cache) ReleaseIn(name string) (names []string) {
+	c.mu.Lock()
+	for k, w := range c.withheld {
+		if !w.over.IsZero() {
+			continue
+		}
+		w.it.mu.Lock()
+		if strings.HasPrefix(k, c.key(name)+"/") || c.key(w.it.info.Name) == c.key(name) {
+			for _, a := range w.it.info.After {
+				if c.key(a.Name) == k {
+					names = append(names, a.Name)
+				}
+			}
+		}
+		w.it.mu.Unlock()
+	}
+	c.mu.Unlock()
+	for _, n := range names {
+		c.Release(n)
+	}
+	return names
+}
+
+// deleteAfter deletes what the device has kept until the file was saved.
+func (it *Item) deleteAfter(ctx context.Context) error {
+	c := it.c
+	for {
+		it.mu.Lock()
+		all := slices.Clone(it.info.After)
+		it.mu.Unlock()
+		if len(all) == 0 {
+			return nil
+		}
+		a := all[0]
+		now, err := c.r.Stat(ctx, a.Name)
+		if err == nil && a.Version == *VersionOf(now) && !now.Dir {
+			err = c.r.Remove(ctx, a.Name, false)
+		}
+		if err != nil && remote.Code(err) == "" { // of the connection
+			return err
+		}
+		if err != nil && remote.Code(err) != remote.CodeNotFound {
+			c.log.Warn("a deleted file stays on the device", "err", err)
+		}
+		c.mu.Lock()
+		if c.withheld[c.key(a.Name)].it == it {
+			c.withheld[c.key(a.Name)] = withheld{over: time.Now()}
+		}
+		c.mu.Unlock()
+		it.note(func(n *info) { n.After = slices.DeleteFunc(n.After, func(b after) bool { return a == b }) })
+		if c.o.Stale != nil && err != nil && remote.Code(err) != remote.CodeNotFound {
+			c.mu.Lock()
+			delete(c.withheld, c.key(a.Name))
+			c.mu.Unlock()
+			c.o.Stale(a.Name)
+		}
+	}
+}
+
 // saved notes that the device has the file: i, as e.
 func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	c := it.c
 	v := *VersionOf(e)
 	name := i.target()
-	c.mu.Lock()
-	it.mu.Lock()
-	it.info.From, it.info.Base, it.info.Sent = VersionOf(e), nil, nil
+	// Who looks at the file sees our changes until they are gone here, and then what this leaves.
+	if c.o.Saved != nil {
+		c.o.Saved(name, e)
+	}
+	for {
+		if err := it.deleteAfter(ctx); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		it.mu.Lock()
+		if len(it.info.After) == 0 {
+			break
+		}
+		it.mu.Unlock()
+		c.mu.Unlock()
+	}
+	over, by := it.info.Over, it.info.By
+	it.info.From, it.info.Base, it.info.Sent, it.info.Over = VersionOf(e), nil, nil, nil
 	it.info.Dirty, it.info.Open, it.info.Recovered, it.info.SaveAs = false, false, false, ""
-	it.info.NewCopy = false
-	it.lastErr, it.told, it.sawn, it.changes = nil, false, true, 0
+	it.info.NewCopy, it.info.Missed, it.info.Half = false, false, false
+	it.lastErr, it.told, it.changes = nil, false, 0
 	wantTime := it.info.ModTime
 	it.info.ModTime = e.MTime
 	c.count(it, false)
@@ -441,20 +574,16 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 			delete(c.items, k)
 		}
 	}
-	var other *Item
-	if old := c.items[c.key(name)]; old != nil {
-		other = old
-	}
+	other := c.items[c.key(name)]
 	it.info.Name = name
-	if i.SaveAs != "" && !i.Recovered {
-		// Who still has the old version open saves it to the same copy again.
-		if s := c.seen[c.key(i.Name)]; s != nil {
-			s.copy, s.copyIs = name, VersionOf(e)
-		} else {
-			c.seen[c.key(i.Name)] = &seen{at: time.Now(), copy: name, copyIs: VersionOf(e)}
+	if i.SaveAs == "" {
+		c.seenSaved(name, over, v, by)
+	} else {
+		if !i.Recovered {
+			c.seenCopied(i.Name, name, v, by)
 		}
+		c.seenSaved(name, nil, v, by)
 	}
-	c.sawLocked(name, v)
 	keep := other == nil || !other.lockedDirty()
 	if keep {
 		c.items[c.key(name)] = it
@@ -462,8 +591,14 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		it.gone = true
 		other = nil
 	}
-	err := it.info.write(it.meta, false)
-	if !keep {
+	it.mark()
+	err := it.jot()
+	if !keep || err != nil && it.opens == 0 {
+		// The old notes would save it again, and say that somebody else had changed it. The device has it, so it can go.
+		if keep {
+			delete(c.items, c.key(name))
+			it.gone = true
+		}
 		it.unlink()
 	}
 	it.signal()
@@ -472,21 +607,26 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	if other != nil {
 		other.retire()
 	}
-	if err != nil { // the old notes would save it again, which harms nothing
+	if err != nil {
 		c.log.Error("notes about a saved file", "err", err)
 	}
 	if wantTime != i.ModTime {
-		if e2, err := c.r.SetTime(ctx, name, wantTime); err == nil {
+		e2, err := c.r.SetTime(ctx, name, wantTime, e.Expected())
+		switch {
+		case err == nil:
 			c.Same(name, e, e2)
-			e = e2
+			if c.o.Saved != nil {
+				c.o.Saved(name, e2)
+			}
+		case remote.Code(err) == remote.CodeChanged && c.o.Stale != nil:
+			c.o.Stale(name)
 		}
-	}
-	if c.o.Saved != nil {
-		c.o.Saved(name, e)
 	}
 	switch {
 	case i.Recovered && i.SaveAs != "":
 		c.notice(Notice{Kind: NoticeRecovered, Path: i.Name, Copy: name})
+	case i.Half:
+		c.notice(Notice{Kind: NoticeRecovered, Path: name})
 	case i.NewCopy:
 		c.notice(Notice{Kind: NoticeConflict, Path: i.Name, Copy: name})
 	}

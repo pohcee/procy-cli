@@ -25,6 +25,7 @@ type world struct {
 	c   *Cache
 	dir string
 	o   Options
+	by  string // the program
 
 	mu      sync.Mutex
 	notices []Notice
@@ -103,7 +104,7 @@ func (w *world) stat(name string) *remote.Entry {
 
 func (w *world) open(name string, write bool) *Handle {
 	w.t.Helper()
-	h, err := w.c.Open(name, w.stat(name), write)
+	h, err := w.c.Open(name, w.stat(name), write, w.by)
 	must(w.t, err)
 	return h
 }
@@ -255,6 +256,7 @@ func TestChangeOfAPartKeepsTheRest(t *testing.T) {
 
 func TestChangedOnBothSides(t *testing.T) {
 	w := newWorld(t, nil)
+	w.by = "editor"
 	w.s.Storage.Write("report.docx", "one")
 	if w.read("report.docx") != "one" {
 		t.Fatal()
@@ -338,18 +340,6 @@ func TestSaveBreaksOff(t *testing.T) {
 					})
 				}
 			}
-		}
-	}
-}
-
-func TestSameTime(t *testing.T) {
-	const at = 1797405547_987654321
-	for got, want := range map[int64]bool{
-		at: true, 1797405547_987654300: true, 1797405547_000000000: true,
-		1797405548_000000000: false, 1797405547_987654200: false, 1797405540_000000000: false,
-	} {
-		if sameTime(at, got) != want {
-			t.Error(got)
 		}
 	}
 }
@@ -501,7 +491,7 @@ func TestCrash(t *testing.T) {
 		w.s.Down(false)
 		*e = *w.stat("f")
 		w.s.Down(true)
-		h, err := w.c.Open("f", e, true)
+		h, err := w.c.Open("f", e, true, "")
 		must(t, err)
 		must(t, h.Truncate(t.Context(), 0))
 		w.put(h, 0, "ours")
@@ -550,14 +540,14 @@ func TestCrash(t *testing.T) {
 		w.crash()
 		w.settle()
 		w.device(map[string]string{"f": "old", "f (recovered": "ha", "new": "ha"})
-		if n := w.told(); len(n) != 1 || n[0].Kind != NoticeRecovered {
+		if n := w.told(); len(n) != 2 || n[0].Kind != NoticeRecovered || n[1].Kind != NoticeRecovered || (n[0].Copy == "") == (n[1].Copy == "") {
 			t.Fatalf("%+v", n)
 		}
 	})
 	t.Run("damaged notes", func(t *testing.T) {
 		w := newWorld(t, nil)
 		w.s.Down(true)
-		h, err := w.c.Open("f", nil, true)
+		h, err := w.c.Open("f", nil, true, "")
 		must(t, err)
 		w.put(h, 0, "ours")
 		h.Close()
@@ -642,7 +632,7 @@ func TestRename(t *testing.T) {
 		it.held++
 		it._stop()
 		it.mu.Unlock()
-		w.c.Rename("tmp", "doc", false, w.stat("doc"))
+		w.c.Rename("tmp", "doc", Renamed{Replaced: w.stat("doc")})
 		it.mu.Lock()
 		it.held--
 		it.queue(0)
@@ -674,7 +664,7 @@ func TestRemovedWhileOpen(t *testing.T) {
 	w := newWorld(t, nil)
 	h := w.open("f", true)
 	w.put(h, 0, "temporary")
-	w.c.Remove("f")
+	w.c.Remove("f", nil)
 	w.put(h, 9, "!")
 	if got := w.readAll(h); got != "temporary!" {
 		t.Fatalf("%q", got)
@@ -684,7 +674,7 @@ func TestRemovedWhileOpen(t *testing.T) {
 	w.settle()
 	w.device(map[string]string{"f": "another"})
 	files, _ := os.ReadDir(filepath.Join(w.dir, "files"))
-	if len(files) != 2 {
+	if len(files) != 3 { // the contents, the notes and a mark
 		t.Fatal(files)
 	}
 }
@@ -718,7 +708,7 @@ func TestSpaceOnThisComputer(t *testing.T) {
 		w.read(name)
 	}
 	w.s.Down(true)
-	h, err := w.c.Open("unsaved", nil, true)
+	h, err := w.c.Open("unsaved", nil, true, "")
 	must(t, err)
 	w.put(h, 0, big(2<<20))
 	h.Close()
@@ -780,11 +770,32 @@ func TestThousandsOfFiles(t *testing.T) {
 		want[fmt.Sprintf("f%d", i)] = fmt.Sprint(i)
 	}
 	for k, v := range want {
-		h, err := w.c.Open(k, nil, true)
+		h, err := w.c.Open(k, nil, true, "")
 		must(t, err)
 		w.put(h, 0, v)
 		h.Close()
 	}
 	w.settle()
 	w.device(want)
+}
+
+// A save that got no answer is replaced by a new file of the same size. What the device has then isn't the new one.
+func TestReplacedAfterASaveWithoutAnswer(t *testing.T) {
+	w := newWorld(t, nil)
+	w.s.Storage.Write("doc", "old")
+	w.read("doc")
+	hit := w.s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
+	w.write("doc", "version 1")
+	<-hit
+	release := w.c.Hold("doc")
+	w.write("tmp", "version 2")
+	again := w.c.Hold("tmp")
+	w.c.Rename("tmp", "doc", Renamed{Replaced: w.stat("doc")})
+	again()
+	release()
+	w.settle()
+	w.device(map[string]string{"doc": "version 2"})
+	if n := w.told(); len(n) != 0 {
+		t.Fatalf("%+v", n)
+	}
 }

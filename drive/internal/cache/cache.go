@@ -29,7 +29,7 @@ type Remote interface {
 	Stat(ctx context.Context, path string) (*remote.Entry, error)
 	Read(ctx context.Context, path string, off, length int64, expect *remote.Expect, each func([]byte) error) (*remote.Entry, error)
 	Put(ctx context.Context, path string, size, mtime int64, expect *remote.Expect, from io.ReaderAt) (*remote.Entry, error)
-	SetTime(ctx context.Context, path string, mtime int64) (*remote.Entry, error)
+	SetTime(ctx context.Context, path string, mtime int64, expect *remote.Expect) (*remote.Entry, error)
 	Mkdir(ctx context.Context, path string) error
 	Remove(ctx context.Context, path string, dir bool) error
 	WaitConnected(ctx context.Context) error
@@ -39,7 +39,7 @@ type Remote interface {
 const (
 	NoticeConflict  = "conflict"  // somebody else changed the file; ours is in Copy
 	NoticeOther     = "other"     // ours has the name; what somebody else made of the file is in Copy
-	NoticeRecovered = "recovered" // found half written after a crash, saved as Copy
+	NoticeRecovered = "recovered" // found half written after a crash, saved as Copy, or under its own name if that is ""
 	NoticeFailed    = "failed"    // can't be saved now, and is tried again
 	NoticeFolder    = "folder"    // can't be listed, for a reason that only the server's message explains
 	NoticeLost      = "lost"      // notes or contents were damaged; what is left is in Copy, on this computer
@@ -68,7 +68,8 @@ type Options struct {
 	Saves     int           // at once
 	MaxAge    time.Duration // how long files stay that nobody uses
 	MaxSize   int64         // of files that are only kept to be read again
-	MinFree   int64         // on the disk
+	MinFree   int64         // on the disk, for which those are given up
+	Reserve   int64         // on the disk, which programs can't fill, so that there is room to work with what they saved
 
 	// The callbacks are called without any lock. They may be nil.
 	Saved   func(path string, e *remote.Entry) // a file is on the device now
@@ -97,27 +98,21 @@ type Cache struct {
 	mu     sync.Mutex // before that of an Item
 	items  map[string]*Item
 	seen   map[string]*seen
-	hurry  chan struct{} // closed when all has to be saved at once
-	closed bool
+	copies map[string]string // the keys of conflict copies, with that of the file
+	// withheld are the files that are there only until another one is saved.
+	withheld  map[string]withheld
+	unwritten map[string]struct{} // of seen
+	hurry     chan struct{}       // closed when all has to be saved at once
+	closed    bool
 
 	dirtyMu sync.Mutex // after all others
 	dirty   map[*Item]int64
-}
 
-// seen is the last version of a file that a program read. Somebody who saves a file has seen this one, however new the
-// one on the device is.
-type seen struct {
-	version Version
-	at      time.Time
-	// copy is where our changes went after a conflict, so that the next save goes there too.
-	copy   string
-	copyIs *Version
+	write   chan struct{} // there are unwritten
+	seenMu  sync.Mutex    // before mu
+	seenLog *os.File
+	lines   int // of it
 }
-
-const (
-	seenFor = 24 * time.Hour
-	seenMax = 20000
-)
 
 // New opens a cache, and saves what was left in it.
 func New(r Remote, o Options) (*Cache, error) {
@@ -141,10 +136,14 @@ func New(r Remote, o Options) (*Cache, error) {
 	}
 	c := &Cache{
 		o: o, r: r, dir: filepath.Join(o.Dir, "files"), log: o.Log, slots: make(chan struct{}, o.Saves), tell: make(chan struct{}, 1), full: make(chan struct{}, 1),
-		items: map[string]*Item{}, seen: map[string]*seen{}, hurry: make(chan struct{}), dirty: map[*Item]int64{},
+		items: map[string]*Item{}, seen: map[string]*seen{}, copies: map[string]string{}, withheld: map[string]withheld{},
+		unwritten: map[string]struct{}{}, hurry: make(chan struct{}), dirty: map[*Item]int64{}, write: make(chan struct{}, 1),
 	}
 	c.ctx, c.stop = context.WithCancel(context.Background())
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := c.loadSeen(); err != nil {
 		return nil, err
 	}
 	if err := c.load(); err != nil {
@@ -154,6 +153,7 @@ func New(r Remote, o Options) (*Cache, error) {
 		return nil, err
 	}
 	c.work.Go(c.report)
+	c.work.Go(c.keepSeen)
 	c.work.Go(c.keepTidy)
 	return c, nil
 }
@@ -162,11 +162,31 @@ func New(r Remote, o Options) (*Cache, error) {
 func Left(dir string) (n int) {
 	names, _ := filepath.Glob(filepath.Join(dir, "files", "*"+infoSuffix))
 	for _, name := range names {
-		if i, err := readInfo(name); err != nil || i.Dirty {
+		if i, err := readInfo(name); err == nil && i.Dirty || err != nil && !exists(strings.TrimSuffix(name, infoSuffix)+cleanSuffix) {
 			n++
 		}
 	}
 	return n
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// DeleteClean deletes what a cache, which no program uses now, has only to be read again.
+func DeleteClean(dir string) {
+	marks, _ := filepath.Glob(filepath.Join(dir, "files", "*"+cleanSuffix))
+	for _, mark := range marks {
+		id := strings.TrimSuffix(mark, cleanSuffix)
+		if i, err := readInfo(id + infoSuffix); err == nil && i.Dirty {
+			continue
+		}
+		if err := os.Remove(id + dataSuffix); err == nil || errors.Is(err, os.ErrNotExist) {
+			_ = os.Remove(id + infoSuffix)
+			_ = os.Remove(mark)
+		}
+	}
 }
 
 // marker is there while a cache is open. If New finds it, the program or the computer crashed.
@@ -193,15 +213,35 @@ func (c *Cache) Close() {
 			if it.info.Dirty && it.info.Open && it.writers == 0 {
 				err = it.finish()
 			} else {
-				err = it.info.write(it.meta, false)
+				err = it.jot()
 			}
 			clean = clean && err == nil
 		}
 		it.closeData()
 		it.mu.Unlock()
 	}
+	if err := c.writeSeen(true); err != nil {
+		c.log.Error("notes about what was read", "err", err)
+	}
+	if c.seenLog != nil {
+		_ = c.seenLog.Close()
+	}
 	if clean {
 		_ = os.Remove(c.marker())
+	}
+}
+
+// keepSeen writes what programs have read soon after that.
+func (c *Cache) keepSeen() {
+	for {
+		select {
+		case <-c.write:
+		case <-c.ctx.Done():
+			return
+		}
+		if err := c.writeSeen(false); err != nil {
+			c.log.Error("notes about what was read", "err", err)
+		}
 	}
 }
 
@@ -237,21 +277,22 @@ func (c *Cache) load() error {
 	}
 	_, err = os.Stat(c.marker())
 	crashed := err == nil
+	// The clock may have been set back since.
 	c.seq.Store(time.Now().UnixNano())
 	here := map[string]bool{}
 	for _, e := range entries {
 		here[e.Name()] = true
 	}
 	for name := range here {
-		id, isInfo := strings.CutSuffix(name, infoSuffix)
+		id, kind := strings.TrimSuffix(name, filepath.Ext(name)), filepath.Ext(name)
 		switch {
-		case isInfo:
-			c.loadItem(id, crashed)
-		case strings.HasSuffix(name, dataSuffix):
-			id := strings.TrimSuffix(name, dataSuffix)
-			if !here[id+infoSuffix] {
-				c.setAside(id, "", errors.New("there are no notes about it"))
-			}
+		case kind == infoSuffix:
+			c.loadItem(id, crashed, here[id+cleanSuffix])
+		case here[id+infoSuffix] && (kind == dataSuffix || kind == cleanSuffix):
+		case kind == cleanSuffix || kind == dataSuffix && here[id+cleanSuffix]:
+			c.drop(id)
+		case kind == dataSuffix:
+			c.setAside(id, "", errors.New("there are no notes about it"))
 		default:
 			_ = os.Remove(filepath.Join(c.dir, name)) // a half-written note
 		}
@@ -259,13 +300,29 @@ func (c *Cache) load() error {
 	return nil
 }
 
-func (c *Cache) loadItem(id string, crashed bool) {
+// drop deletes the files of an item, the notes last.
+func (c *Cache) drop(id string) {
+	data, meta := c.files(id)
+	if err := os.Remove(data); err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.log.Warn("a file that isn't needed any more stays", "err", err)
+		return
+	}
+	_ = os.Remove(meta)
+	_ = os.Remove(filepath.Join(c.dir, id+cleanSuffix))
+}
+
+func (c *Cache) loadItem(id string, crashed, marked bool) {
 	data, meta := c.files(id)
 	i, err := readInfo(meta)
 	if err != nil {
-		c.setAside(id, "", err)
+		if marked {
+			c.drop(id)
+		} else {
+			c.setAside(id, "", err)
+		}
 		return
 	}
+	c.seq.Store(max(c.seq.Load(), i.Seq, i.Contents))
 	st, err := os.Stat(data)
 	if err != nil {
 		if i.Dirty && i.Size > 0 {
@@ -275,10 +332,13 @@ func (c *Cache) loadItem(id string, crashed bool) {
 		st = nil
 	}
 	if !i.Dirty {
+		if crashed && !marked && st != nil && st.Size() > 0 {
+			c.setAside(id, i.Name, errors.New("the notes about it are older than it is"))
+			return
+		}
 		// After a power cut the contents may not be what the notes say.
 		if crashed || st == nil || st.Size() != i.Size || c.o.MaxAge > 0 && time.Since(i.Used) > c.o.MaxAge {
-			_ = os.Remove(data)
-			_ = os.Remove(meta)
+			c.drop(id)
 			return
 		}
 	} else {
@@ -290,8 +350,7 @@ func (c *Cache) loadItem(id string, crashed bool) {
 			i.Open, i.Recovered, i.Size = false, true, size
 			i.setWhole()
 			if size == 0 { // it was only just opened
-				_ = os.Remove(data)
-				_ = os.Remove(meta)
+				c.drop(id)
 				return
 			}
 			if err := i.write(meta, true); err != nil {
@@ -300,6 +359,13 @@ func (c *Cache) loadItem(id string, crashed bool) {
 		}
 	}
 	it := c.newItem(id, i)
+	it.marked = marked
+	if i.Dirty && marked {
+		it.marked = false
+		_ = os.Remove(it.markFile())
+	} else if !i.Dirty {
+		it.mark()
+	}
 	if old := c.items[c.key(i.Name)]; old != nil {
 		newer, older := it, old
 		if old.info.Seq > i.Seq {
@@ -307,8 +373,7 @@ func (c *Cache) loadItem(id string, crashed bool) {
 		}
 		c.items[c.key(i.Name)] = newer
 		if !older.info.Dirty {
-			_ = os.Remove(older.data)
-			_ = os.Remove(older.meta)
+			c.drop(older.id)
 			return
 		}
 		// It was being replaced when the program ended. Nobody can tell any more, so it isn't thrown away.
@@ -318,6 +383,9 @@ func (c *Cache) loadItem(id string, crashed bool) {
 		c.items[c.key(i.Name)] = it
 	}
 	if i.Dirty {
+		for _, a := range i.After {
+			c.withheld[c.key(a.Name)] = withheld{it: it}
+		}
 		it.mu.Lock()
 		c.count(it, true)
 		it.queue(0)
@@ -330,9 +398,8 @@ func (c *Cache) setAside(id, name string, why error) {
 	data, meta := c.files(id)
 	st, err := os.Stat(data)
 	if err != nil || st.Size() == 0 {
-		_ = os.Remove(data)
-		_ = os.Remove(meta)
-		if name == "" {
+		c.drop(id)
+		if name == "" || err == nil {
 			return
 		}
 	}
@@ -480,6 +547,19 @@ func (c *Cache) Changed(name string) (l Local, ok bool) {
 	return it.local(), true
 }
 
+// ChangedUnder tells whether a folder, or one in it, has changed files.
+func (c *Cache) ChangedUnder(dir string) bool {
+	for _, it := range c.unsavedItems() {
+		it.mu.Lock()
+		in := !it.gone && it.info.Dirty && strings.HasPrefix(c.key(it.info.Name), c.key(dir)+"/")
+		it.mu.Unlock()
+		if in {
+			return true
+		}
+	}
+	return false
+}
+
 // ChangedIn returns the changed files of a folder.
 func (c *Cache) ChangedIn(dir string) (all []Local) {
 	for _, it := range c.unsavedItems() {
@@ -499,49 +579,8 @@ func parent(name string) string {
 	return ""
 }
 
-// saw notes which version of a file a program has read.
-func (c *Cache) saw(name string, v Version) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.sawLocked(name, v)
-}
-
-func (c *Cache) sawLocked(name string, v Version) {
-	if len(c.seen) >= seenMax {
-		for k, s := range c.seen {
-			if time.Since(s.at) > time.Hour || len(c.seen) >= seenMax {
-				delete(c.seen, k)
-			}
-		}
-	}
-	c.seen[c.key(name)] = &seen{version: v, at: time.Now()}
-}
-
-// seenOf returns what a program has last seen of a file, or nil. Called with the lock.
-func (c *Cache) seenOf(name string) *seen {
-	s := c.seen[c.key(name)]
-	if s != nil && time.Since(s.at) > seenFor {
-		delete(c.seen, c.key(name))
-		return nil
-	}
-	return s
-}
-
 // Key returns the same for all ways to write a path on the device.
 func (c *Cache) Key(name string) string { return c.key(name) }
-
-// Seen tells whether the cache knows which version of a file programs have seen.
-func (c *Cache) Seen(name string) bool {
-	c.mu.Lock()
-	s, it := c.seenOf(name), c.items[c.key(name)]
-	c.mu.Unlock()
-	if s != nil || it == nil {
-		return s != nil
-	}
-	it.mu.Lock()
-	defer it.mu.Unlock()
-	return it.info.Dirty
-}
 
 // Has tells whether contents of a file are here that may be out of date.
 func (c *Cache) Has(name string) bool {
@@ -585,33 +624,15 @@ func (c *Cache) Standing(name string) Standing {
 	return OnlyHere
 }
 
-// CopyOf returns the conflict copy of a file that a program has been saving to, and what it was then.
-func (c *Cache) CopyOf(name string) (string, *Version) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if s := c.seenOf(name); s != nil {
-		return s.copy, s.copyIs
-	}
-	return "", nil
-}
-
-// Copied says that a program's version of a file was put in a copy.
-func (c *Cache) Copied(name, to string, e *remote.Entry) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if s := c.seen[c.key(name)]; s != nil {
-		s.copy, s.copyIs = to, VersionOf(e)
-	}
-}
-
-// Foreign tells whether now, which is what the device has, is a version that no program on this computer has seen,
-// although one has seen another one. So somebody else changed it.
-func (c *Cache) Foreign(ctx context.Context, name string, now *remote.Entry) bool {
+// Foreign tells whether now, which is what the device has, is somebody else's, and a save of the programs by would
+// replace it without them knowing.
+func (c *Cache) Foreign(ctx context.Context, name string, now *remote.Entry, by ...string) bool {
 	if now == nil {
 		return false
 	}
 	c.mu.Lock()
-	s := c.seenOf(name)
+	s := c.seen[c.key(name)]
+	foreign := s != nil && s.missed(*VersionOf(now), by...) != nil
 	it := c.items[c.key(name)]
 	c.mu.Unlock()
 	if it != nil {
@@ -619,14 +640,14 @@ func (c *Cache) Foreign(ctx context.Context, name string, now *remote.Entry) boo
 		i := it.info.clone()
 		it.mu.Unlock()
 		if i.Dirty {
-			if i.Base.is(now) || slices.ContainsFunc(i.Sent, func(s sent) bool { return s.arrived(now) }) {
+			if !i.Missed && i.Base.is(now) || slices.ContainsFunc(i.Sent, func(s sent) bool { return s.arrived(now) }) {
 				return false
 			}
 			damaged, err := c.damaged(ctx, name, now, i.Sent)
 			return err != nil || !damaged
 		}
 	}
-	return s != nil && !s.version.is(now)
+	return foreign
 }
 
 // Hold stops the saves of a file, and of all in it if it is a folder, until release is called.
@@ -659,72 +680,126 @@ func (c *Cache) Hold(names ...string) (release func()) {
 	}
 }
 
-// Remove forgets a file that was deleted, with its changes.
-func (c *Cache) Remove(name string) {
+// Remove forgets a file that was deleted, with its changes. v is what it was on the device, if that is known.
+func (c *Cache) Remove(name string, v *Version) {
 	c.mu.Lock()
 	it := c.items[c.key(name)]
 	delete(c.items, c.key(name))
-	delete(c.seen, c.key(name))
+	if it != nil && v != nil {
+		it.mu.Lock()
+		if it.info.Dirty { // what the device had may be a save of ours that had no answer yet
+			v = it.known()
+		}
+		it.mu.Unlock()
+	}
+	c.seenRemoved(name, v)
 	c.mu.Unlock()
 	if it != nil {
 		it.retire()
 	}
 }
 
-// Rename gives a file another path, and forgets the one that had it. If the file wasn't on the device yet, onDevice is
-// false, and replaced is what the device has under the new path; nil is nothing.
-func (c *Cache) Rename(from, to string, onDevice bool, replaced *remote.Entry) {
+// Renamed is what a rename did on the device.
+type Renamed struct {
+	// Now is what the file is there after it. Nil: the device didn't have it yet, so it will be saved with the new name.
+	Now *remote.Entry
+	// Replaced is what the device has, or had, under the new name. Nil: nothing.
+	Replaced *remote.Entry
+	By       []string // the programs whose file it is
+	Ours     bool     // Now isn't what somebody else made of the file; Replaced never is
+}
+
+// landed notes what the device has of a file with changes, if it is ours: perhaps a save that had no answer yet.
+func (c *Cache) landed(name string, it *Item, now *remote.Entry) {
+	if it == nil {
+		return
+	}
+	it.mu.Lock()
+	i := it.info.clone()
+	it.mu.Unlock()
+	if i.Dirty && !i.Missed && i.SaveAs == "" {
+		c.seenSaved(name, i.Over, *VersionOf(now), i.By)
+	}
+}
+
+// Rename gives a file another path. The one that had it is forgotten, or, if it has changes that this one isn't based on,
+// saved first.
+func (c *Cache) Rename(from, to string, r Renamed) {
 	c.mu.Lock()
 	it, old := c.items[c.key(from)], c.items[c.key(to)]
 	if old == it {
 		old = nil
 	}
-	var base *Version
-	var sentBefore []sent
-	var saveAs string
-	if !onDevice {
-		base = VersionOf(replaced)
-		if s := c.seenOf(to); s != nil && replaced != nil && !s.version.is(replaced) {
-			base = &s.version
-			if s.copy != "" {
-				base, saveAs = s.copyIs, s.copy
-			}
-		}
+	i := info{Base: VersionOf(r.Replaced), Over: VersionOf(r.Replaced)}
+	detach := false
+	if r.Now == nil {
+		replaced := VersionOf(r.Replaced)
 		if old != nil {
 			old.mu.Lock()
-			if old.info.Dirty { // ours replaces our own changes, so it needs what they needed
-				base, sentBefore, saveAs = old.info.Base, slices.Clone(old.info.Sent), old.info.SaveAs
+			if o := old.info; o.Dirty { // ours replaces our own changes, so it needs what they needed
+				i = info{Base: o.Base, Over: o.Over, Missed: o.Missed, Sent: slices.Clone(o.Sent), SaveAs: o.SaveAs, After: o.After}
+				if replaced = o.Over; o.Missed || o.SaveAs != "" {
+					replaced = nil
+				}
+				detach = true
 			}
 			old.mu.Unlock()
+		}
+		if replaced != nil {
+			if b := c.basisOf(to, *replaced, r.By...); b != nil {
+				i = info{Base: b.version, Over: i.Over, SaveAs: b.saveAs, Missed: true}
+			} else {
+				detach = false
+			}
+		} else {
+			detach = false
 		}
 	}
 	delete(c.items, c.key(to))
 	delete(c.items, c.key(from))
+	if detach {
+		c.items[old.id] = old // no path has this key while it is saved
+	}
 	if it != nil {
 		c.items[c.key(to)] = it
 		it.mu.Lock()
-		if !onDevice && it.info.Dirty {
+		if r.Now == nil && it.info.Dirty {
 			if len(it.info.Sent) > 0 {
 				it.info.Leftover = append(it.info.Leftover, leftover{Name: it.info.target(), Sent: it.info.Sent})
 			}
-			it.info.Base, it.info.Sent, it.info.SaveAs = base, sentBefore, saveAs
+			it.info.Base, it.info.Over, it.info.Missed, it.info.Sent, it.info.SaveAs = i.Base, i.Over, i.Missed, i.Sent, i.SaveAs
+			for _, a := range i.After {
+				it.info.After = append(it.info.After, a)
+				c.withheld[c.key(a.Name)] = withheld{it: it}
+			}
 		}
 		it.info.Name = to
 		it.info.Seq = c.next()
-		if err := it.info.write(it.meta, it.info.Dirty); err != nil {
-			c.log.Error("rename", "err", err)
-		}
+		c.renamed(it)
 		it.mu.Unlock()
 	}
-	if s := c.seen[c.key(from)]; s != nil {
-		delete(c.seen, c.key(from))
-		c.seen[c.key(to)] = s
-	} else if onDevice || it == nil {
-		delete(c.seen, c.key(to))
+	if r.Now != nil {
+		if r.Ours {
+			c.landed(from, it, r.Now)
+		}
+		if r.Replaced != nil {
+			c.landed(to, old, r.Replaced)
+		}
+		c.seenRenamed(from, to, *VersionOf(r.Now), VersionOf(r.Replaced))
 	}
 	c.mu.Unlock()
-	if old != nil {
+	if old != nil && !detach {
 		old.retire()
+	}
+}
+
+func (c *Cache) renamed(it *Item) {
+	write := it.jot
+	if it.info.Dirty {
+		write = it.store
+	}
+	if err := write(); err != nil {
+		c.log.Error("rename", "err", err)
 	}
 }
 
@@ -733,30 +808,36 @@ func (c *Cache) RenameDir(from, to string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prefix := c.key(from) + "/"
+	in := func(name string) bool { return strings.HasPrefix(c.key(name), prefix) }
 	for k, it := range c.items {
-		if !strings.HasPrefix(k, prefix) {
-			continue
-		}
 		it.mu.Lock()
-		name := to + it.info.Name[len(from):]
-		it.info.Name = name
-		if it.info.SaveAs != "" {
-			it.info.SaveAs = to + it.info.SaveAs[len(from):]
+		moved := false
+		for n := range it.info.After {
+			if a := &it.info.After[n]; in(a.Name) {
+				delete(c.withheld, c.key(a.Name))
+				a.Name = to + a.Name[len(from):]
+				c.withheld[c.key(a.Name)] = withheld{it: it}
+				moved = true
+			}
 		}
-		it.info.Seq = c.next()
-		if err := it.info.write(it.meta, it.info.Dirty); err != nil {
-			c.log.Error("rename", "err", err)
+		if in(it.info.Name) {
+			moved = true
+			it.info.Name = to + it.info.Name[len(from):]
+			if it.info.SaveAs != "" {
+				it.info.SaveAs = to + it.info.SaveAs[len(from):]
+			}
+			it.info.Seq = c.next()
+			if k != it.id {
+				delete(c.items, k)
+				c.items[c.key(it.info.Name)] = it
+			}
+		}
+		if moved {
+			c.renamed(it)
 		}
 		it.mu.Unlock()
-		delete(c.items, k)
-		c.items[c.key(name)] = it
 	}
-	for k, s := range c.seen {
-		if strings.HasPrefix(k, prefix) {
-			delete(c.seen, k)
-			c.seen[c.key(to)+k[len(prefix)-1:]] = s
-		}
-	}
+	c.seenRenamedDir(from, to)
 }
 
 // SetTime sets the modification time of a changed file, which is saved with it. It is false if there is none.
@@ -769,14 +850,7 @@ func (c *Cache) SetTime(name string, t int64) bool {
 	}
 	it.mu.Lock()
 	defer it.mu.Unlock()
-	if it.gone || !it.info.Dirty {
-		return false
-	}
-	it.info.ModTime = t - t%int64(c.o.TimeStep)
-	if err := it.info.write(it.meta, false); err != nil {
-		c.log.Error("time", "err", err)
-	}
-	return true
+	return !it.gone && it.setTime(t)
 }
 
 // Sync returns when the changes of a file are safe on this computer, and has them saved soon.
@@ -790,28 +864,6 @@ func (c *Cache) Sync(name string) error {
 	return (&Handle{it: it}).Sync()
 }
 
-// Same says that e is the same contents as was, after its time was set.
-func (c *Cache) Same(name string, was, e *remote.Entry) {
-	c.mu.Lock()
-	it := c.items[c.key(name)]
-	if s := c.seen[c.key(name)]; s != nil && s.version.is(was) {
-		s.version = *VersionOf(e)
-	}
-	c.mu.Unlock()
-	if it == nil {
-		return
-	}
-	it.mu.Lock()
-	defer it.mu.Unlock()
-	if it.info.From.is(was) {
-		it.info.From, it.info.ModTime = VersionOf(e), e.MTime
-	}
-	if it.info.Dirty && it.info.Base.is(was) {
-		it.info.Base = VersionOf(e)
-	}
-	_ = it.info.write(it.meta, it.info.Dirty)
-}
-
 // keepTidy throws away what is old or too much, and saves files that stay open.
 func (c *Cache) keepTidy() {
 	t := time.NewTicker(min(10*time.Second, c.o.IdleAfter))
@@ -819,6 +871,7 @@ func (c *Cache) keepTidy() {
 	for round := 0; ; round++ {
 		if round%6 == 0 {
 			c.tidy(false)
+			c.tidyNotes()
 		}
 		select {
 		case <-t.C:
@@ -836,6 +889,34 @@ func (c *Cache) keepTidy() {
 			it.mu.Unlock()
 		}
 	}
+}
+
+// tidyNotes sees to it that what is known about versions is on the disk.
+func (c *Cache) tidyNotes() {
+	c.mu.Lock()
+	for k, w := range c.withheld {
+		if !w.over.IsZero() && time.Since(w.over) > 10*time.Minute {
+			delete(c.withheld, k)
+		}
+	}
+	c.mu.Unlock()
+	if err := c.writeSeen(true); err != nil {
+		c.log.Error("notes about what was read", "err", err)
+	}
+}
+
+// diskFree returns how much is free on the disk of a folder. Tests change it.
+var diskFree = func(dir string) int64 {
+	u, err := diskusage.New(dir)
+	if err != nil {
+		return 1 << 62
+	}
+	return int64(min(u.Available, 1<<62)) //nolint:gosec // G115: cut
+}
+
+// room tells whether something fits on the disk beside a reserve.
+func (c *Cache) room(need, reserve int64) bool {
+	return reserve <= 0 || diskFree(c.dir)-need >= reserve
 }
 
 // tidy frees space. hard is for a full disk: then nothing is kept that can be had again.
@@ -861,10 +942,7 @@ func (c *Cache) tidy(hard bool) (freed bool) {
 	}
 	c.used.Store(sum)
 	slices.SortFunc(all, func(a, b clean) int { return a.used.Compare(b.used) })
-	free := int64(1 << 62)
-	if u, err := diskusage.New(c.dir); err == nil {
-		free = int64(min(u.Available, 1<<62)) //nolint:gosec // G115: cut
-	}
+	free := diskFree(c.dir)
 	for _, x := range all {
 		old := c.o.MaxAge > 0 && time.Since(x.used) > c.o.MaxAge
 		if !hard && !old && (c.o.MaxSize <= 0 || sum <= c.o.MaxSize) && free >= c.o.MinFree {

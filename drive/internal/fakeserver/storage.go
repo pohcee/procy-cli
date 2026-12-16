@@ -231,6 +231,9 @@ func (s *Storage) small(r *Request) (*Entry, error) {
 		if n == nil {
 			return nil, fail("not_found")
 		}
+		if err := s.met(r.Path, r.Expect); err != nil {
+			return nil, err
+		}
 		n.mtime = s.round(r.MTime)
 	case "mkdir":
 		if s.files[s.key(r.Path)] != nil {

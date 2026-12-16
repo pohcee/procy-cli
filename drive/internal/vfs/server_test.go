@@ -367,7 +367,7 @@ func TestServerSpeed(t *testing.T) {
 	p.write("big", string(big))
 	p.flush(2 * time.Minute)
 	t.Logf("64 MiB saved in %.1f s", time.Since(begin).Seconds())
-	p.v.Cache().Remove("big")
+	p.v.Cache().Remove("big", nil)
 	begin = time.Now()
 	h, err := p.v.Lookup(p.ctx(), "big")
 	p.must(err)

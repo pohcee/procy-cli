@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -59,6 +60,19 @@ func (e Expect) MarshalJSON() ([]byte, error) {
 
 // Expected returns what a request expects if the file is to be as e.
 func (e *Entry) Expected() *Expect { return &Expect{Size: e.Size, MTime: e.MTime} }
+
+// SameTime tells whether a storage made got of the time that was sent. Many only keep seconds, FAT every second one.
+func SameTime(sent, got int64) bool {
+	if sent == got {
+		return true
+	}
+	for _, step := range []time.Duration{100, time.Microsecond, time.Millisecond, time.Second, 2 * time.Second} {
+		if sent-sent%int64(step) == got {
+			return true
+		}
+	}
+	return false
+}
 
 type request struct {
 	Op      string  `json:"op"`

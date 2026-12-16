@@ -11,11 +11,17 @@ import (
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
 
+	"github.com/pohcee/procy-cli/drive/internal/program"
 	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
 // attrValid is how long Linux may believe what it was told about a file
 const attrValid = time.Second
+
+// by tells the vfs which program asks
+func by(ctx context.Context, h *fuse.Header) context.Context {
+	return vfs.As(ctx, program.ID(int(h.Pid)))
+}
 
 // Dir represents a directory entry
 type Dir struct {
@@ -54,7 +60,7 @@ var _ fusefs.NodeSetattrer = (*Dir)(nil)
 
 // Setattr handles attribute changes from FUSE. Currently supports ModTime only.
 func (d *Dir) Setattr(ctx context.Context, req *fuse.SetattrRequest, resp *fuse.SetattrResponse) error {
-	err := d.fsys.setTime(ctx, d.n, req)
+	err := d.fsys.setTime(by(ctx, &req.Header), d.n, req)
 	d.fsys.attr(d.n, &resp.Attr)
 	return translateError(err)
 }
@@ -116,7 +122,7 @@ var _ fusefs.NodeCreater = (*Dir)(nil)
 func (d *Dir) Create(ctx context.Context, req *fuse.CreateRequest, resp *fuse.CreateResponse) (fusefs.Node, fusefs.Handle, error) {
 	m := mode(req.Flags)
 	m.New = req.Flags&fuse.OpenExclusive != 0
-	h, err := d.n.Create(ctx, req.Name, m)
+	h, err := d.n.Create(by(ctx, &req.Header), req.Name, m)
 	if err != nil {
 		return nil, nil, translateError(err)
 	}
@@ -153,7 +159,7 @@ func (d *Dir) Rename(ctx context.Context, req *fuse.RenameRequest, newDir fusefs
 	if !ok {
 		return syscall.EINVAL
 	}
-	if err := d.n.Rename(ctx, req.OldName, destDir.n, req.NewName, true); err != nil {
+	if err := d.n.Rename(by(ctx, &req.Header), req.OldName, destDir.n, req.NewName, true); err != nil {
 		return translateError(err)
 	}
 

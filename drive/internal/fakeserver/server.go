@@ -535,24 +535,24 @@ func (c *Conn) put(id uint32, a *call, r *Request) (any, error) {
 	if err := st.met(r.Path, r.Expect); err != nil {
 		return nil, err
 	}
+	old := st.files[st.key(r.Path)]
 	st.mu.Unlock()
-	locked := false
-	defer func() {
-		if !locked {
-			st.mu.Lock()
-		}
-	}()
 	allowed := c.s.Limits.WriteStart
 	var data []byte
-	whole := false
+	whole, locked := false, false
 	if c.s.InPlace {
 		defer func() {
-			if n := st.files[st.key(r.Path)]; !whole && len(data) > 0 && n != nil {
+			if n := st.files[st.key(r.Path)]; !whole && len(data) > 0 && n != nil && n == old {
 				st.clock += int64(time.Second)
 				n.data, n.mtime = append(data, make([]byte, r.Size+1-int64(len(data)))...), st.clock
 			}
 		}()
 	}
+	defer func() {
+		if !locked {
+			st.mu.Lock()
+		}
+	}()
 	for {
 		var b []byte
 		var ok bool

@@ -47,19 +47,6 @@ func (v *Version) is(e *remote.Entry) bool {
 	return v.Size == e.Size && v.MTime == e.MTime
 }
 
-// sameTime tells whether a storage made got of the time that was sent. Many only keep seconds, FAT every second one.
-func sameTime(sent, got int64) bool {
-	if sent == got {
-		return true
-	}
-	for _, step := range []time.Duration{100, time.Microsecond, time.Millisecond, time.Second, 2 * time.Second} {
-		if sent-sent%int64(step) == got {
-			return true
-		}
-	}
-	return false
-}
-
 // sent is a save that got no answer. Contents tells which of our changes it had.
 type sent struct {
 	Version
@@ -90,15 +77,31 @@ type info struct {
 	Base *Version `json:"base,omitempty"`
 	// Sent are the saves that got no answer. One of them may be what is on the device now.
 	Sent []sent `json:"sent,omitempty"`
-	// Contents gets another number with each change.
+	// Contents gets another number with each change. No other file has the same, as Sent may be of one that this replaced.
 	Contents int64 `json:"contents,omitempty"`
 	// SaveAs is the name of the conflict copy that this is saved as.
 	SaveAs string `json:"save_as,omitempty"`
 	// NewCopy: nobody was told of that copy yet.
 	NewCopy bool `json:"new_copy,omitempty"`
 	// Recovered: found with Open after a crash. It never replaces what is on the device.
-	Recovered bool       `json:"recovered,omitempty"`
-	Leftover  []leftover `json:"leftover,omitempty"`
+	Recovered bool `json:"recovered,omitempty"`
+	// Half: so it was, but it is saved under its own name, as the device had nothing there.
+	Half     bool       `json:"half,omitempty"`
+	Leftover []leftover `json:"leftover,omitempty"`
+	// Over is the version that the programs which changed the file have seen. Nil: there was none.
+	Over *Version `json:"over,omitempty"`
+	// Missed: they have seen an older one only, so the file can't replace what is on the device.
+	Missed bool `json:"missed,omitempty"`
+	// By is the program that changed the file last.
+	By string `json:"by,omitempty"`
+	// After are files that programs deleted, and that the device keeps until this one is saved: else it would have nothing
+	// for a while when a program first moves the old file away, and then writes the new one.
+	After []after `json:"after,omitempty"`
+}
+
+type after struct {
+	Name string `json:"name"`
+	Version
 }
 
 // target is the name under which the file is saved.
@@ -112,6 +115,9 @@ func (i *info) target() string {
 const (
 	dataSuffix = ".data"
 	infoSuffix = ".json"
+	// cleanSuffix marks contents that the device has too. The mark is made before the first of them are written, and goes
+	// before a program changes any. So what has none after a crash may be somebody's work, whatever the notes say.
+	cleanSuffix = ".clean"
 )
 
 // files names the files of an item. They are numbered: the names on the device may be too long for this computer, differ
@@ -120,7 +126,7 @@ func (c *Cache) files(id string) (data, meta string) {
 	return filepath.Join(c.dir, id+dataSuffix), filepath.Join(c.dir, id+infoSuffix)
 }
 
-// write saves the info so that there is always a whole one, also after a power cut if sync is set.
+// write saves the info so that there is always a whole one. With sync, and after a syncDir, also after a power cut.
 func (i *info) write(path string, sync bool) error {
 	b, err := json.Marshal(i)
 	if err != nil {
@@ -136,7 +142,7 @@ func (i *info) write(path string, sync bool) error {
 		err = f.Sync()
 	}
 	if err = errors.Join(err, f.Close()); err == nil {
-		err = patiently(func() error { return os.Rename(tmp, path) })
+		err = patiently(func() error { return replaceFile(tmp, path, sync) })
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -193,5 +199,6 @@ func (i *info) clone() *info {
 	c.Parts = slices.Clone(i.Parts)
 	c.Sent = slices.Clone(i.Sent)
 	c.Leftover = slices.Clone(i.Leftover)
+	c.After = slices.Clone(i.After)
 	return &c
 }
