@@ -576,3 +576,44 @@ func TestUnsaved(t *testing.T) {
 		}
 	}
 }
+
+// The server ends a drive that sends many small frames, also if it gives the credit in small pieces itself.
+func TestDataFramesAreLarge(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Limits.CreditStep = 1000
+	c := start(t, s, nil)
+	reach(t, c, Connected)
+	data := bytes.Repeat([]byte("x"), 8<<20+5)
+	if _, err := c.Put(t.Context(), "f", int64(len(data)), 1, nil, bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.Frames.Load(); n != 33 {
+		t.Fatal(n)
+	}
+}
+
+// A drive that has dropped keeps its place on the server for half a minute, so being refused for that passes.
+func TestNoPlaceForADrive(t *testing.T) {
+	for _, code := range []string{"too_many_sessions", "server_busy"} {
+		if d, stop := (&Client{t: &defaultTimes}).pause(3, judge(code, "")); stop || d > 10*time.Second {
+			t.Error(code, d, stop)
+		}
+		s := fakeserver.New(t)
+		var tries atomic.Int64
+		s.SignIn = func(c *fakeserver.Conn, _ fakeserver.Open) error {
+			if n := tries.Add(1); n > 1 && n < 6 {
+				_ = c.JSON(map[string]string{"type": "error", "code": code, "message": "full"})
+				return errors.New("full")
+			}
+			return nil
+		}
+		c := start(t, s, nil)
+		reach(t, c, Connected)
+		s.Cut()
+		for limit := time.Now().Add(10 * time.Second); s.Opened.Load() < 2; time.Sleep(time.Millisecond) {
+			if time.Now().After(limit) {
+				t.Fatal("not connected again")
+			}
+		}
+	}
+}

@@ -49,6 +49,7 @@ var (
 	mountFS     = mount
 	notifyUser  = notify
 	noticePause = 15 * time.Second
+	fullFor     = 45 * time.Second
 )
 
 type mounted struct {
@@ -158,7 +159,7 @@ func (m *mounted) run(ctx context.Context) error {
 	defer func() { stopClient(); <-over }()
 	go m.watchSignIn(clientCtx)
 
-	info, err := m.firstConnection(ctx)
+	info, err := m.firstConnection(ctx, first)
 	if err != nil {
 		return err
 	}
@@ -174,14 +175,21 @@ func (m *mounted) header(ctx context.Context) (http.Header, error) {
 }
 
 // firstConnection waits until the drive can be mounted.
-func (m *mounted) firstConnection(ctx context.Context) (*remote.Info, error) {
+func (m *mounted) firstConnection(ctx context.Context, asker remote.Asker) (*remote.Info, error) {
+	begin, told := time.Now(), false
 	for {
 		s, changed := m.client.State()
 		if s.Phase == remote.Connected {
 			return &s.Info, nil
 		}
 		var refused *remote.ConnectError
-		if m.o.Attended && (s.Phase == remote.Waiting || s.Phase == remote.Stopped) && s.Err != nil {
+		full := errors.As(s.Err, &refused) && (refused.Code == "too_many_sessions" || refused.Code == "server_busy")
+		if full && !told && asker != nil {
+			told = true
+			asker.Tell("There is no free place for a drive now. Trying again for a moment…")
+		}
+		// A drive that has just ended keeps its place on the server for half a minute.
+		if m.o.Attended && (!full || time.Since(begin) > fullFor) && (s.Phase == remote.Waiting || s.Phase == remote.Stopped) && s.Err != nil {
 			if errors.As(s.Err, &refused) && refused.Code == remote.CodeUnauthorized && m.spec.Auth.Refused() {
 				m.client.Retry(nil) // with a new token
 			} else {

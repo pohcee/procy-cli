@@ -653,8 +653,9 @@ func (a *call) room(ctx context.Context, want int64) (int64, error) {
 			a.mu.Unlock()
 			return 0, nil
 		}
-		// Tiny frames would only cost time, so wait for a whole one or the rest.
-		if n := min(want, a.credit); n == want || n >= min(16<<10, a.c.info.WriteStart) {
+		// The server ends a drive that has too many small frames waiting, so this waits for a whole one, or the rest. All
+		// credit comes back in the end, which is at least what there was at the start.
+		if n := min(want, a.credit); n == want || n >= a.c.info.WriteStart {
 			a.credit -= n
 			a.mu.Unlock()
 			return n, nil

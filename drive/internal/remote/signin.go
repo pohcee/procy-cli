@@ -175,7 +175,7 @@ func (e *ExitError) Error() string {
 	case "disconnected":
 		return "The drive was disconnected on the server."
 	case "access_lost":
-		return "You no longer have access to this device."
+		return "You no longer have access to this device, or its saved sign-in was changed. Map the drive again."
 	case "device_offline":
 		return "The device went offline."
 	case "server_stopping":
@@ -191,7 +191,7 @@ func judge(code, message string) *ConnectError {
 	case "sign_in_failed", "credential_not_found", "credential_wrong_address", "host_key_rejected", "insecure_server",
 		"bad_request", CodeSignIn:
 		e.Stop = true
-	case "target_not_allowed", "share_not_found", "path_not_found", "too_many_sessions", "drives_unavailable", AskVaultLocked:
+	case "target_not_allowed", "share_not_found", "path_not_found", "drives_unavailable", AskVaultLocked:
 		e.Slow = true
 	}
 	return e

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -323,4 +324,31 @@ func TestManyNotices(t *testing.T) {
 	require.Contains(t, told[1], "There is more to know about the files of P: (")
 	require.Less(t, len(told), 10)
 	require.Len(t, readNotices(m.dir), maxNotices)
+}
+
+func TestNoPlaceForADriveYet(t *testing.T) {
+	b := setup(t)
+	var tries atomic.Int64
+	b.s.SignIn = func(c *fakeserver.Conn, _ fakeserver.Open) error {
+		if tries.Add(1) < 4 {
+			_ = c.JSON(map[string]string{"type": "error", "code": "too_many_sessions", "message": "You have too many open drives."})
+			return errors.New("full")
+		}
+		return nil
+	}
+	b.run(true)
+	p := &person{}
+	require.NoError(t, Attach(t.Context(), b.key, p))
+	require.Len(t, p.told, 1)
+
+	fullFor = 0
+	t.Cleanup(func() { fullFor = 45 * time.Second })
+	b = setup(t)
+	b.s.SignIn = func(c *fakeserver.Conn, _ fakeserver.Open) error {
+		_ = c.JSON(map[string]string{"type": "error", "code": "too_many_sessions", "message": "You have too many open drives."})
+		return errors.New("full")
+	}
+	over := b.run(true)
+	require.ErrorContains(t, Attach(t.Context(), b.key, &person{}), "too many open drives")
+	require.Error(t, <-over)
 }
