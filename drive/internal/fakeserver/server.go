@@ -71,6 +71,7 @@ type Open struct {
 type Limits struct {
 	ReadWindow, WriteStart, MaxData int64
 	MaxRequests                     int
+	CreditStep                      int64 // gives the credit of a put in pieces of this size; 0: at once
 }
 
 // Server is the fake one.
@@ -81,7 +82,9 @@ type Server struct {
 	Mux     *http.ServeMux
 	ReadOnly,
 	NotEncrypted bool
-	Delay time.Duration // of each frame, each way: half a round trip
+	// InPlace rewrites files that are there as some devices need it: a save that breaks off leaves them damaged.
+	InPlace bool
+	Delay   time.Duration // of each frame, each way: half a round trip
 
 	// Auth is asked before a connection is accepted. A status other than 0 refuses it.
 	Auth func(*http.Request) int
@@ -96,6 +99,7 @@ type Server struct {
 	state    string
 	down     bool
 
+	Frames atomic.Int64 // data frames of puts
 	Opened atomic.Int64 // how many connections got to ready
 	Active atomic.Int64 // requests under way
 	Most   atomic.Int64 // of them at once
@@ -540,6 +544,15 @@ func (c *Conn) put(id uint32, a *call, r *Request) (any, error) {
 	}()
 	allowed := c.s.Limits.WriteStart
 	var data []byte
+	whole := false
+	if c.s.InPlace {
+		defer func() {
+			if n := st.files[st.key(r.Path)]; !whole && len(data) > 0 && n != nil {
+				st.clock += int64(time.Second)
+				n.data, n.mtime = append(data, make([]byte, r.Size+1-int64(len(data)))...), st.clock
+			}
+		}()
+	}
 	for {
 		var b []byte
 		var ok bool
@@ -554,16 +567,23 @@ func (c *Conn) put(id uint32, a *call, r *Request) (any, error) {
 		if allowed -= int64(len(b)); allowed < 0 {
 			return nil, ErrCut
 		}
+		c.s.Frames.Add(1)
 		data = append(data, b...)
 		if err := c.s.at(Data, r, int64(len(data))); err != nil {
 			return nil, err
 		}
 		allowed += int64(len(b))
-		credit := Frame(4, id, binary.BigEndian.AppendUint32(nil, uint32(len(b)))) //nolint:gosec // G115: small
-		if c.s.Delay == 0 {
-			_ = c.Binary(credit)
-		} else {
-			time.AfterFunc(2*c.s.Delay, func() { _ = c.Binary(credit) })
+		step := c.s.Limits.CreditStep
+		if step == 0 {
+			step = int64(len(b))
+		}
+		for left := int64(len(b)); left > 0; left -= step {
+			credit := Frame(4, id, binary.BigEndian.AppendUint32(nil, uint32(min(step, left)))) //nolint:gosec // G115: small
+			if c.s.Delay == 0 {
+				_ = c.Binary(credit)
+			} else {
+				time.AfterFunc(2*c.s.Delay, func() { _ = c.Binary(credit) })
+			}
 		}
 	}
 	if int64(len(data)) != r.Size {
@@ -575,6 +595,7 @@ func (c *Conn) put(id uint32, a *call, r *Request) (any, error) {
 	st.mu.Lock()
 	locked = true
 	e, err := st.commit(r, data)
+	whole = true
 	if err != nil {
 		return nil, err
 	}

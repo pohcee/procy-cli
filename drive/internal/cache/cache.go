@@ -606,7 +606,7 @@ func (c *Cache) Copied(name, to string, e *remote.Entry) {
 
 // Foreign tells whether now, which is what the device has, is a version that no program on this computer has seen,
 // although one has seen another one. So somebody else changed it.
-func (c *Cache) Foreign(name string, now *remote.Entry) bool {
+func (c *Cache) Foreign(ctx context.Context, name string, now *remote.Entry) bool {
 	if now == nil {
 		return false
 	}
@@ -616,9 +616,14 @@ func (c *Cache) Foreign(name string, now *remote.Entry) bool {
 	c.mu.Unlock()
 	if it != nil {
 		it.mu.Lock()
-		defer it.mu.Unlock()
-		if it.info.Dirty {
-			return !it.info.Base.is(now) && !slices.ContainsFunc(it.info.Sent, func(s sent) bool { return sameTime(s.MTime, now.MTime) })
+		i := it.info.clone()
+		it.mu.Unlock()
+		if i.Dirty {
+			if i.Base.is(now) || slices.ContainsFunc(i.Sent, func(s sent) bool { return s.arrived(now) }) {
+				return false
+			}
+			damaged, err := c.damaged(ctx, name, now, i.Sent)
+			return err != nil || !damaged
 		}
 	}
 	return s != nil && !s.version.is(now)

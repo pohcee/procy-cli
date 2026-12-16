@@ -177,9 +177,17 @@ func (it *Item) send(ctx context.Context) error {
 	if fd == nil {
 		return errors.New("the file in the cache can't be read")
 	}
-	ask, waited, madeDirs := len(i.Sent) > 0, 0, false
+	ask, asked, waited, madeDirs := len(i.Sent) > 0, false, 0, false
 	for range maxRounds {
 		if ask {
+			if asked { // the server may still be busy with a save that was cut off
+				select {
+				case <-time.After(it.c.o.Patience):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			asked = true
 			now, err := it.c.r.Stat(ctx, i.target())
 			if err != nil && remote.Code(err) != remote.CodeNotFound {
 				return err
@@ -193,12 +201,7 @@ func (it *Item) send(ctx context.Context) error {
 			}
 			if next == nil { // what is there may be our own file, that the server is still giving up
 				waited++
-				select {
-				case <-time.After(it.c.o.Patience):
-					continue
-				case <-ctx.Done():
-					return ctx.Err()
-				}
+				continue
 			}
 			i, ask = next, false
 		}
@@ -206,8 +209,12 @@ func (it *Item) send(ctx context.Context) error {
 		for i.ambiguous(mtime) {
 			mtime += int64(2 * time.Second)
 		}
+		added := false
 		if i, err = it.note(func(n *info) {
-			n.Sent = append(n.Sent, sent{Version{i.Size, mtime}, n.Contents})
+			s := sent{Version{i.Size, mtime}, i.Contents}
+			if added = !slices.Contains(n.Sent, s); added {
+				n.Sent = append(n.Sent, s)
+			}
 		}); err != nil {
 			return err
 		}
@@ -235,7 +242,7 @@ func (it *Item) send(ctx context.Context) error {
 		// taken for ours.
 		var noteErr error
 		if i, noteErr = it.note(func(n *info) {
-			if len(n.Sent) > 0 {
+			if added && len(n.Sent) > 0 {
 				n.Sent = n.Sent[:len(n.Sent)-1]
 			}
 		}); noteErr != nil {
@@ -271,24 +278,34 @@ func (i *info) ambiguous(mtime int64) bool {
 // judge finds out what the file on the device is after a save that went wrong. It returns the notes for the next try, or
 // nil if it is too early to tell.
 func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited int) (_ *info, done bool, err error) {
+	// What was sent stays in the notes: the server may finish a save after the connection is gone.
 	again := func(base *Version) (*info, bool, error) {
-		i, err := it.note(func(n *info) { n.Base, n.Sent = base, nil })
+		i, err := it.note(func(n *info) { n.Base = base })
 		return i, false, err
 	}
 	if now == nil {
 		return again(nil)
 	}
-	for _, s := range slices.Backward(i.Sent) {
-		if now.Dir || !sameTime(s.MTime, now.MTime) {
-			continue
+	if !now.Dir {
+		for _, s := range slices.Backward(i.Sent) {
+			if !s.arrived(now) {
+				continue
+			}
+			if s.Contents == i.Contents {
+				return nil, true, it.saved(ctx, i, now)
+			}
+			return again(VersionOf(now)) // an older save of ours
 		}
-		if s.Size == now.Size && s.Contents == i.Contents {
-			return nil, true, it.saved(ctx, i, now)
+		if i.Base.is(now) {
+			return again(i.Base)
 		}
-		return again(VersionOf(now)) // an older save of ours, or one that broke off
-	}
-	if i.Base.is(now) && !now.Dir {
-		return again(i.Base)
+		damaged, err := it.c.damaged(ctx, i.target(), now, i.Sent)
+		switch {
+		case err != nil && remote.Code(err) != remote.CodeChanged && remote.Code(err) != remote.CodeNotFound:
+			return nil, false, err
+		case damaged:
+			return again(VersionOf(now))
+		}
 	}
 	if len(i.Sent) > 0 && waited < 2 {
 		return nil, false, nil
@@ -303,6 +320,25 @@ func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited in
 	}
 	next, err := it.note(func(n *info) { n.SaveAs, n.NewCopy, n.Base, n.Sent = copyName, true, nil, nil })
 	return next, false, err
+}
+
+// arrived tells whether what the device has is the file that was sent.
+func (s *sent) arrived(now *remote.Entry) bool {
+	return !now.Dir && s.Size == now.Size && sameTime(s.MTime, now.MTime)
+}
+
+// damaged tells whether a save of ours that broke off left a file as it is now. The server gives a file that it rewrites
+// in place one byte more than was announced, a zero, until everything is there. Its time can be any.
+func (c *Cache) damaged(ctx context.Context, name string, now *remote.Entry, all []sent) (bool, error) {
+	if now.Dir || !slices.ContainsFunc(all, func(s sent) bool { return now.Size == s.Size+1 }) {
+		return false, nil
+	}
+	var last []byte
+	_, err := c.r.Read(ctx, name, now.Size-1, 1, VersionOf(now).expect(), func(b []byte) error {
+		last = append(last, b...)
+		return nil
+	})
+	return err == nil && len(last) == 1 && last[0] == 0, err
 }
 
 // recovered finds a name for a file that was perhaps only half written.
@@ -331,7 +367,13 @@ func (it *Item) clean(ctx context.Context, i *info) (*info, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !now.Dir && slices.ContainsFunc(l.Sent, func(s sent) bool { return sameTime(s.MTime, now.MTime) }) {
+		ours := slices.ContainsFunc(l.Sent, func(s sent) bool { return s.arrived(now) })
+		if !ours {
+			if ours, err = it.c.damaged(ctx, l.Name, now, l.Sent); err != nil {
+				return nil, err
+			}
+		}
+		if ours {
 			if err := it.c.r.Remove(ctx, l.Name, false); err != nil && remote.Code(err) != remote.CodeNotFound {
 				return nil, err
 			}

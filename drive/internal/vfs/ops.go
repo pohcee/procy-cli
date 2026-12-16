@@ -356,7 +356,7 @@ func (v *VFS) keepOther(ctx context.Context, k *Node, path string) (kept bool, _
 	if err != nil {
 		return false, err
 	}
-	if !v.c.Foreign(path, now) {
+	if !v.c.Foreign(ctx, path, now) {
 		return false, nil // the program opened it there, so it knows it
 	}
 	to, err := v.c.FreeName(ctx, name, "other version")
@@ -486,7 +486,7 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 		if err != nil {
 			return err
 		}
-		if v.c.Foreign(from, now) {
+		if v.c.Foreign(ctx, from, now) {
 			guard = from
 		}
 	}
@@ -498,7 +498,7 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 			if err != nil && !notFound(err) {
 				return err
 			}
-			if err == nil && v.c.Foreign(dest, now) {
+			if err == nil && v.c.Foreign(ctx, dest, now) {
 				return v.renameBeside(ctx, k, from, dest)
 			}
 		}

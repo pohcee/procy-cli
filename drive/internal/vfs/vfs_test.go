@@ -334,34 +334,39 @@ func TestWaysToSaveAfterAChange(t *testing.T) {
 }
 
 func TestWaysToSaveWithBreaks(t *testing.T) {
-	for way, save := range ways {
-		t.Run(way, func(t *testing.T) {
-			t.Parallel()
-			s := fakeserver.New(t)
-			s.Storage.Write("doc.txt", "0")
-			p := newComputer(t, s, "pc", nil)
-			p.read("doc.txt")
-			var mu sync.Mutex
-			s.Hook(func(fakeserver.Point, *fakeserver.Request, int64) error {
-				mu.Lock()
-				defer mu.Unlock()
-				if rand.N(25) == 0 { //nolint:gosec // G404: a test
-					return fakeserver.ErrCut
-				}
-				return nil
-			})
-			for i := range 8 {
-				save(p, "doc.txt", fmt.Sprint("version ", i))
-				if i%3 == 0 {
-					time.Sleep(30 * time.Millisecond)
-				}
-			}
-			p.settle()
-			p.device(map[string]string{"doc.txt": "version 7"})
-			if n := p.told(); len(n) != 0 {
-				t.Fatal(n)
-			}
-		})
+	for _, inPlace := range []bool{false, true} {
+		for way, save := range ways {
+			t.Run(fmt.Sprint(way, inPlace), func(t *testing.T) { waysWithBreaks(t, save, inPlace) })
+		}
+	}
+}
+
+func waysWithBreaks(t *testing.T, save func(p *computer, name, data string), inPlace bool) {
+	t.Parallel()
+	s := fakeserver.New(t)
+	s.InPlace = inPlace
+	s.Storage.Write("doc.txt", "0")
+	p := newComputer(t, s, "pc", nil)
+	p.read("doc.txt")
+	var mu sync.Mutex
+	s.Hook(func(fakeserver.Point, *fakeserver.Request, int64) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if rand.N(25) == 0 { //nolint:gosec // G404: a test
+			return fakeserver.ErrCut
+		}
+		return nil
+	})
+	for i := range 8 {
+		save(p, "doc.txt", fmt.Sprint("version ", i))
+		if i%3 == 0 {
+			time.Sleep(30 * time.Millisecond)
+		}
+	}
+	p.settle()
+	p.device(map[string]string{"doc.txt": "version 7"})
+	if n := p.told(); len(n) != 0 {
+		t.Fatal(n)
 	}
 }
 

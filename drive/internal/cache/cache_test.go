@@ -317,10 +317,12 @@ func TestSaveBreaksOff(t *testing.T) {
 	for _, step := range []time.Duration{time.Second, 100} { // as times come back over SFTP and SMB
 		for _, p := range []fakeserver.Point{fakeserver.Asked, fakeserver.Data, fakeserver.Received, fakeserver.Done} {
 			for _, broken := range []error{fakeserver.ErrCut, fakeserver.ErrSilent} {
-				for _, size := range []int{10, 3 << 20} {
+				for _, size := range []int{10, 3 << 20, -10, -3 << 20} {
 					t.Run(fmt.Sprint(step, p, broken, size), func(t *testing.T) {
 						t.Parallel()
 						w := newWorld(t, nil)
+						w.s.InPlace = size < 0
+						size := max(size, -size)
 						w.s.Storage.Precision = step
 						w.s.Storage.Write("f", "old")
 						w.read("f")
@@ -352,30 +354,78 @@ func TestSameTime(t *testing.T) {
 	}
 }
 
-// A file that is rewritten in place on the device is damaged when the connection breaks, with the time that we sent.
+// A file that is rewritten in place has one byte more than was announced, a zero, until everything is there. If the
+// connection breaks before, that tells whose it is. Its time tells nothing.
 func TestDamagedByUs(t *testing.T) {
-	for _, step := range []time.Duration{time.Second, 100} {
-		t.Run(step.String(), func(t *testing.T) { damagedByUs(t, step) })
+	const ours = "half of it isn't enough"
+	damaged := ours[:9] + strings.Repeat("\x00", len(ours)-9) + "\x00"
+	now := func(*fakeserver.Request) int64 { return time.Now().UnixNano() }
+	sent := func(r *fakeserver.Request) int64 { return r.MTime }
+	both := func(theirs string) map[string]string { return map[string]string{"f": theirs, "f (conflict": ours} }
+	saved := map[string]string{"f": ours}
+	for _, c := range []struct {
+		name, left string
+		mtime      func(*fakeserver.Request) int64
+		want       map[string]string
+	}{
+		{"damaged, with another time", damaged, now, saved},
+		{"damaged, with a time long ago", damaged, func(*fakeserver.Request) int64 { return 1 }, saved},
+		{"damaged, with the time that was sent", damaged, sent, saved},
+		{"saved", ours, sent, saved},
+		{"saved, with whole seconds", ours, func(r *fakeserver.Request) int64 { return r.MTime - r.MTime%1e9 }, saved},
+		{"saved, with 100 ns", ours, func(r *fakeserver.Request) int64 { return r.MTime - r.MTime%100 }, saved},
+		{"of somebody else, one byte more", ours + "!", sent, both(ours + "!")},
+		{"of somebody else, two zeros more", ours + "\x00\x00", sent, both(ours + "\x00\x00")},
+		{"of somebody else, another size with the time that was sent", "ha", sent, both("ha")},
+		{"of somebody else, our size with another time", strings.ToUpper(ours), func(*fakeserver.Request) int64 { return 1 }, both(strings.ToUpper(ours))},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(t, nil)
+			w.s.Storage.Write("f", "old")
+			w.read("f")
+			w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+				if p == fakeserver.Received && r.Op == "put" {
+					w.s.Hook(nil)
+					w.s.Storage.WriteAt("f", c.left, c.mtime(r))
+					return fakeserver.ErrCut
+				}
+				return nil
+			})
+			w.write("f", ours)
+			w.settle()
+			w.device(c.want)
+			if n := len(w.told()); n != len(c.want)-1 {
+				t.Fatalf("%+v", w.told())
+			}
+		})
 	}
 }
 
-func damagedByUs(t *testing.T, step time.Duration) {
+// The server finishes a file that has arrived also without the computer, which meanwhile tries again.
+func TestSaveIsFinishedLate(t *testing.T) {
 	w := newWorld(t, nil)
 	w.s.Storage.Write("f", "old")
 	w.read("f")
-	first := true
+	var mtime int64
 	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
-		if p == fakeserver.Received && r.Op == "put" && first {
-			first = false
-			go w.s.Storage.WriteAt("f", "ha", r.MTime-r.MTime%int64(step))
-			time.Sleep(20 * time.Millisecond)
+		if p != fakeserver.Received || r.Op != "put" {
+			return nil
+		}
+		if mtime == 0 {
+			mtime = r.MTime
 			return fakeserver.ErrCut
 		}
+		w.s.Hook(nil)
+		w.s.Storage.WriteAt("f", "ours", mtime)
 		return nil
 	})
-	w.write("f", "half of it isn't enough")
+	w.write("f", "ours")
 	w.settle()
-	w.device(map[string]string{"f": "half of it isn't enough"})
+	w.device(map[string]string{"f": "ours"})
+	if n := w.told(); len(n) != 0 {
+		t.Fatalf("%+v", n)
+	}
 }
 
 // Somebody else saves in the same second as we, where files have no finer times. The device's answer says that nothing of
