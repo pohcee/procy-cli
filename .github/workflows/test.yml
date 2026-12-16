@@ -76,7 +76,7 @@ jobs:
           Get-Content -Raw "$env:PROCY_INSTALL_FROM\install.ps1" | Invoke-Expression
       - name: Drives, also real ones
         working-directory: drive
-        run: go test -p 1 -count 1 -run 'TestRealManyFiles|TestSlowLine|TestThousandsOfFiles' -v ./internal/cli ./internal/vfs ./internal/cache
+        run: go test -v ./...
         env:
           CGO_ENABLED: '0' # as the program is built
           PROCY_TEST_MOUNT: '1'
