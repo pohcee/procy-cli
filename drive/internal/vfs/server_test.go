@@ -3,6 +3,8 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -21,10 +23,14 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
 
-// These tests need a real server, and see the files of its device in a folder of this computer:
+// These tests need a real server with a saved sign-in for a device. What somebody else does there, and what the device
+// has in the end, goes over a second drive.
 // PROCY_TEST_SERVER   where it takes drives: ws://127.0.0.1:1234/api/v1/ws/remote-sessions
-// PROCY_TEST_FOLDER   the folder here
-// PROCY_TEST_PATH     the same on the device, or PROCY_TEST_SHARE
+// PROCY_TEST_AUTH     user:password
+// PROCY_TEST_DEVICE   its id
+// PROCY_TEST_PATH     a folder there that may be written to, for SFTP
+// PROCY_TEST_SHARE    or a share, and PROCY_TEST_HOST, which has it
+// PROCY_TEST_FOLDER   the folder of PROCY_TEST_PATH on this computer, if the device is this one; optional
 // PROCY_TEST_RESTART  an address that restarts the server; optional
 
 // line is a connection to the server that is slow, or breaks.
@@ -98,35 +104,73 @@ func (l *line) cut() {
 	clear(l.conns)
 }
 
-// device is the folder on the device.
-type deviceDir string
+// deviceDir is the folder on the device.
+type deviceDir struct {
+	r   *remote.Client
+	dir string
+}
 
 func (d deviceDir) write(t *testing.T, name, data string) {
 	t.Helper()
-	tmp := filepath.Join(string(d), ".theirs")
-	if err := os.WriteFile(tmp, []byte(data), 0o666); err != nil { //nolint:gosec // G306: the device has other accounts
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, filepath.Join(string(d), name)); err != nil {
+	if _, err := d.r.Put(t.Context(), d.dir+"/"+name, int64(len(data)), time.Now().UnixNano(), nil, strings.NewReader(data)); err != nil {
 		t.Fatal(err)
 	}
 }
 
+func (d deviceDir) read(t *testing.T, name string) string {
+	t.Helper()
+	var b bytes.Buffer
+	if _, err := d.r.Read(t.Context(), d.dir+"/"+name, 0, 0, nil, func(p []byte) error { _, err := b.Write(p); return err }); err != nil {
+		t.Fatal(err)
+	}
+	return b.String()
+}
+
 func (d deviceDir) all(t *testing.T) (contents []string) {
 	t.Helper()
-	list, err := os.ReadDir(string(d))
+	list, err := d.r.List(t.Context(), d.dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range list {
-		b, err := os.ReadFile(filepath.Join(string(d), e.Name()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		contents = append(contents, string(b))
+		contents = append(contents, d.read(t, e.Name))
 	}
 	slices.Sort(contents)
 	return contents
+}
+
+func (d deviceDir) removeAll(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	list, err := d.r.List(ctx, d.dir)
+	for _, e := range list {
+		err = errors.Join(err, d.r.Remove(ctx, d.dir+"/"+e.Name, e.Dir))
+	}
+	if err = errors.Join(err, d.r.Remove(ctx, d.dir, true)); err != nil {
+		t.Log("what the test left can't be removed:", err)
+	}
+}
+
+func connect(t *testing.T, address string, target remote.Target) *remote.Client {
+	t.Helper()
+	header := http.Header{"Authorization": {"Basic " + base64.StdEncoding.EncodeToString([]byte(os.Getenv("PROCY_TEST_AUTH")))}}
+	c := remote.New(remote.Options{URL: address, Target: target, Header: func(context.Context) (http.Header, error) { return header, nil }})
+	ctx, cancel := context.WithCancel(context.Background())
+	over := make(chan struct{})
+	go func() { c.Run(ctx); close(over) }()
+	t.Cleanup(func() { cancel(); <-over })
+	deadline := time.After(30 * time.Second)
+	for {
+		s, changed := c.State()
+		if s.Phase == remote.Connected {
+			return c
+		}
+		select {
+		case <-changed:
+		case <-deadline:
+			t.Fatalf("not connected: %+v", s)
+		}
+	}
 }
 
 func withServer(t *testing.T, delay time.Duration) (*computer, *line, deviceDir) {
@@ -140,45 +184,30 @@ func withServer(t *testing.T, delay time.Duration) (*computer, *line, deviceDir)
 	}
 	l, addr := newLine(t, u.Host, delay)
 	u.Host = addr
-	sub := strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
-	here := filepath.Join(os.Getenv("PROCY_TEST_FOLDER"), sub)
-	if err := os.Mkdir(here, 0o700); err != nil { //nolint:gosec // G703: a test
-		t.Fatal(err)
-	}
-	if err := os.Chmod(here, 0o777); err != nil { //nolint:gosec // G302: the device has other accounts
-		t.Fatal(err)
-	}
-	target := remote.Target{Kind: remote.KindSFTP, ClientID: "c1", Path: os.Getenv("PROCY_TEST_PATH") + "/" + sub}
+	target := remote.Target{ClientID: os.Getenv("PROCY_TEST_DEVICE"), Computer: "pc", App: "test"}
+	target.Kind, target.Path = remote.KindSFTP, os.Getenv("PROCY_TEST_PATH")
 	step := time.Second
 	if share := os.Getenv("PROCY_TEST_SHARE"); share != "" {
-		target = remote.Target{Kind: remote.KindSMB, ClientID: "c1", Share: share, Path: sub}
+		target.Kind, target.Path, target.Host, target.Share = remote.KindSMB, "", os.Getenv("PROCY_TEST_HOST"), share
 		step = 100 * time.Nanosecond
 	}
-	p := &computer{t: t}
-	p.r = remote.New(remote.Options{URL: u.String(), Target: target, Header: func(context.Context) (http.Header, error) { return nil, nil }})
-	ctx, cancel := context.WithCancel(context.Background())
-	over := make(chan struct{})
-	go func() { p.r.Run(ctx); close(over) }()
-	t.Cleanup(func() { cancel(); <-over })
-	deadline := time.After(30 * time.Second)
-	for {
-		s, changed := p.r.State()
-		if s.Phase == remote.Connected {
-			break
-		}
-		select {
-		case <-changed:
-		case <-deadline:
-			t.Fatalf("not connected: %+v", s)
-		}
+	dev := deviceDir{connect(t, at, target), fmt.Sprintf("procy-test-%d", rand.Uint64())} //nolint:gosec // G404: a test
+	if err := dev.r.Mkdir(t.Context(), dev.dir); err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() { dev.removeAll(t) })
+	target.Path = strings.TrimPrefix(target.Path+"/"+dev.dir, "/")
+	if target.Kind == remote.KindSFTP {
+		target.Path = "/" + target.Path
+	}
+	p := &computer{t: t, r: connect(t, u.String(), target)}
 	p.v, err = New(p.r, Options{Cache: cache.Options{
 		Dir: t.TempDir(), Computer: "pc", TimeStep: step, SaveAfter: 20 * time.Millisecond,
 		Notice: func(n cache.Notice) { p.mu.Lock(); p.notices = append(p.notices, n); p.mu.Unlock() },
 	}, WindowsNames: target.Kind == remote.KindSMB})
 	p.must(err)
 	t.Cleanup(p.v.Close)
-	return p, l, deviceDir(here)
+	return p, l, dev
 }
 
 func (p *computer) flush(limit time.Duration) {
@@ -271,6 +300,43 @@ func TestServerBreaks(t *testing.T) {
 	}
 }
 
+// In a folder that can't be written to, files can only be rewritten in place, so breaks leave them damaged.
+func TestServerInPlace(t *testing.T) {
+	here := os.Getenv("PROCY_TEST_FOLDER")
+	if here == "" {
+		t.Skip("PROCY_TEST_FOLDER isn't set")
+	}
+	p, l, dev := withServer(t, 5*time.Millisecond)
+	dev.write(t, "f", "old")
+	folder := filepath.Join(here, dev.dir)
+	p.must(os.Chmod(folder, 0o500))                   //nolint:gosec // G302: a folder
+	t.Cleanup(func() { _ = os.Chmod(folder, 0o700) }) //nolint:gosec // G302: a folder
+	damaged := 0
+	last := "old"
+	for version := range 12 {
+		if got := p.read("f"); got != last {
+			t.Fatalf("%d bytes, not %d", len(got), len(last))
+		}
+		last = strings.Repeat(fmt.Sprintf("version %02d|", version), 800_000+version)
+		p.write("f", last)
+		for range 3 {
+			time.Sleep(20*time.Millisecond + rand.N(150*time.Millisecond)) //nolint:gosec // G404: a test
+			l.cut()
+			if b, err := os.ReadFile(filepath.Join(folder, "f")); err == nil && len(b) == len(last)+1 && b[len(b)-1] == 0 { //nolint:gosec // G304: a test
+				damaged++
+			}
+		}
+		p.flush(time.Minute)
+		if got := dev.read(t, "f"); got != last || len(p.told()) != 0 {
+			t.Fatalf("%d bytes, not %d; told %v", len(got), len(last), p.told())
+		}
+	}
+	t.Logf("damaged %d times", damaged)
+	if damaged == 0 {
+		t.Error("it was never damaged, so this has tested nothing")
+	}
+}
+
 func TestServerRestarts(t *testing.T) {
 	restart := os.Getenv("PROCY_TEST_RESTART")
 	if restart == "" {
@@ -342,9 +408,8 @@ func TestServerTree(t *testing.T) {
 	if got := p.read("moved/b"); got != "1" {
 		t.Fatal(got)
 	}
-	b, err := os.ReadFile(filepath.Join(string(dev), "moved", "b"))
-	if err != nil || string(b) != "1" {
-		t.Fatal(string(b), err)
+	if got := dev.read(t, "moved/b"); got != "1" {
+		t.Fatal(got)
 	}
 	if got := p.names(""); len(got) != 2 {
 		t.Fatal(got)
