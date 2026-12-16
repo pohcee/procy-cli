@@ -90,6 +90,7 @@ type Cache struct {
 	work sync.WaitGroup
 
 	slots chan struct{} // for saves
+	syncs chan struct{} // for files that are written to the disk
 	used  atomic.Int64  // bytes, about
 	seq   atomic.Int64
 	tell  chan struct{}
@@ -135,7 +136,7 @@ func New(r Remote, o Options) (*Cache, error) {
 		o.Retry = 5 * time.Second
 	}
 	c := &Cache{
-		o: o, r: r, dir: filepath.Join(o.Dir, "files"), log: o.Log, slots: make(chan struct{}, o.Saves), tell: make(chan struct{}, 1), full: make(chan struct{}, 1),
+		o: o, r: r, dir: filepath.Join(o.Dir, "files"), log: o.Log, slots: make(chan struct{}, o.Saves), syncs: make(chan struct{}, syncsAtOnce), tell: make(chan struct{}, 1), full: make(chan struct{}, 1),
 		items: map[string]*Item{}, seen: map[string]*seen{}, copies: map[string]string{}, withheld: map[string]withheld{},
 		unwritten: map[string]struct{}{}, hurry: make(chan struct{}), dirty: map[*Item]int64{}, write: make(chan struct{}, 1),
 	}

@@ -4,6 +4,8 @@ package cache
 
 import "os"
 
+const syncsAtOnce = 64 // they share the work
+
 func makeSparse(*os.File) {}
 
 func replaceFile(from, to string, _ bool) error { return os.Rename(from, to) }

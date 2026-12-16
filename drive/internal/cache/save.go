@@ -78,15 +78,30 @@ func (it *Item) pause(j *job, d time.Duration, now <-chan struct{}) bool {
 
 const lastRetry = 5 * time.Minute
 
-func (it *Item) save(j *job, delay time.Duration) {
+// settle finishes the file, in its turn.
+func (it *Item) settle(ctx context.Context) error {
 	it.mu.Lock()
-	var err error
-	if it.info.Open {
-		err = it.finish()
-	}
-	it.rest()
+	inTurn := it.info.Open && it.info.Size <= wholeUpTo // a large one would let all others wait for long
 	it.mu.Unlock()
-	if err != nil { // a full disk, perhaps; then it is all the more needed on the device
+	if inTurn {
+		select {
+		case it.c.syncs <- struct{}{}:
+			defer func() { <-it.c.syncs }()
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	defer it.rest()
+	if !it.info.Open {
+		return nil
+	}
+	return it.finish()
+}
+
+func (it *Item) save(j *job, delay time.Duration) {
+	if err := it.settle(j.ctx); err != nil { // a full disk, perhaps; then it is all the more needed on the device
 		it.c.log.Warn("a file isn't safe from a power cut", "err", err)
 	}
 	if !it.pause(j, delay, j.now) {

@@ -6,6 +6,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// While NTFS syncs one file, whatever else makes or renames files has to wait. Several at once take as long as one after
+// the other, and programs wait up to ten times as long for each new file.
+const syncsAtOnce = 1
+
 // makeSparse keeps Windows from filling a large file with zeros when only its end is read.
 func makeSparse(f *os.File) {
 	var n uint32
