@@ -11,6 +11,10 @@ linters:
   exclusions:
     generated: lax
     presets: [comments, common-false-positives, legacy, std-error-handling]
+    rules:
+      # Copies, which stay as close to the original as they can.
+      - path: internal/rclone/
+        linters: [gosec, revive]
 
 formatters:
   enable: [gofmt]
