@@ -257,3 +257,50 @@ func TestFolderOverOneWithUnsavedFiles(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A file is opened in the moment in which its save ends. It must not be taken for the one that it was before.
+func TestOpenedWhileASaveEnds(t *testing.T) {
+	s := fakeserver.New(t)
+	p := newComputer(t, s, "pc", nil)
+	for i := range 300 {
+		name, data := fmt.Sprint("f", i), fmt.Sprint("data ", i)
+		p.write(name, data)
+		n := p.node(name)
+		for begin := time.Now(); ; {
+			_, changed := p.v.c.Changed(name)
+			if a := n.Attr(); a.Size != int64(len(data)) {
+				t.Fatalf("%s: %+v", name, a)
+			}
+			if got := p.read(name); got != data {
+				t.Fatalf("%s: %q", name, got)
+			}
+			if !changed {
+				break
+			}
+			if time.Since(begin) > 10*time.Second {
+				t.Fatal("not saved")
+			}
+		}
+	}
+	if n := p.told(); len(n) != 0 {
+		t.Fatal(n)
+	}
+}
+
+// A save arrives, but not its answer. Then the file gets another name there, and is written again.
+func TestRenamedAfterASaveWithoutAnswer(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("a", "old")
+	p := newComputer(t, s, "pc", nil)
+	p.read("a")
+	hit := s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
+	p.write("a", "first")
+	<-hit
+	p.rename("a", "b")
+	p.write("b", "second")
+	p.settle()
+	p.device(map[string]string{"b": "second"})
+	if n := p.told(); len(n) != 0 {
+		t.Fatal(n)
+	}
+}

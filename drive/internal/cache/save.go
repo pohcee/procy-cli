@@ -78,33 +78,8 @@ func (it *Item) pause(j *job, d time.Duration, now <-chan struct{}) bool {
 
 const lastRetry = 5 * time.Minute
 
-// settle finishes the file, in its turn.
-func (it *Item) settle(ctx context.Context) error {
-	it.mu.Lock()
-	inTurn := it.info.Open && it.info.Size <= wholeUpTo // a large one would let all others wait for long
-	it.mu.Unlock()
-	if inTurn {
-		done := tick("turn")
-		select {
-		case it.c.syncs <- struct{}{}:
-			defer func() { <-it.c.syncs }()
-			done()
-			defer tick("turn, used")()
-		case <-ctx.Done():
-			return nil
-		}
-	}
-	it.mu.Lock()
-	defer it.mu.Unlock()
-	defer it.rest()
-	if !it.info.Open {
-		return nil
-	}
-	return it.finish()
-}
-
 func (it *Item) save(j *job, delay time.Duration) {
-	if err := it.settle(j.ctx); err != nil { // a full disk, perhaps; then it is all the more needed on the device
+	if err := it.settle(j); err != nil { // a full disk, perhaps; then it is all the more needed on the device
 		it.c.log.Warn("a file isn't safe from a power cut", "err", err)
 	}
 	if !it.pause(j, delay, j.now) {
@@ -236,9 +211,12 @@ func (it *Item) send(ctx context.Context) error {
 				n.Sent = append(n.Sent, s)
 			}
 		})
-		done := tick("put")
+		release, err := it.c.alone(ctx, i.target())
+		if err != nil {
+			return err
+		}
 		e, err := it.c.r.Put(ctx, i.target(), i.Size, mtime, i.Base.expect(), fd)
-		done()
+		release()
 		code := remote.Code(err)
 		switch {
 		case err == nil && e.Size == i.Size:
@@ -320,7 +298,7 @@ func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited in
 		}
 		damaged, err := it.c.damaged(ctx, i.target(), now, i.Sent)
 		switch {
-		case err != nil && remote.Code(err) != remote.CodeChanged && remote.Code(err) != remote.CodeNotFound:
+		case err != nil:
 			return nil, false, err
 		case damaged:
 			return again(VersionOf(now))
@@ -356,6 +334,9 @@ func (c *Cache) damaged(ctx context.Context, name string, now *remote.Entry, all
 		last = append(last, b...)
 		return nil
 	})
+	if remote.Code(err) == remote.CodeChanged || remote.Code(err) == remote.CodeNotFound {
+		return false, nil // so it is being used
+	}
 	return err == nil && len(last) == 1 && last[0] == 0, err
 }
 
@@ -378,29 +359,68 @@ func (it *Item) recovered(ctx context.Context, i *info) (*info, error) {
 // clean removes what earlier saves may have left under a name that the file no longer has.
 func (it *Item) clean(ctx context.Context, i *info) (*info, error) {
 	for _, l := range i.Leftover {
-		now, err := it.c.r.Stat(ctx, l.Name)
-		if remote.Code(err) == remote.CodeNotFound {
-			continue
-		}
-		if err != nil {
+		if err := it.c.cleanOne(ctx, l); err != nil {
 			return nil, err
-		}
-		ours := slices.ContainsFunc(l.Sent, func(s sent) bool { return s.arrived(now) })
-		if !ours {
-			if ours, err = it.c.damaged(ctx, l.Name, now, l.Sent); err != nil {
-				return nil, err
-			}
-		}
-		if ours {
-			if err := it.c.r.Remove(ctx, l.Name, false); err != nil && remote.Code(err) != remote.CodeNotFound {
-				return nil, err
-			}
-		}
-		if it.c.o.Stale != nil {
-			it.c.o.Stale(l.Name)
 		}
 	}
 	return it.note(func(n *info) { n.Leftover = nil }), nil
+}
+
+func (c *Cache) cleanOne(ctx context.Context, l leftover) error {
+	// Another file may have the name now, and its save mustn't arrive between the look and the deletion.
+	release, err := c.alone(ctx, l.Name)
+	if err != nil {
+		return err
+	}
+	defer release()
+	now, err := c.r.Stat(ctx, l.Name)
+	if remote.Code(err) == remote.CodeNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	ours := slices.ContainsFunc(l.Sent, func(s sent) bool { return s.arrived(now) })
+	if !ours {
+		if ours, err = c.damaged(ctx, l.Name, now, l.Sent); err != nil {
+			return err
+		}
+	}
+	if ours {
+		if err := c.r.Remove(ctx, l.Name, false); err != nil && remote.Code(err) != remote.CodeNotFound {
+			return err
+		}
+	}
+	if c.o.Stale != nil {
+		c.o.Stale(l.Name)
+	}
+	return nil
+}
+
+// alone waits until no other save changes a name on the device.
+func (c *Cache) alone(ctx context.Context, name string) (release func(), _ error) {
+	k := c.key(name)
+	for {
+		c.mu.Lock()
+		other := c.changing[k]
+		if other == nil {
+			mine := make(chan struct{})
+			c.changing[k] = mine
+			c.mu.Unlock()
+			return func() {
+				c.mu.Lock()
+				delete(c.changing, k)
+				c.mu.Unlock()
+				close(mine)
+			}, nil
+		}
+		c.mu.Unlock()
+		select {
+		case <-other:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 func (c *Cache) mkdirs(ctx context.Context, dir string) error {
@@ -593,7 +613,6 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		it.mu.Unlock()
 		c.mu.Unlock()
 	}
-	defer tick("saved, locked")()
 	over, by := it.info.Over, it.info.By
 	it.info.From, it.info.Base, it.info.Sent, it.info.Over = VersionOf(e), nil, nil, nil
 	it.info.Dirty, it.info.Open, it.info.Recovered, it.info.SaveAs = false, false, false, ""

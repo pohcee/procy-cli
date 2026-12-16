@@ -815,3 +815,38 @@ func TestReplacedAfterASaveWithoutAnswer(t *testing.T) {
 		t.Fatalf("%+v", n)
 	}
 }
+
+// What an earlier save left under an old name is cleaned up while another file is saved with that name.
+func TestCleanUpSparesANewSave(t *testing.T) {
+	w := newWorld(t, nil)
+	hit := w.s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
+	w.write("a", "left")
+	<-hit
+	left := w.stat("a")
+	release := w.c.Hold("a")
+	w.c.Rename("a", "b", Renamed{})
+	// A program reads what is there, and replaces it, just when the clean-up has looked at it.
+	h, err := w.c.Open("a", left, true, "")
+	must(t, err)
+	if _, err := h.ReadAt(t.Context(), make([]byte, 4), 0); err != nil && !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	looked := make(chan struct{})
+	var once sync.Once
+	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if p == fakeserver.Done && r.Op == "stat" && r.Path == "a" {
+			once.Do(func() { close(looked); time.Sleep(100 * time.Millisecond) })
+		}
+		return nil
+	})
+	release()
+	<-looked
+	must(t, h.Truncate(t.Context(), 0))
+	w.put(h, 0, "new work")
+	h.Close()
+	w.settle()
+	w.device(map[string]string{"a": "new work", "b": "left"})
+	if n := w.told(); len(n) != 0 {
+		t.Fatalf("%+v", n)
+	}
+}

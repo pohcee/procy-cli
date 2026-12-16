@@ -170,22 +170,17 @@ func (n *Node) Open(ctx context.Context, m Mode) (*Handle, error) {
 
 func (n *Node) open(ctx context.Context, path string, m Mode) (*Handle, error) {
 	v := n.v
-	var now *remote.Entry
-	if _, changed := v.c.Changed(path); changed {
-		v.mu.Lock()
-		e := n.entry
-		v.mu.Unlock()
-		now = &e // it isn't used
-	} else {
+	h, err := v.c.OpenChanged(path, m.Write, asker(ctx))
+	if errors.Is(err, cache.ErrSaved) { // so the tree has what the device has since: see VFS.saved
 		age := v.o.Fresh
 		if m.Write {
 			age = freshToWrite
 		} else if v.c.Has(path) {
 			age = freshToRead
 		}
-		var err error
-		if now, err = n.now(ctx, path, age); err != nil {
-			return nil, err
+		now, err2 := n.now(ctx, path, age)
+		if err2 != nil {
+			return nil, err2
 		}
 		if now == nil {
 			v.mu.Lock()
@@ -201,8 +196,8 @@ func (n *Node) open(ctx context.Context, path string, m Mode) (*Handle, error) {
 		if m.Write && now.ReadOnly {
 			return nil, syscall.EACCES
 		}
+		h, err = v.c.Open(path, now, m.Write, asker(ctx))
 	}
-	h, err := v.c.Open(path, now, m.Write, asker(ctx))
 	if err != nil {
 		return nil, err
 	}

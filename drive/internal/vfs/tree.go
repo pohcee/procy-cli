@@ -218,8 +218,10 @@ func (n *Node) opened(by string) (best *Handle) {
 
 // Attr returns how the node is now.
 func (n *Node) Attr() Attr {
+	// First the changes: a save that ends now puts what it made into the tree before they are gone.
+	l, changed := n.v.c.Changed(n.Path())
 	n.v.mu.Lock()
-	a, path := attrOf(&n.entry), n.path()
+	a := attrOf(&n.entry)
 	var h *Handle
 	if !a.Dir && !n.here() {
 		h = n.opened("")
@@ -228,10 +230,8 @@ func (n *Node) Attr() Attr {
 	switch {
 	case h != nil:
 		a.local(h.Info())
-	case !a.Dir:
-		if l, ok := n.v.c.Changed(path); ok {
-			a.local(l)
-		}
+	case !a.Dir && changed:
+		a.local(l)
 	}
 	return a
 }

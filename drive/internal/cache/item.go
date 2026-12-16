@@ -41,6 +41,7 @@ type Item struct {
 	streams []*stream
 	changes int  // how often it changed on the device while it was read
 	marked  bool // see cleanSuffix
+	notes   int  // how often they were written
 	// gen counts how often what somebody else made of the file took the place of the contents. A handle that has read or
 	// written older ones can't change the new ones.
 	gen int
@@ -69,6 +70,9 @@ var (
 	ErrOld = fmt.Errorf("the file was changed by somebody else since it was opened: %w", syscall.ESTALE)
 	// ErrClosed: the drive is being unmounted.
 	ErrClosed = errors.New("the drive is closed")
+
+	// ErrSaved: the file has no changes any more that the device doesn't have.
+	ErrSaved = errors.New("the file was saved just now")
 
 	errStopped = errors.New("not needed any more")
 )
@@ -129,7 +133,6 @@ func (it *Item) mark() {
 	if it.marked {
 		return
 	}
-	defer tick("mark")()
 	f, err := os.OpenFile(it.markFile(), os.O_CREATE|os.O_WRONLY, 0o600) //nolint:gosec // G304: our own folder
 	if err == nil {
 		err = f.Close()
@@ -138,10 +141,14 @@ func (it *Item) mark() {
 }
 
 // jot writes the notes. They may be lost in a power cut.
-func (it *Item) jot() error { return it.info.write(it.meta, false) }
+func (it *Item) jot() error {
+	it.notes++
+	return it.info.write(it.meta, false)
+}
 
 // store writes the notes about changes, so that they are there after a power cut too.
 func (it *Item) store() error {
+	it.notes++
 	if err := it.info.write(it.meta, true); err != nil {
 		return err
 	}
@@ -219,6 +226,16 @@ func (it *Item) known() *Version {
 
 // Open opens a file for the program by. now is what the device has, and nil if there is nothing: then the file is made.
 func (c *Cache) Open(name string, now *remote.Entry, write bool, by string) (*Handle, error) {
+	return c.open(name, now, false, write, by)
+}
+
+// OpenChanged opens a file that has changes here, for which what the device has doesn't matter. It returns ErrSaved if it
+// has none any more.
+func (c *Cache) OpenChanged(name string, write bool, by string) (*Handle, error) {
+	return c.open(name, nil, true, write, by)
+}
+
+func (c *Cache) open(name string, now *remote.Entry, changed, write bool, by string) (*Handle, error) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -226,6 +243,10 @@ func (c *Cache) Open(name string, now *remote.Entry, write bool, by string) (*Ha
 	}
 	k := c.key(name)
 	it := c.items[k]
+	if changed && !it.changed() {
+		c.mu.Unlock()
+		return nil, ErrSaved
+	}
 	if it == nil {
 		i := &info{Name: name, Seq: c.next()}
 		it = c.newItem(newID(), i)
@@ -329,6 +350,15 @@ func (h *Handle) SetTime(t int64) bool {
 	return it.setTime(t)
 }
 
+func (it *Item) changed() bool {
+	if it == nil {
+		return false
+	}
+	it.mu.Lock()
+	defer it.mu.Unlock()
+	return it.info.Dirty && !it.gone
+}
+
 func (it *Item) setTime(t int64) bool {
 	if !it.gone && !it.info.Dirty {
 		return false
@@ -365,9 +395,7 @@ func (h *Handle) Sync() error {
 func (it *Item) finish() error {
 	fd, err := it.file()
 	if err == nil {
-		done := tick("sync data")
 		err = fd.Sync()
-		done()
 	}
 	if err != nil {
 		return err

@@ -1,14 +1,38 @@
 package cache
 
 import (
+	"errors"
 	"os"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// While NTFS syncs one file, whatever else makes or renames files has to wait. Several at once take as long as one after
-// the other, and programs wait up to ten times as long for each new file.
-const syncsAtOnce = 1
+const flushesAtOnce = 1
+
+var ntFlush = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtFlushBuffersFileEx")
+
+// flushFile writes a file to the disk. It is safe from a power cut after the next syncDisk.
+func flushFile(f *os.File) error {
+	const noSync = 2 // the disk itself may still keep it in its cache
+	var status windows.IO_STATUS_BLOCK
+	if r, _, _ := ntFlush.Call(f.Fd(), noSync, 0, 0, uintptr(unsafe.Pointer(&status))); r == 0 { //nolint:gosec // G103: the API
+		return nil
+	}
+	return f.Sync() // a file system that can't do this
+}
+
+// syncDisk has the disk write what it has in its cache, through a file that was just written.
+func syncDisk(path string) error {
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY, 0) //nolint:gosec // G304: our own folder
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
+}
 
 // makeSparse keeps Windows from filling a large file with zeros when only its end is read.
 func makeSparse(f *os.File) {

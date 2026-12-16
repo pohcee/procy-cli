@@ -128,37 +128,40 @@ func (c *Cache) files(id string) (data, meta string) {
 
 // write saves the info so that there is always a whole one. With sync, and after a syncDir, also after a power cut.
 func (i *info) write(path string, sync bool) error {
+	flush := func(*os.File) error { return nil }
+	if sync {
+		flush = (*os.File).Sync
+	}
+	tmp := path + ".new"
+	err := i.writeTo(tmp, flush)
+	if err == nil {
+		if err = patiently(func() error { return replaceFile(tmp, path, sync) }); err != nil {
+			_ = os.Remove(tmp)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("the notes about a file can't be written: %w", err)
+	}
+	return nil
+}
+
+// writeTo leaves no file if it fails.
+func (i *info) writeTo(path string, flush func(*os.File) error) error {
 	b, err := json.Marshal(i)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".new"
-	k := fmt.Sprintf("note %t: ", sync)
-	done := tick(k + "create")
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: our own folder
-	done()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) //nolint:gosec // G304: our own folder
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(b)
-	if err == nil && sync {
-		done = tick(k + "sync")
-		err = f.Sync()
-		done()
+	if _, err = f.Write(b); err == nil {
+		err = flush(f)
 	}
-	done = tick(k + "close")
-	err = errors.Join(err, f.Close())
-	done()
-	if err == nil {
-		done = tick(k + "rename")
-		err = patiently(func() error { done := tick(k + "rename, a try"); defer done(); return replaceFile(tmp, path, sync) })
-		done()
+	if err = errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(path)
 	}
-	if err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("the notes about a file can't be written: %w", err)
-	}
-	return nil
+	return err
 }
 
 func readInfo(path string) (*info, error) {
@@ -190,7 +193,6 @@ func patiently(do func() error) error {
 }
 
 func openData(path string) (*os.File, error) {
-	defer tick("open data")()
 	return osfile.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 }
 

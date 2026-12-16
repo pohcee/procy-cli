@@ -4,7 +4,12 @@ package cache
 
 import "os"
 
-const syncsAtOnce = 64 // they share the work
+const flushesAtOnce = 16 // they share the work
+
+// flushFile writes a file to the disk. It is safe from a power cut after the next syncDisk.
+func flushFile(f *os.File) error { return f.Sync() }
+
+func syncDisk(string) error { return nil } // flushFile does it
 
 func makeSparse(*os.File) {}
 

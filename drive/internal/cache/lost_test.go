@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -102,6 +103,61 @@ func (w *world) noNotes(file string) (again func()) {
 	}
 	must(w.t, os.Mkdir(file+".new", 0o700))
 	return func() { must(w.t, os.Remove(file+".new")) }
+}
+
+// What is written to a file while it is made safe isn't safe yet, so the notes must not say it.
+func TestChangedWhileItSettles(t *testing.T) {
+	for _, change := range []string{"", "contents", "time", "closed"} {
+		t.Run(change, func(t *testing.T) {
+			w := newWorld(t, nil)
+			w.s.Down(true)
+			h, err := w.c.Open("doc", nil, true, "")
+			must(t, err)
+			w.put(h, 0, "one")
+			it := h.it
+			j := &job{done: make(chan struct{}), now: make(chan struct{})}
+			j.ctx, j.cancel = context.WithCancel(t.Context())
+			it.mu.Lock()
+			it.job = j
+			it.mu.Unlock()
+			go func() { // as that of queue
+				<-j.ctx.Done()
+				it.mu.Lock()
+				it.job = nil
+				close(j.done)
+				it.mu.Unlock()
+			}()
+			s := &settling{it: it, j: j, done: make(chan struct{})}
+			s.flush()
+			if s.tmp == "" || s.err != nil {
+				t.Fatal(s.err)
+			}
+			must(t, syncDisk(s.tmp))
+			open := false
+			switch change {
+			case "contents":
+				w.put(h, 0, "two")
+				open = true
+			case "time":
+				h.SetTime(1e18)
+			case "closed":
+				must(t, h.Sync())
+			}
+			s.finish(nil)
+			must(t, s.err)
+			i, err := readInfo(it.meta)
+			must(t, err)
+			if i.Open != open || change == "time" && i.ModTime != 1e18 {
+				t.Fatalf("%+v", i)
+			}
+			if _, err := os.Stat(it.meta + ".next"); !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			j.cancel()
+			<-j.done
+			h.Close()
+		})
+	}
 }
 
 func TestSavingNeedsNoSpace(t *testing.T) {

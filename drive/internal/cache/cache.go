@@ -89,12 +89,12 @@ type Cache struct {
 	stop context.CancelFunc
 	work sync.WaitGroup
 
-	slots chan struct{} // for saves
-	syncs chan struct{} // for files that are written to the disk
-	used  atomic.Int64  // bytes, about
-	seq   atomic.Int64
-	tell  chan struct{}
-	full  chan struct{} // too much is here
+	slots    chan struct{} // for saves
+	settling chan *settling
+	used     atomic.Int64 // bytes, about
+	seq      atomic.Int64
+	tell     chan struct{}
+	full     chan struct{} // too much is here
 
 	mu     sync.Mutex // before that of an Item
 	items  map[string]*Item
@@ -102,8 +102,9 @@ type Cache struct {
 	copies map[string]string // the keys of conflict copies, with that of the file
 	// withheld are the files that are there only until another one is saved.
 	withheld  map[string]withheld
-	unwritten map[string]struct{} // of seen
-	hurry     chan struct{}       // closed when all has to be saved at once
+	unwritten map[string]struct{}      // of seen
+	hurry     chan struct{}            // closed when all has to be saved at once
+	changing  map[string]chan struct{} // see alone
 	closed    bool
 
 	dirtyMu sync.Mutex // after all others
@@ -136,9 +137,9 @@ func New(r Remote, o Options) (*Cache, error) {
 		o.Retry = 5 * time.Second
 	}
 	c := &Cache{
-		o: o, r: r, dir: filepath.Join(o.Dir, "files"), log: o.Log, slots: make(chan struct{}, o.Saves), syncs: make(chan struct{}, syncsAtOnce), tell: make(chan struct{}, 1), full: make(chan struct{}, 1),
+		o: o, r: r, dir: filepath.Join(o.Dir, "files"), log: o.Log, slots: make(chan struct{}, o.Saves), settling: make(chan *settling, maxGroup), tell: make(chan struct{}, 1), full: make(chan struct{}, 1),
 		items: map[string]*Item{}, seen: map[string]*seen{}, copies: map[string]string{}, withheld: map[string]withheld{},
-		unwritten: map[string]struct{}{}, hurry: make(chan struct{}), dirty: map[*Item]int64{}, write: make(chan struct{}, 1),
+		unwritten: map[string]struct{}{}, hurry: make(chan struct{}), changing: map[string]chan struct{}{}, dirty: map[*Item]int64{}, write: make(chan struct{}, 1),
 	}
 	c.ctx, c.stop = context.WithCancel(context.Background())
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
@@ -154,6 +155,7 @@ func New(r Remote, o Options) (*Cache, error) {
 		return nil, err
 	}
 	c.work.Go(c.report)
+	c.work.Go(c.keepSettling)
 	c.work.Go(c.keepSeen)
 	c.work.Go(c.keepTidy)
 	return c, nil
@@ -723,6 +725,9 @@ func (c *Cache) landed(name string, it *Item, now *remote.Entry) {
 	it.mu.Unlock()
 	if i.Dirty && !i.Missed && i.SaveAs == "" {
 		c.seenSaved(name, i.Over, *VersionOf(now), i.By)
+		it.mu.Lock() // the changes are based on that save now, as the notes about versions say too
+		it.info.Base, it.info.Over = VersionOf(now), VersionOf(now)
+		it.mu.Unlock()
 	}
 }
 
@@ -764,6 +769,9 @@ func (c *Cache) Rename(from, to string, r Renamed) {
 	if detach {
 		c.items[old.id] = old // no path has this key while it is saved
 	}
+	if r.Now != nil && r.Ours {
+		c.landed(from, it, r.Now)
+	}
 	if it != nil {
 		c.items[c.key(to)] = it
 		it.mu.Lock()
@@ -783,9 +791,6 @@ func (c *Cache) Rename(from, to string, r Renamed) {
 		it.mu.Unlock()
 	}
 	if r.Now != nil {
-		if r.Ours {
-			c.landed(from, it, r.Now)
-		}
 		if r.Replaced != nil {
 			c.landed(to, old, r.Replaced)
 		}
