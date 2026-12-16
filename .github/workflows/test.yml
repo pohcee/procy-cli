@@ -78,4 +78,5 @@ jobs:
         working-directory: drive
         run: go test -v ./...
         env:
+          CGO_ENABLED: '0' # as the program is built
           PROCY_TEST_MOUNT: '1'

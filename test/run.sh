@@ -3,6 +3,7 @@
 # Usage: bash test/run.sh
 
 set -uo pipefail
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 STUBS="${ROOT}/test/stubs"
