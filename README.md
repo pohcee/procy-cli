@@ -144,7 +144,7 @@ Please move scripts and profiles to the new names; the old ones will be removed 
 `procy` is one command for all of the CLI: `procy [--org ORG] [--profile NAME] [--host HOST] <command> [args]`.
 Besides `login`, `logout`, `whoami`, `orgs` and `org use`, every `procy-*` command below is a subcommand with the
 same arguments and output: `procy clients`, `procy ssh client-01`, `procy rdp client-01`, `procy scp ...`, `procy rsync ...`,
-`procy sshfs ...`, `procy tunnel ...`, `procy status`, `procy metadata ...`, `procy credentials ...`.
+`procy sshfs ...`, `procy tunnel ...`, `procy mount ...`, `procy unmount ...`, `procy mounts`, `procy status`, `procy metadata ...`, `procy credentials ...`.
 `procy help [command]` shows the help.
 The `procy-*` commands keep working on their own and use the same credentials (`PROCY_ORG` and `PROCY_PROFILE`
 select an organization or profile for them).
@@ -280,6 +280,38 @@ Mount a remote directory from a client connected to the Procy server via SSHFS.
 $ procy-sshfs client-01:/home/admin /mnt/remote
 ```
 
+### procy-mount, procy-unmount, procy-mounts
+
+Map a folder of a device, or a share on its network, as a drive of this computer. It works through the Procy server, so
+the device needs no open port, and a device with Windows needs no SSH.
+
+```
+$ procy mount web-01:/var/www ~/www              # a folder of a device
+$ procy mount web-01://nas/projects ~/projects   # a share (SMB) that the device can reach
+$ procy mount web-01://localhost/data ~/data     # a share of the device itself
+$ procy mount 'web-01:C:\Data' ~/data            # a folder of Windows (for its administrators)
+$ procy mounts
+$ procy unmount ~/www
+```
+
+- `--as 'DOMAIN\user'` signs in with this account. Its password saved in Procy is used if there is one, or you are asked.
+- `--read-only` changes nothing on the device.
+- `--at-login` maps the drive again at each sign-in to this computer. `procy unmount --forget` ends that.
+- Write `--` before a device whose name begins with `-`: `procy mount -- -web:/var/www ~/www`.
+
+What you save is kept on this computer until the device has it, also if the connection breaks or the computer stops.
+`procy unmount` waits for that; `--now` doesn't, and then the files are saved when you map the drive again. If somebody
+else changed a file since you opened it, nothing is overwritten: both versions are kept, and `procy mounts` lists it.
+
+`procy mount` needs FUSE 3 (the package `fuse3`) and a server with drives. The first time, it downloads the program
+`procy-drive` (8 MB, Linux on amd64 or arm64) from the release of this version to `~/.local/share/procy/bin` and checks
+it against the release's checksums. Its source is in [drive/](drive). Files not saved yet, and copies of others, are in
+`~/.local/share/procy/drives`, readable only by you.
+
+On Windows, `procy.exe` maps drives to letters, as in `procy mount web-01:/var/www P:`, and needs no Bash. It has the
+commands `mount`, `unmount`, `mounts`, `login`, `logout` and `whoami`. `drive/install.ps1` installs it with the driver
+[WinFsp](https://winfsp.dev) 2.2, for which Windows asks for an administrator.
+
 ### procy-tunnel
 
 Create a tunnel to a client connected to the Procy server. The optional second argument sets the remote port (default: `22`).
@@ -324,10 +356,12 @@ the sign-in flow, organizations, profiles and credential precedence against a st
 With `python3` and `openssl`, some also run the real `curl` against a local server that drops connections and cuts
 answers short (`test/flaky-server.py`).
 
+The program for drives has its own: `cd drive && go test ./...`. Those that map real drives need FUSE 3 or WinFsp.
+
 ## Contributing
 
 Pull requests are welcome. Please open an issue first to discuss what you would like to change.
 
 ## License
 
-Apache-2.0
+Apache-2.0. `drive/internal/rclone` has parts of [rclone](https://rclone.org), under the MIT license.
