@@ -1,234 +1,153 @@
-//go:build cmount && ((linux && cgo) || (darwin && cgo) || (freebsd && cgo) || (openbsd && cgo) || windows)
+//go:build windows
 
-package cmount
+package winfsp
 
 import (
+	"context"
+	"errors"
 	"io"
-	"os"
 	"path"
-	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
-	"github.com/rclone/rclone/cmd/mountlib"
-	"github.com/rclone/rclone/fs"
-	"github.com/rclone/rclone/fs/fserrors"
-	"github.com/rclone/rclone/fs/log"
-	"github.com/rclone/rclone/vfs"
 	"github.com/winfsp/cgofuse/fuse"
+
+	"github.com/pohcee/procy-cli/drive/internal/names"
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
 const fhUnset = ^uint64(0)
 
 // FS represents the top level filing system
+//
+// Names are translated here: all that is behind has them as the device.
 type FS struct {
-	VFS       *vfs.VFS
-	f         fs.Fs
-	opt       *mountlib.Options
-	ready     chan (struct{})
+	fuse.FileSystemBase
+	vfs       *vfs.VFS
+	readOnly  bool
+	ready     chan struct{}
 	mu        sync.Mutex // to protect the below
-	handles   []vfs.Handle
-	destroyed atomic.Int32
+	handles   []*vfs.Handle
+	destroyed atomic.Bool
 }
 
-// NewFS makes a new FS
-func NewFS(VFS *vfs.VFS, opt *mountlib.Options) *FS {
-	fsys := &FS{
-		VFS:   VFS,
-		f:     VFS.Fs(),
-		opt:   opt,
-		ready: make(chan (struct{})),
-	}
-	return fsys
+func newFS(v *vfs.VFS, readOnly bool) *FS {
+	return &FS{vfs: v, readOnly: readOnly, ready: make(chan struct{})}
 }
+
+var bg = context.Background()
 
 // Open a handle returning an integer file handle
-func (fsys *FS) openHandle(handle vfs.Handle) (fh uint64) {
+func (fsys *FS) openHandle(handle *vfs.Handle) (fh uint64) {
 	fsys.mu.Lock()
 	defer fsys.mu.Unlock()
-	var i int
-	var oldHandle vfs.Handle
-	for i, oldHandle = range fsys.handles {
-		if oldHandle == nil {
+	for i, old := range fsys.handles {
+		if old == nil {
 			fsys.handles[i] = handle
-			goto found
+			return uint64(i) //nolint:gosec // G115: an index
 		}
 	}
 	fsys.handles = append(fsys.handles, handle)
-	i = len(fsys.handles) - 1
-found:
-	return uint64(i)
+	return uint64(len(fsys.handles) - 1) //nolint:gosec // G115: an index
 }
 
-// get the handle for fh, call with the lock held
-func (fsys *FS) _getHandle(fh uint64) (i int, handle vfs.Handle, errc int) {
-	if fh > uint64(len(fsys.handles)) {
-		fs.Debugf(nil, "Bad file handle: too big: 0x%X", fh)
-		return i, nil, -fuse.EBADF
-	}
-	i = int(fh)
-	handle = fsys.handles[i]
-	if handle == nil {
-		fs.Debugf(nil, "Bad file handle: nil handle: 0x%X", fh)
-		return i, nil, -fuse.EBADF
-	}
-	return i, handle, 0
-}
-
-// Get the handle for the file handle
-func (fsys *FS) getHandle(fh uint64) (handle vfs.Handle, errc int) {
+// Get the handle for the file handle, and forget it if drop is set
+func (fsys *FS) getHandle(fh uint64, drop bool) *vfs.Handle {
 	fsys.mu.Lock()
-	_, handle, errc = fsys._getHandle(fh)
-	fsys.mu.Unlock()
-	return
-}
-
-// Close the handle
-func (fsys *FS) closeHandle(fh uint64) (errc int) {
-	fsys.mu.Lock()
-	i, _, errc := fsys._getHandle(fh)
-	if errc == 0 {
-		fsys.handles[i] = nil
+	defer fsys.mu.Unlock()
+	if fh >= uint64(len(fsys.handles)) {
+		return nil
 	}
-	fsys.mu.Unlock()
-	return
+	h := fsys.handles[fh]
+	if drop {
+		fsys.handles[fh] = nil
+	}
+	return h
 }
 
 // lookup a Node given a path
-func (fsys *FS) lookupNode(path string) (node vfs.Node, errc int) {
-	node, err := fsys.VFS.Stat(path)
+func (fsys *FS) lookupNode(p string) (node *vfs.Node, errc int) {
+	node, err := fsys.vfs.Lookup(bg, names.DecodePath(p))
 	return node, translateError(err)
 }
 
-// lookup a Dir given a path
-func (fsys *FS) lookupDir(path string) (dir *vfs.Dir, errc int) {
-	node, errc := fsys.lookupNode(path)
-	if errc != 0 {
-		return nil, errc
-	}
-	dir, ok := node.(*vfs.Dir)
-	if !ok {
-		return nil, -fuse.ENOTDIR
-	}
-	return dir, 0
-}
-
 // lookup a parent Dir given a path returning the dir and the leaf
-func (fsys *FS) lookupParentDir(filePath string) (leaf string, dir *vfs.Dir, errc int) {
+func (fsys *FS) lookupParentDir(filePath string) (leaf string, dir *vfs.Node, errc int) {
 	parentDir, leaf := path.Split(filePath)
-	dir, errc = fsys.lookupDir(parentDir)
-	return leaf, dir, errc
+	dir, errc = fsys.lookupNode(parentDir)
+	if errc == 0 && !dir.IsDir() {
+		errc = -fuse.ENOTDIR
+	}
+	return names.Decode(leaf), dir, errc
 }
 
-// get a node and handle from the path or from the fh if not fhUnset
-//
-// handle may be nil
-func (fsys *FS) getNode(path string, fh uint64) (node vfs.Node, handle vfs.Handle, errc int) {
-	if fh == fhUnset {
-		node, errc = fsys.lookupNode(path)
-	} else {
-		handle, errc = fsys.getHandle(fh)
-		if errc == 0 {
-			node = handle.Node()
-		}
+// get a node from the path or from the fh if not fhUnset
+func (fsys *FS) getNode(path string, fh uint64) (node *vfs.Node, errc int) {
+	if h := fsys.getHandle(fh, false); h != nil {
+		return h.Node(), 0
 	}
-	return
+	return fsys.lookupNode(path)
 }
 
 // stat fills up the stat block for Node
-func (fsys *FS) stat(node vfs.Node, stat *fuse.Stat_t) (errc int) {
-	Size := uint64(node.Size())
-	Blocks := (Size + 511) / 512
-	modTime := node.ModTime()
-	//stat.Dev = 1
-	stat.Ino = node.Inode() // FIXME do we need to set the inode number?
-	stat.Mode = getMode(node)
+func (fsys *FS) stat(a *vfs.Attr, stat *fuse.Stat_t) {
 	stat.Nlink = 1
-	stat.Uid = fsys.VFS.Opt.UID
-	stat.Gid = fsys.VFS.Opt.GID
-	//stat.Rdev
-	stat.Size = int64(Size)
-	t := fuse.NewTimespec(modTime)
-	stat.Atim = t
-	stat.Mtim = t
-	stat.Ctim = t
+	stat.Uid, stat.Gid = ^uint32(0), ^uint32(0)
+	if a.Dir {
+		stat.Mode = fuse.S_IFDIR | 0o777
+	} else {
+		stat.Mode = fuse.S_IFREG | 0o777
+		stat.Size = a.Size
+	}
+	if a.ReadOnly || fsys.readOnly {
+		stat.Mode &^= 0o222
+	}
+	t := fuse.NewTimespec(a.ModTime)
+	stat.Atim, stat.Mtim, stat.Ctim, stat.Birthtim = t, t, t, t
 	stat.Blksize = 512
-	stat.Blocks = int64(Blocks)
-	stat.Birthtim = t
-	// fs.Debugf(nil, "stat = %+v", *stat)
-	return 0
+	stat.Blocks = (a.Size + 511) / 512
 }
 
 // Init is called after the filesystem is ready
-func (fsys *FS) Init() {
-	defer log.Trace(fsys.f, "")("")
-	close(fsys.ready)
-}
+func (fsys *FS) Init() { close(fsys.ready) }
 
 // Destroy is called when it is unmounted (note that depending on how
 // the file system is terminated the file system may not receive the
 // Destroy call).
-func (fsys *FS) Destroy() {
-	defer log.Trace(fsys.f, "")("")
-	fsys.destroyed.Store(1)
-}
+func (fsys *FS) Destroy() { fsys.destroyed.Store(true) }
 
 // Getattr reads the attributes for path
 func (fsys *FS) Getattr(path string, stat *fuse.Stat_t, fh uint64) (errc int) {
-	defer log.Trace(path, "fh=0x%X", fh)("errc=%v", &errc)
-	node, _, errc := fsys.getNode(path, fh)
+	node, errc := fsys.getNode(path, fh)
 	if errc == 0 {
-		errc = fsys.stat(node, stat)
+		a := node.Attr()
+		fsys.stat(&a, stat)
 	}
-	return
+	return errc
 }
 
 // Opendir opens path as a directory
 func (fsys *FS) Opendir(path string) (errc int, fh uint64) {
-	defer log.Trace(path, "")("errc=%d, fh=0x%X", &errc, &fh)
-	handle, err := fsys.VFS.OpenFile(path, os.O_RDONLY, 0777)
-	if err != nil {
-		return translateError(err), fhUnset
+	node, errc := fsys.lookupNode(path)
+	if errc == 0 && !node.IsDir() {
+		errc = -fuse.ENOTDIR
 	}
-	return 0, fsys.openHandle(handle)
+	return errc, fhUnset
 }
 
 // Readdir reads the directory at dirPath
-func (fsys *FS) Readdir(dirPath string,
-	fill func(name string, stat *fuse.Stat_t, ofst int64) bool,
-	ofst int64,
-	fh uint64) (errc int) {
-	itemsRead := -1
-	defer log.Trace(dirPath, "ofst=%d, fh=0x%X", ofst, fh)("items=%d, errc=%d", &itemsRead, &errc)
-
-	dir, errc := fsys.lookupDir(dirPath)
+func (fsys *FS) Readdir(dirPath string, fill func(name string, stat *fuse.Stat_t, ofst int64) bool, _ int64, _ uint64) (errc int) {
+	dir, errc := fsys.lookupNode(dirPath)
 	if errc != 0 {
 		return errc
 	}
-
-	// We can't seek in directories and FUSE should know that so
-	// return an error if ofst is ever set.
-	if ofst > 0 {
-		// However openbsd doesn't seem to know this - perhaps a bug in its
-		// FUSE implementation or a bug in cgofuse?
-		// See: https://github.com/billziss-gh/cgofuse/issues/49
-		if runtime.GOOS == "openbsd" {
-			return 0
-		}
-		return -fuse.ESPIPE
-	}
-
-	nodes, err := dir.ReadDirAll()
+	items, err := dir.List(bg)
 	if err != nil {
 		return translateError(err)
 	}
 
-	// Optionally, create a struct stat that describes the file as
-	// for getattr (but FUSE only looks at st_ino and the
-	// file-type bits of st_mode).
-	//
 	// We have called host.SetCapReaddirPlus() so WinFsp will
 	// use the full stat information - a Useful optimization on
 	// Windows.
@@ -240,33 +159,25 @@ func (fsys *FS) Readdir(dirPath string,
 	// directory is read in a single readdir operation.
 	fill(".", nil, 0)
 	fill("..", nil, 0)
-	for _, node := range nodes {
-		name := node.Name()
-		if len(name) > mountlib.MaxLeafSize {
-			fs.Errorf(dirPath, "Name too long (%d bytes) for FUSE, skipping: %s", len(name), name)
+	for i := range items {
+		name := names.Encode(items[i].Name)
+		if len(syscall.StringToUTF16(name)) > 256 { //nolint:staticcheck // SA1019: there is no NUL
 			continue
 		}
-		// We have called host.SetCapReaddirPlus() so supply the stat information
-		// It is very cheap at this point so supply it regardless of OS capabilities
 		var stat fuse.Stat_t
-		_ = fsys.stat(node, &stat) // not capable of returning an error
+		fsys.stat(&items[i], &stat)
 		fill(name, &stat, 0)
 	}
-	itemsRead = len(nodes)
 	return 0
 }
 
 // Releasedir finished reading the directory
-func (fsys *FS) Releasedir(path string, fh uint64) (errc int) {
-	defer log.Trace(path, "fh=0x%X", fh)("errc=%d", &errc)
-	return fsys.closeHandle(fh)
-}
+func (fsys *FS) Releasedir(string, uint64) (errc int) { return 0 }
 
 // Statfs reads overall stats on the filesystem
-func (fsys *FS) Statfs(path string, stat *fuse.Statfs_t) (errc int) {
-	defer log.Trace(path, "")("stat=%+v, errc=%d", stat, &errc)
+func (fsys *FS) Statfs(_ string, stat *fuse.Statfs_t) (errc int) {
 	const blockSize = 4096
-	total, _, free := fsys.VFS.Statfs()
+	total, free := fsys.vfs.Space(bg)
 	stat.Blocks = uint64(total) / blockSize // Total data blocks in file system.
 	stat.Bfree = uint64(free) / blockSize   // Free blocks in file system.
 	stat.Bavail = stat.Bfree                // Free blocks in file system if you're not root.
@@ -275,118 +186,74 @@ func (fsys *FS) Statfs(path string, stat *fuse.Statfs_t) (errc int) {
 	stat.Bsize = blockSize                  // Block size
 	stat.Namemax = 255                      // Maximum file name length?
 	stat.Frsize = blockSize                 // Fragment size, smallest addressable data size in the file system.
-	mountlib.ClipBlocks(&stat.Blocks)
-	mountlib.ClipBlocks(&stat.Bfree)
-	mountlib.ClipBlocks(&stat.Bavail)
 	return 0
 }
 
-// OpenEx opens a file
-func (fsys *FS) OpenEx(path string, fi *fuse.FileInfo_t) (errc int) {
-	defer log.Trace(path, "flags=0x%X", fi.Flags)("errc=%d, fh=0x%X", &errc, &fi.Fh)
-	fi.Fh = fhUnset
-
-	// translate the fuse flags to os flags
-	flags := translateOpenFlags(fi.Flags)
-	handle, err := fsys.VFS.OpenFile(path, flags, 0777)
-	if err != nil {
-		return translateError(err)
+func mode(flags int) vfs.Mode {
+	return vfs.Mode{
+		Write: flags&fuse.O_ACCMODE != fuse.O_RDONLY, Cut: flags&fuse.O_TRUNC != 0, End: flags&fuse.O_APPEND != 0,
+		New: flags&fuse.O_EXCL != 0,
 	}
-
-	// If size unknown then use direct io to read
-	if entry := handle.Node().DirEntry(); entry != nil && entry.Size() < 0 {
-		fi.DirectIo = true
-	}
-	if fsys.opt.DirectIO {
-		fi.DirectIo = true
-	}
-
-	fi.Fh = fsys.openHandle(handle)
-	return 0
 }
 
 // Open opens a file
 func (fsys *FS) Open(path string, flags int) (errc int, fh uint64) {
-	var fi = fuse.FileInfo_t{
-		Flags: flags,
-	}
-	errc = fsys.OpenEx(path, &fi)
-	return errc, fi.Fh
-}
-
-// CreateEx creates and opens a file.
-func (fsys *FS) CreateEx(filePath string, mode uint32, fi *fuse.FileInfo_t) (errc int) {
-	defer log.Trace(filePath, "flags=0x%X, mode=0%o", fi.Flags, mode)("errc=%d, fh=0x%X", &errc, &fi.Fh)
-	fi.Fh = fhUnset
-	leaf, parentDir, errc := fsys.lookupParentDir(filePath)
+	node, errc := fsys.lookupNode(path)
 	if errc != 0 {
-		return errc
+		return errc, fhUnset
 	}
-	file, err := parentDir.Create(leaf, fi.Flags)
+	handle, err := node.Open(bg, mode(flags))
 	if err != nil {
-		return translateError(err)
+		return translateError(err), fhUnset
 	}
-	// translate the fuse flags to os flags
-	flags := translateOpenFlags(fi.Flags) | os.O_CREATE
-	handle, err := file.Open(flags)
-	if err != nil {
-		return translateError(err)
-	}
-	fi.Fh = fsys.openHandle(handle)
-	return 0
+	return 0, fsys.openHandle(handle)
 }
 
 // Create creates and opens a file.
-func (fsys *FS) Create(filePath string, flags int, mode uint32) (errc int, fh uint64) {
-	var fi = fuse.FileInfo_t{
-		Flags: flags,
+func (fsys *FS) Create(filePath string, flags int, _ uint32) (errc int, fh uint64) {
+	leaf, parentDir, errc := fsys.lookupParentDir(filePath)
+	if errc != 0 {
+		return errc, fhUnset
 	}
-	errc = fsys.CreateEx(filePath, mode, &fi)
-	return errc, fi.Fh
+	handle, err := parentDir.Create(bg, leaf, mode(flags))
+	if err != nil {
+		return translateError(err), fhUnset
+	}
+	return 0, fsys.openHandle(handle)
 }
 
 // Truncate truncates a file to size
 func (fsys *FS) Truncate(path string, size int64, fh uint64) (errc int) {
-	defer log.Trace(path, "size=%d, fh=0x%X", size, fh)("errc=%d", &errc)
-	node, handle, errc := fsys.getNode(path, fh)
+	if h := fsys.getHandle(fh, false); h != nil {
+		return translateError(h.Truncate(bg, size))
+	}
+	node, errc := fsys.lookupNode(path)
 	if errc != 0 {
 		return errc
 	}
-	var err error
-	if handle != nil {
-		err = handle.Truncate(size)
-	} else {
-		err = node.Truncate(size)
-	}
-	if err != nil {
-		return translateError(err)
-	}
-	return 0
+	return translateError(node.Truncate(bg, size))
 }
 
 // Read data from file handle
-func (fsys *FS) Read(path string, buff []byte, ofst int64, fh uint64) (n int) {
-	defer log.Trace(path, "ofst=%d, fh=0x%X", ofst, fh)("n=%d", &n)
-	handle, errc := fsys.getHandle(fh)
-	if errc != 0 {
-		return errc
+func (fsys *FS) Read(_ string, buff []byte, ofst int64, fh uint64) (n int) {
+	handle := fsys.getHandle(fh, false)
+	if handle == nil {
+		return -fuse.EBADF
 	}
-	n, err := handle.ReadAt(buff, ofst)
-	if err == io.EOF {
-	} else if err != nil {
+	n, err := handle.ReadAt(bg, buff, ofst)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return translateError(err)
 	}
 	return n
 }
 
 // Write data to file handle
-func (fsys *FS) Write(path string, buff []byte, ofst int64, fh uint64) (n int) {
-	defer log.Trace(path, "ofst=%d, fh=0x%X", ofst, fh)("n=%d", &n)
-	handle, errc := fsys.getHandle(fh)
-	if errc != 0 {
-		return errc
+func (fsys *FS) Write(_ string, buff []byte, ofst int64, fh uint64) (n int) {
+	handle := fsys.getHandle(fh, false)
+	if handle == nil {
+		return -fuse.EBADF
 	}
-	n, err := handle.WriteAt(buff, ofst)
+	n, err := handle.WriteAt(bg, buff, ofst)
 	if err != nil {
 		return translateError(err)
 	}
@@ -394,61 +261,49 @@ func (fsys *FS) Write(path string, buff []byte, ofst int64, fh uint64) (n int) {
 }
 
 // Flush flushes an open file descriptor or path
-func (fsys *FS) Flush(path string, fh uint64) (errc int) {
-	defer log.Trace(path, "fh=0x%X", fh)("errc=%d", &errc)
-	handle, errc := fsys.getHandle(fh)
-	if errc != 0 {
-		return errc
-	}
-	return translateError(handle.Flush())
-}
+func (fsys *FS) Flush(string, uint64) (errc int) { return 0 }
 
 // Release closes the file if still open
-func (fsys *FS) Release(path string, fh uint64) (errc int) {
-	defer log.Trace(path, "fh=0x%X", fh)("errc=%d", &errc)
-	handle, errc := fsys.getHandle(fh)
-	if errc != 0 {
-		return errc
+func (fsys *FS) Release(_ string, fh uint64) (errc int) {
+	if h := fsys.getHandle(fh, true); h != nil {
+		h.Close()
 	}
-	_ = fsys.closeHandle(fh)
-	return translateError(handle.Release())
+	return 0
 }
 
 // Unlink removes a file.
 func (fsys *FS) Unlink(filePath string) (errc int) {
-	defer log.Trace(filePath, "")("errc=%d", &errc)
 	leaf, parentDir, errc := fsys.lookupParentDir(filePath)
 	if errc != 0 {
 		return errc
 	}
-	return translateError(parentDir.RemoveName(leaf))
+	return translateError(parentDir.Remove(bg, leaf))
 }
 
 // Mkdir creates a directory.
-func (fsys *FS) Mkdir(dirPath string, mode uint32) (errc int) {
-	defer log.Trace(dirPath, "mode=0%o", mode)("errc=%d", &errc)
+func (fsys *FS) Mkdir(dirPath string, _ uint32) (errc int) {
 	leaf, parentDir, errc := fsys.lookupParentDir(dirPath)
 	if errc != 0 {
 		return errc
 	}
-	_, err := parentDir.Mkdir(leaf)
+	_, err := parentDir.Mkdir(bg, leaf)
 	return translateError(err)
 }
 
 // Rmdir removes a directory
-func (fsys *FS) Rmdir(dirPath string) (errc int) {
-	defer log.Trace(dirPath, "")("errc=%d", &errc)
-	leaf, parentDir, errc := fsys.lookupParentDir(dirPath)
-	if errc != 0 {
-		return errc
-	}
-	return translateError(parentDir.RemoveName(leaf))
-}
+func (fsys *FS) Rmdir(dirPath string) (errc int) { return fsys.Unlink(dirPath) }
 
 // Rename renames a file.
 func (fsys *FS) Rename(oldPath string, newPath string) (errc int) {
-	defer log.Trace(oldPath, "newPath=%q", newPath)("errc=%d", &errc)
-	return translateError(fsys.VFS.Rename(oldPath, newPath))
+	leaf, dir, errc := fsys.lookupParentDir(oldPath)
+	if errc != 0 {
+		return errc
+	}
+	newLeaf, newDir, errc := fsys.lookupParentDir(newPath)
+	if errc != 0 {
+		return errc
+	}
+	return translateError(dir.Rename(bg, leaf, newDir, newLeaf, true))
 }
 
 // Windows sometimes seems to send times that are the epoch which is
@@ -458,236 +313,70 @@ var invalidDateCutoff = time.Date(1601, 1, 2, 0, 0, 0, 0, time.UTC)
 
 // Utimens changes the access and modification times of a file.
 func (fsys *FS) Utimens(path string, tmsp []fuse.Timespec) (errc int) {
-	defer log.Trace(path, "tmsp=%+v", tmsp)("errc=%d", &errc)
 	node, errc := fsys.lookupNode(path)
 	if errc != 0 {
 		return errc
 	}
-	if tmsp == nil || len(tmsp) < 2 {
-		fs.Debugf(path, "Utimens: Not setting time as timespec isn't complete: %v", tmsp)
+	if len(tmsp) < 2 {
 		return 0
 	}
 	t := tmsp[1].Time()
-	if t.Before(invalidDateCutoff) {
-		fs.Debugf(path, "Utimens: Not setting out of range time: %v", t)
+	if t.Before(invalidDateCutoff) || t.Equal(node.Attr().ModTime) {
 		return 0
 	}
-	fs.Debugf(path, "Utimens: SetModTime: %v", t)
-	return translateError(node.SetModTime(t))
+	return translateError(node.SetTime(bg, t))
 }
 
-// Mknod creates a file node.
-func (fsys *FS) Mknod(path string, mode uint32, dev uint64) (errc int) {
-	defer log.Trace(path, "mode=0x%X, dev=0x%X", mode, dev)("errc=%d", &errc)
-	return -fuse.ENOSYS
-}
-
-// Fsync synchronizes file contents.
-func (fsys *FS) Fsync(path string, datasync bool, fh uint64) (errc int) {
-	defer log.Trace(path, "datasync=%v, fh=0x%X", datasync, fh)("errc=%d", &errc)
-	// This is a no-op for rclone
+// Fsync synchronizes file contents. They are safe on this computer then; the device gets them soon.
+func (fsys *FS) Fsync(_ string, _ bool, fh uint64) (errc int) {
+	if h := fsys.getHandle(fh, false); h != nil {
+		return translateError(h.Sync())
+	}
 	return 0
-}
-
-// Link creates a hard link to a file.
-func (fsys *FS) Link(oldpath string, newpath string) (errc int) {
-	defer log.Trace(oldpath, "newpath=%q", newpath)("errc=%d", &errc)
-	return -fuse.ENOSYS
-}
-
-// Symlink creates a symbolic link.
-func (fsys *FS) Symlink(target string, newpath string) (errc int) {
-	defer log.Trace(target, "newpath=%q, target=%q", newpath, target)("errc=%d", &errc)
-	return translateError(fsys.VFS.Symlink(target, newpath))
-}
-
-// Readlink reads the target of a symbolic link.
-func (fsys *FS) Readlink(path string) (errc int, linkPath string) {
-	defer log.Trace(path, "")("errc=%v, linkPath=%q", &errc, &linkPath)
-	linkPath, err := fsys.VFS.Readlink(path)
-	return translateError(err), linkPath
 }
 
 // Chmod changes the permission bits of a file.
-func (fsys *FS) Chmod(path string, mode uint32) (errc int) {
-	defer log.Trace(path, "mode=0%o", mode)("errc=%d", &errc)
-	// This is a no-op for rclone
-	return 0
-}
+func (fsys *FS) Chmod(string, uint32) (errc int) { return 0 }
 
 // Chown changes the owner and group of a file.
-func (fsys *FS) Chown(path string, uid uint32, gid uint32) (errc int) {
-	defer log.Trace(path, "uid=%d, gid=%d", uid, gid)("errc=%d", &errc)
-	// This is a no-op for rclone
-	return 0
-}
+func (fsys *FS) Chown(string, uint32, uint32) (errc int) { return 0 }
 
 // Access checks file access permissions.
-func (fsys *FS) Access(path string, mask uint32) (errc int) {
-	defer log.Trace(path, "mask=0%o", mask)("errc=%d", &errc)
-	// This is a no-op for rclone
-	return 0
-}
+func (fsys *FS) Access(string, uint32) (errc int) { return 0 }
 
-// Fsyncdir synchronizes directory contents.
-func (fsys *FS) Fsyncdir(path string, datasync bool, fh uint64) (errc int) {
-	defer log.Trace(path, "datasync=%v, fh=0x%X", datasync, fh)("errc=%d", &errc)
-	// This is a no-op for rclone
-	return 0
-}
-
-// #9908: simulate macFUSE behaviour (discard setxattr calls) - otherwise Finder cannot copy files onto the mount
-func shouldIgnoreAppleXattr(opt *mountlib.Options) bool {
-	if !opt.NoAppleXattr {
-		return false
-	}
-	if runtime.GOOS != "darwin" {
-		return false
-	}
-	// only flip the behaviour on FSKit
-	for _, o := range opt.ExtraOptions {
-		if strings.TrimSpace(o) == "backend=fskit" {
-			return true
-		}
-	}
-	return false
-}
-
-// Setxattr sets extended attributes.
-func (fsys *FS) Setxattr(path string, name string, value []byte, flags int) (errc int) {
-	defer log.Trace(path, "name=%q, value=%q, flags=%d", name, value, flags)("errc=%d", &errc)
-	if shouldIgnoreAppleXattr(fsys.opt) && strings.HasPrefix(name, "com.apple.") {
-		return 0
-	}
-	return -fuse.ENOSYS
-}
-
-// Getxattr gets extended attributes.
-func (fsys *FS) Getxattr(path string, name string) (errc int, value []byte) {
-	defer log.Trace(path, "name=%q", name)("errc=%d, value=%q", &errc, &value)
-	if shouldIgnoreAppleXattr(fsys.opt) && strings.HasPrefix(name, "com.apple.") {
-		return -fuse.ENOATTR, nil
-	}
-	return -fuse.ENOSYS, nil
-}
-
-// Removexattr removes extended attributes.
-func (fsys *FS) Removexattr(path string, name string) (errc int) {
-	defer log.Trace(path, "name=%q", name)("errc=%d", &errc)
-	if shouldIgnoreAppleXattr(fsys.opt) && strings.HasPrefix(name, "com.apple.") {
-		return 0
-	}
-	return -fuse.ENOSYS
-}
-
-// Listxattr lists extended attributes.
-func (fsys *FS) Listxattr(path string, fill func(name string) bool) (errc int) {
-	defer log.Trace(path, "fill=%p", fill)("errc=%d", &errc)
-	if shouldIgnoreAppleXattr(fsys.opt) {
-		return 0
-	}
-	return -fuse.ENOSYS
-}
+// Fsyncdir synchronizes directory contents. All changes of folders are on the device already.
+func (fsys *FS) Fsyncdir(string, bool, uint64) (errc int) { return 0 }
 
 // Getpath allows a case-insensitive file system to report the correct case of
 // a file path.
 func (fsys *FS) Getpath(path string, fh uint64) (errc int, normalisedPath string) {
-	defer log.Trace(path, "Getpath fh=%d", fh)("errc=%d, normalisedPath=%q", &errc, &normalisedPath)
-	node, _, errc := fsys.getNode(path, fh)
+	node, errc := fsys.getNode(path, fh)
 	if errc != 0 {
 		return errc, ""
 	}
-	normalisedPath = node.Path()
-	if !strings.HasPrefix(normalisedPath, "/") {
-		normalisedPath = "/" + normalisedPath
-	}
-	return 0, normalisedPath
+	return 0, "/" + names.EncodePath(node.Path())
 }
 
-// Translate errors from mountlib
+// What WinFsp knows; it takes all else for a lack of rights.
+var codes = map[syscall.Errno]int{
+	syscall.ENOENT: fuse.ENOENT, syscall.EEXIST: fuse.EEXIST, syscall.EACCES: fuse.EACCES, syscall.EROFS: fuse.EROFS,
+	syscall.ENOTEMPTY: fuse.ENOTEMPTY, syscall.EISDIR: fuse.EISDIR, syscall.ENOTDIR: fuse.ENOTDIR, syscall.EBUSY: fuse.EBUSY,
+	syscall.ENOSPC: fuse.ENOSPC, syscall.EINVAL: fuse.EINVAL, syscall.ENAMETOOLONG: fuse.ENAMETOOLONG, syscall.EINTR: fuse.EINTR,
+}
+
+// translateError makes of an error what WinFsp wants
 func translateError(err error) (errc int) {
 	if err == nil {
 		return 0
 	}
-	_, uErr := fserrors.Cause(err)
-	switch uErr {
-	case vfs.OK:
-		return 0
-	case vfs.ENOENT, fs.ErrorDirNotFound, fs.ErrorObjectNotFound:
-		return -fuse.ENOENT
-	case vfs.EEXIST, fs.ErrorDirExists:
-		return -fuse.EEXIST
-	case vfs.EPERM, fs.ErrorPermissionDenied:
-		return -fuse.EPERM
-	case vfs.ECLOSED:
-		return -fuse.EBADF
-	case vfs.ENOTEMPTY:
-		return -fuse.ENOTEMPTY
-	case vfs.ESPIPE:
-		return -fuse.ESPIPE
-	case vfs.EBADF:
-		return -fuse.EBADF
-	case vfs.EROFS:
-		return -fuse.EROFS
-	case vfs.ENOSYS, fs.ErrorNotImplemented:
-		return -fuse.ENOSYS
-	case vfs.EINVAL:
-		return -fuse.EINVAL
-	case vfs.ELOOP:
-		return -fuse.ELOOP
+	if c, ok := codes[vfs.Errno(err)]; ok {
+		return -c
 	}
-	fs.Errorf(nil, "IO error: %v", err)
 	return -fuse.EIO
-}
-
-// Translate Open Flags from FUSE to os (as used in the vfs layer)
-func translateOpenFlags(inFlags int) (outFlags int) {
-	switch inFlags & fuse.O_ACCMODE {
-	case fuse.O_RDONLY:
-		outFlags = os.O_RDONLY
-	case fuse.O_WRONLY:
-		outFlags = os.O_WRONLY
-	case fuse.O_RDWR:
-		outFlags = os.O_RDWR
-	}
-	if inFlags&fuse.O_APPEND != 0 {
-		outFlags |= os.O_APPEND
-	}
-	if inFlags&fuse.O_CREAT != 0 {
-		outFlags |= os.O_CREATE
-	}
-	if inFlags&fuse.O_EXCL != 0 {
-		outFlags |= os.O_EXCL
-	}
-	if inFlags&fuse.O_TRUNC != 0 {
-		outFlags |= os.O_TRUNC
-	}
-	// NB O_SYNC isn't defined by fuse
-	return outFlags
-}
-
-// get the Mode from a vfs Node
-func getMode(node os.FileInfo) uint32 {
-	vfsMode := node.Mode()
-	Mode := vfsMode.Perm()
-	if vfsMode&os.ModeDir != 0 {
-		Mode |= fuse.S_IFDIR
-	} else if vfsMode&os.ModeSymlink != 0 {
-		Mode |= fuse.S_IFLNK
-	} else if vfsMode&os.ModeNamedPipe != 0 {
-		Mode |= fuse.S_IFIFO
-	} else {
-		Mode |= fuse.S_IFREG
-	}
-	return uint32(Mode)
 }
 
 // Make sure interfaces are satisfied
 var (
 	_ fuse.FileSystemInterface = (*FS)(nil)
-	_ fuse.FileSystemOpenEx    = (*FS)(nil)
 	_ fuse.FileSystemGetpath   = (*FS)(nil)
-	//_ fuse.FileSystemChflags    = (*FS)(nil)
-	//_ fuse.FileSystemSetcrtime  = (*FS)(nil)
-	//_ fuse.FileSystemSetchgtime = (*FS)(nil)
 )
