@@ -517,8 +517,14 @@ func TestMayRemove(t *testing.T) {
 	s.Down(true)
 	p.write("dir/new", "only here")
 	p.must(p.v.MayRemove(p.ctx(), "dir/new"))
-	if err := p.v.MayRemove(p.ctx(), "dir/f"); err != syscall.ETIMEDOUT { //nolint:errorlint // it is that itself
-		t.Fatal(err)
+	for begin := time.Now(); ; { // it may not know yet that the connection is gone
+		err := p.v.MayRemove(p.ctx(), "dir/f")
+		if err == syscall.ETIMEDOUT { //nolint:errorlint // it is that itself
+			break
+		}
+		if err != nil || time.Since(begin) > 5*time.Second {
+			t.Fatal(err)
+		}
 	}
 	p = newComputer(t, s, "other", func(o *Options) { o.ReadOnly = true })
 	if err := p.v.MayRemove(p.ctx(), "dir/f"); err != syscall.EROFS { //nolint:errorlint // it is that itself
