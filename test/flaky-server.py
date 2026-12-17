@@ -59,8 +59,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
         tunnel = {"lport": "20002", "rhost": "127.0.0.1", "rport": "22", "acl": "203.0.113.9"}
         status = 200
-        if path == "/":  # checkip.amazonaws.com
-            body = b"203.0.113.9\n"
+        if path == "/me/ip":
+            body = b'{"data":{"ip":"203.0.113.9"}}'
         elif self.command == "PUT":
             tunnels.append(tunnel)
             body = json.dumps({"data": tunnel}).encode()
