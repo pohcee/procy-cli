@@ -73,19 +73,58 @@ _procy_completion() {
         return 0
     fi
 
+    case "$command" in
+        mount|unmount|mounts) _procy_drive_completion "$command" "$cur"; return 0 ;;
+    esac
+
     local opts
     opts=$(_procy_get_clients)
     # shellcheck disable=SC2207 # client names contain no whitespace
     COMPREPLY=($(compgen -W "${opts}" -- "${cur}"))
     return 0
 }
+
+# Completion for the drives: procy mount DEVICE:FOLDER WHERE, procy unmount WHERE, procy mounts.
+_procy_drive_completion() {
+    local cur="$2" i words=0
+    if [[ "$cur" == -* ]]; then
+        local opts="--json"
+        [ "$1" == mount ] && opts="--as --read-only --at-login"
+        [ "$1" == unmount ] && opts="--all --now --forget"
+        # shellcheck disable=SC2207 # fixed words
+        COMPREPLY=($(compgen -W "$opts" -- "$cur"))
+        return 0
+    fi
+    [ "${COMP_WORDS[COMP_CWORD - 1]}" == --as ] && return 0
+    case "$1" in
+        mount)
+            # A colon makes words of its own: web-01 : /var/www
+            for ((i = 1; i < COMP_CWORD; i++)); do
+                if [[ "${COMP_WORDS[i]}" == *:* ]]; then words=1; fi
+            done
+            if [ "$words" -eq 0 ]; then
+                # shellcheck disable=SC2207 # client names contain no whitespace
+                COMPREPLY=($(compgen -W "$(_procy_get_clients)" -- "$cur"))
+            elif [[ "${COMP_WORDS[COMP_CWORD - 1]}" != *: ]]; then
+                while IFS= read -r i; do COMPREPLY+=("$i"); done < <(compgen -d -- "$cur")
+            fi
+            ;;
+        unmount)
+            local program="${PROCY_DRIVE_PROGRAM:-${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive}"
+            [ -x "$program" ] || return 0
+            while IFS= read -r i; do COMPREPLY+=("$i"); done < <("$program" mounts --json 2>/dev/null |
+                jq -r --arg cur "$cur" '.[].mount | select(startswith($cur))' 2>/dev/null)
+            ;;
+    esac
+}
+
 # Completion for `procy [--org ORG] [--profile NAME] [--host HOST] <command> [args]`.
 _procy_main_completion() {
     local cur prev i cmd_index=0 org="" profile=""
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]:-}"
-    local commands="login logout whoami orgs org help clients ssh rdp scp rsync sshfs tunnel status metadata credentials"
+    local commands="login logout whoami orgs org help clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials"
 
     # Find the command word, skipping the global options and their values.
     i=1
@@ -133,7 +172,7 @@ _procy_main_completion() {
             ;;
         login) COMPREPLY=($(compgen -W "--host --lifetime --no-browser" -- "$cur")) ;;
         orgs) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
-        ssh|rdp|scp|rsync|sshfs|tunnel|metadata|credentials)
+        ssh|rdp|scp|rsync|sshfs|tunnel|mount|unmount|mounts|metadata|credentials)
             # The procy-<cmd> completion, on the words from the command on.
             local COMP_WORDS=("procy-${cmd}" "${COMP_WORDS[@]:cmd_index + 1}")
             local COMP_CWORD=$pos
@@ -146,5 +185,6 @@ _procy_main_completion() {
 complete -F _procy_main_completion procy procy.sh
 
 complete -F _procy_completion \
-    procy-ssh procy-rdp procy-scp procy-rsync procy-sshfs procy-tunnel procy-metadata procy-credentials \
+    procy-ssh procy-rdp procy-scp procy-rsync procy-sshfs procy-tunnel procy-mount procy-unmount procy-mounts \
+    procy-metadata procy-credentials \
     rport-ssh rport-scp rport-rsync rport-sshfs rport-tunnel rport-metadata

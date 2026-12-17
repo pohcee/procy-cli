@@ -1,0 +1,20 @@
+version: "2"
+
+linters:
+  default: none
+  enable: [govet, revive, staticcheck, errcheck, unused, gosec, gocyclo, misspell, unparam, ineffassign, unconvert]
+  settings:
+    staticcheck:
+      checks: [all, -ST*, -QF*]
+    gocyclo:
+      min-complexity: 40
+  exclusions:
+    generated: lax
+    presets: [comments, common-false-positives, legacy, std-error-handling]
+    rules:
+      # Copies, which stay as close to the original as they can.
+      - path: internal/rclone/
+        linters: [gosec, revive]
+
+formatters:
+  enable: [gofmt]

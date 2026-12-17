@@ -1,0 +1,82 @@
+name: Test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    # A branch of this repository is tested when it is pushed.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: drive/go.mod
+          cache-dependency-path: drive/go.sum
+      - name: Install FUSE 3
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq fuse3
+      - name: Commands
+        run: bash test/run.sh
+      - name: Vet
+        working-directory: drive
+        run: go vet ./... && GOOS=windows go vet ./...
+      - name: Drives, also real ones
+        working-directory: drive
+        run: go test -race -v ./...
+        env:
+          PROCY_TEST_MOUNT: '1'
+      - name: Files of a release
+        run: drive/build.sh 0.0.0-test "$RUNNER_TEMP/release"
+
+  windows:
+    name: Windows (${{ matrix.os }})
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: drive/go.mod
+          cache-dependency-path: drive/go.sum
+      - name: Files of a release
+        shell: bash
+        run: drive/build.sh 0.0.0-test "$RUNNER_TEMP/release"
+      - name: Install them, and WinFsp, as a person does
+        shell: powershell
+        run: |
+          $env:PROCY_INSTALL_FROM = "$env:RUNNER_TEMP\release"
+          Get-Content -Raw "$env:PROCY_INSTALL_FROM\install.ps1" | Invoke-Expression
+          procy version
+          if ($LASTEXITCODE) { throw 'procy does not run' }
+      - name: Install them again
+        shell: powershell
+        run: |
+          $env:PROCY_INSTALL_FROM = "$env:RUNNER_TEMP\release"
+          Get-Content -Raw "$env:PROCY_INSTALL_FROM\install.ps1" | Invoke-Expression
+      - name: Drives, also real ones
+        working-directory: drive
+        run: go test -p 1 -v ./... # one package after the other: they sync a lot, and some measure how long programs wait
+        env:
+          CGO_ENABLED: '0' # as the program is built
+          PROCY_TEST_MOUNT: '1'

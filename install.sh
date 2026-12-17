@@ -111,6 +111,8 @@ main() {
         echo "  - RPORT_HOST / RPORT_CREDENTIALS still work, but consider renaming them in your shell profile"
         echo "    to PROCY_HOST / PROCY_CREDENTIALS."
     fi
+    echo "  - procy mount maps a folder of a client as a drive. It needs FUSE 3 (package 'fuse3'), and downloads the"
+    echo "    program procy-drive when it is used for the first time."
     echo "  - For all changes to take effect, start a new shell or run: source ${shell_profile:-~/.bashrc}"
     echo
 }
