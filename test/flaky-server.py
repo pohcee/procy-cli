@@ -57,7 +57,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.answer(int(step), b'{"errors":[{"title":"planned %s"}]}' % step.encode())
             return
 
-        tunnel = {"lport": "20002", "rport": "22"}
+        tunnel = {"lport": "20002", "rhost": "127.0.0.1", "rport": "22", "acl": "203.0.113.9"}
         status = 200
         if path == "/":  # checkip.amazonaws.com
             body = b"203.0.113.9\n"
