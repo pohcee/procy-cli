@@ -929,3 +929,28 @@ func TestTwoProgramsChangeANewFile(t *testing.T) {
 		})
 	}
 }
+
+// The file of which our changes aren't saved yet is deleted on the device, perhaps by a program here that wrote it again.
+func TestRenameUnsavedFileDeletedOnTheDevice(t *testing.T) {
+	for _, taken := range []bool{false, true} {
+		t.Run(fmt.Sprint("name taken ", taken), func(t *testing.T) {
+			s := fakeserver.New(t)
+			s.Storage.Write("a", "old")
+			want := map[string]string{"b": "new"}
+			if taken {
+				s.Storage.Write("b", "old b")
+			}
+			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
+			p.read("a")
+			p.write("a", "new")
+			s.Storage.Delete("a")
+			p.rename("a", "b")
+			if got := p.read("b"); got != "new" {
+				t.Fatalf("%q", got)
+			}
+			p.settle()
+			p.device(want)
+			p.tells()
+		})
+	}
+}

@@ -645,7 +645,13 @@ func (n *Node) Rename(ctx context.Context, name string, to *Node, newName string
 	if standing == cache.OnlyHere {
 		return v.renameHere(ctx, k, from, to, newName, dest, target, replace, by)
 	}
-	return v.renameThere(ctx, k, from, to, newName, dest, target, replace, by)
+	err = v.renameThere(ctx, k, from, to, newName, dest, target, replace, by)
+	if _, changed := v.c.Changed(from); changed && notFound(err) { // it was deleted there, but not what we make of it
+		if _, gone := v.r.Stat(ctx, from); notFound(gone) {
+			return v.renameHere(ctx, k, from, to, newName, dest, target, replace, by)
+		}
+	}
+	return err
 }
 
 // renameHere renames a file that the device doesn't have yet. So there is nothing to do there: it is saved as dest.
