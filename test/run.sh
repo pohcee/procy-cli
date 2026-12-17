@@ -1065,6 +1065,39 @@ printf '\n# rport-scripts shell completion\nsource %s\n' "'${ROOT}/completion.sh
 "${inst_env[@]}" bash "${ROOT}/uninstall.sh" >/dev/null 2>&1
 assert_not_contains "uninstall.sh removes a legacy rport-scripts completion header" "$(cat "${IHOME}/.bashrc")" "rport-scripts"
 
+echo "# the installer of a release"
+WHOME="${WORK}/whome"
+REL="${WORK}/release"
+mkdir -p "${WHOME}" "${REL}"
+sed 's/@VERSION@/1.2.3/' "${ROOT}/web-install.sh" >"${REL}/install.sh"
+(cd "$ROOT" && tar -czf "${REL}/procy-cli.tar.gz" ./*.sh package.json)
+(cd "$REL" && sha256sum procy-cli.tar.gz >checksums.txt)
+# The commands were installed from a clone before, which may be gone.
+printf 'alias a=b\n\n# procy-cli shell completion\nsource %s\n\nalias c=d\n' "'/gone/completion.sh'" >"${WHOME}/.bashrc"
+web_env=(env -i PATH="${STUBS}:/usr/bin:/bin" HOME="${WHOME}" SHELL=/bin/bash PROCY_INSTALL_FROM="${REL}" PROCY_INSTALL_PACKAGES=no)
+web_install() { "${web_env[@]}" bash <"${REL}/install.sh" >"${WORK}/web.out" 2>&1; }
+web_install
+assert_eq "the installer works through a pipe" 0 "$?"
+WDIR="${WHOME}/.local/share/procy"
+assert_eq "procy leads to the release's commands" "${WDIR}/cli/procy.sh" "$(readlink "${WHOME}/.local/bin/procy")"
+web_rc="$(cat "${WHOME}/.bashrc")"
+assert_contains "completion is that of the release" "$web_rc" "source '${WDIR}/cli/completion.sh'"
+assert_not_contains "completion of a clone before is gone" "$web_rc" "/gone/"
+assert_contains "the rest of .bashrc stays" "$web_rc" $'alias a=b\n\n\nalias c=d'
+assert_contains "the commands are on the PATH" "$web_rc" 'export PATH="$HOME/.local/bin:$PATH"'
+: >"${WDIR}/cli/old-file"
+web_install
+assert_eq "the installer updates" "0 no" "$? $([ -e "${WDIR}/cli/old-file" ] && echo yes || echo no)"
+assert_eq "an update adds nothing to .bashrc" "$web_rc" "$(cat "${WHOME}/.bashrc")"
+: >"${WDIR}/cli/old-file"
+echo x >>"${REL}/procy-cli.tar.gz"
+web_install
+assert_eq "a damaged download is refused" 1 "$?"
+assert_contains "and it says so" "$(cat "${WORK}/web.out")" "damaged"
+assert_eq "what was installed before stays, and nothing else" "cli old-file" "$(ls "$WDIR") $(ls "${WDIR}/cli" | grep old-file)"
+"${web_env[@]}" bash "${WDIR}/cli/uninstall.sh" >/dev/null 2>&1
+assert_eq "uninstall.sh takes its lines out of .bashrc" "" "$(grep -E 'procy|local/bin' "${WHOME}/.bashrc")"
+
 echo
 echo "passed: ${PASS}  failed: ${FAIL}"
 [ "${FAIL}" -eq 0 ]

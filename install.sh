@@ -34,13 +34,13 @@ main() {
     echo
 
     # 1. Check for required commands
-    info "Checking prerequisites (jq, curl, ssh, scp, rsync, sshfs)..."
+    info "Checking prerequisites (jq, curl, ssh, scp; rsync and sshfs for the commands of these names)..."
     command -v jq >/dev/null || fail "'jq' is required but not installed. Please install it."
     command -v curl >/dev/null || fail "'curl' is required but not installed. Please install it."
     command -v ssh >/dev/null || fail "'ssh' is required but not installed. Please install it."
     command -v scp >/dev/null || fail "'scp' is required but not installed. Please install it."
-    command -v rsync >/dev/null || fail "'rsync' is required but not installed. Please install it."
-    command -v sshfs >/dev/null || fail "'sshfs' is required but not installed. Please install it."
+    command -v rsync >/dev/null || warn "'rsync' isn't installed. Only 'procy rsync' needs it."
+    command -v sshfs >/dev/null || warn "'sshfs' isn't installed. Only 'procy sshfs' needs it."
 
     # 2. Ensure installation directory exists
     info "Scripts will be installed to '${BIN_DIR}'."
@@ -76,7 +76,7 @@ main() {
     info "Setting up shell completion..."
     local shell_profile=""
     local current_shell
-    current_shell="$(basename "${SHELL}")"
+    current_shell="$(basename "${SHELL:-bash}")"
 
     if [[ "${current_shell}" == "bash" ]]; then
         shell_profile="${HOME}/.bashrc"
@@ -87,8 +87,23 @@ main() {
     if [ -n "${shell_profile}" ] && [ -f "${shell_profile}" ]; then
         local completion_line="source '${SRC_DIR}/completion.sh'"
         if ! grep -qF -- "${completion_line}" "${shell_profile}"; then
+            # Not also that of another folder, from which the commands were installed before. The file is written, not
+            # replaced, as it may be a link.
+            local profile_now
+            profile_now="$(awk -v header="# procy-cli shell completion" '
+                held { held = 0; if (/^source .*completion\.sh/) next; print header }
+                $0 == header { held = 1; next }
+                { print }
+                END { if (held) print header }' "${shell_profile}")"
+            if [ "${profile_now}" != "$(cat "${shell_profile}")" ]; then
+                printf '%s\n' "${profile_now}" >"${shell_profile}"
+            fi
             printf "\n# procy-cli shell completion\n%s\n" "${completion_line}" >> "${shell_profile}"
             info "Completion script added to '${shell_profile}'."
+        fi
+        if [[ ":$PATH:" != *":${BIN_DIR}:"* ]] && ! grep -qF '.local/bin' "${shell_profile}"; then
+            printf '\n# procy-cli commands\n%s\n' 'export PATH="$HOME/.local/bin:$PATH"' >> "${shell_profile}"
+            info "'${BIN_DIR}' added to the PATH in '${shell_profile}'."
         fi
     fi
     echo
@@ -98,7 +113,11 @@ main() {
     echo
     warn "Please review the following and take action if necessary:"
     if [[ ":$PATH:" != *":${BIN_DIR}:"* ]]; then
-        echo "  - Your PATH does not include '${BIN_DIR}'. Add this to your shell profile:"
+        if [ -n "${shell_profile}" ] && grep -qsF '.local/bin' "${shell_profile}"; then
+            echo "  - Open a new terminal, or run this, so that your shell finds 'procy':"
+        else
+            echo "  - Your PATH does not include '${BIN_DIR}'. Add this to your shell profile:"
+        fi
         echo "    export PATH=\"${BIN_DIR}:\$PATH\""
     fi
     if [ -z "${PROCY_HOST:-${RPORT_HOST:-}}" ] || [ -z "${PROCY_CREDENTIALS:-${RPORT_CREDENTIALS:-}}" ]; then
