@@ -17,7 +17,7 @@
 # request (the last one repeats): ok, a curl exit status (e7), an answer cut short (cut), an HTTP status (503),
 # exist (the server says there is such a tunnel), or
 # lost+<one of these>: the server has created the tunnel, but the answer is that one.
-# STUB_IP: what checkip.amazonaws.com answers (default 203.0.113.9).
+# STUB_IP: the address the server sees the caller at, GET /me/ip (default 203.0.113.9).
 FIXTURES="$(dirname "$(readlink -f "$0")")/../fixtures"
 LOG="${STUB_LOG_DIR}"
 printf '%s\n' "$*" >>"${LOG}/curl.argv"
@@ -39,6 +39,7 @@ while [ $# -gt 0 ]; do
         -K)
             while IFS= read -r line; do
                 case "$line" in
+                    ipv4) touch "${LOG}/ipv4" ;;
                     'user = '*) creds="$(unquote "${line#user = }")" ;;
                     'header = '*)
                         h="$(unquote "${line#header = }")"
@@ -83,11 +84,6 @@ if [ -n "${STUB_FLAKY:-}" ] && [[ "${method} ${url}" == ${STUB_FLAKY} ]]; then
     esac
 fi
 
-if [ "${url}" == "https://checkip.amazonaws.com" ]; then
-    echo "${STUB_IP-203.0.113.9}"
-    exit 0
-fi
-
 # The organization of the request's credentials.
 org=o1
 [[ "$bearer" == orgtok-* ]] && { org="${bearer#orgtok-}"; org="${org%%-*}"; }
@@ -118,6 +114,7 @@ case "${method} ${path}" in
         [ -e "${LOG}/tunnel.created" ] && tunnels="[{\"id\":\"t2\",\"lport\":\"20002\",\"rhost\":\"127.0.0.1\",\"rport\":\"22\",\"acl\":\"${STUB_IP-203.0.113.9}\"${th}}]"
         body="{\"data\":{\"id\":\"c1\",\"name\":\"dev1\",\"connection_state\":\"${STUB_CLIENT_STATE:-connected}\",\"tunnels\":${tunnels}}}" ;;
     "PUT /clients/c1/tunnels?"*) body="{\"data\":{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"2222\"${th}}}" ;;
+    "GET /me/ip") body="$(jq -nc --arg ip "${STUB_IP-203.0.113.9}" '{data: {ip: $ip}}')" ;;
     "GET /vault?filter%5Bclient_id%5D=c1") body='{"data":[{"id":7,"key":"ssh-user"}]}' ;;
     "GET /vault/7") body='{"data":{"value":"admin"}}' ;;
     "GET /clients/c1/ssh-username"|"GET /clients/c1/credentials")

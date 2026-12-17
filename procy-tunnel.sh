@@ -44,9 +44,9 @@ EOF
     exit "$exit_code"
 }
 
-# Find an existing tunnel to the given port of the remote host, or of the client itself if none is given. Only a
-# tunnel that lets my_ip in and isn't open to everyone counts: any other would turn the caller away, or leave the
-# device open to more people than the caller expects. Prints the tunnel's JSON object, or nothing if not found.
+# Find an existing tunnel to the given port of the remote host, or of the client itself if none is given, that lets
+# my_ip in. One for my_ip alone comes first, then one for a list that includes it, then one open to everyone.
+# Prints the tunnel's JSON object, or nothing if not found.
 find_tunnel() {
     local client_info_json="$1"
     local remote_port="$2"
@@ -59,17 +59,18 @@ find_tunnel() {
             then reduce .[] as $n (0; . * 256 + ($n | tonumber)) else null end;
         def entries: (.acl // "") | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""));
         def open_to_all: entries | length == 0 or any(.[]; . == "0.0.0.0/0" or . == "::/0" or . == "0.0.0.0" or . == "::");
-        def lets_in($ip): any(entries[]; . == $ip or (split("/") as $e
+        def lists($ip): any(entries[]; . == $ip or (split("/") as $e
             | ($e[0] | ipv4) as $network | ($ip | ipv4) as $address | ($e[1] // "32") as $bits
             | $network != null and $address != null and ($bits | test("^[0-9]{1,2}$")) and ($bits | tonumber) <= 32
             and (pow(2; 32 - ($bits | tonumber)) as $size | ($network / $size | floor) == ($address / $size | floor))));
+        def rank: if entries == [$my_ip] then 0 elif open_to_all then 2 elif lists($my_ip) then 1 else null end;
         def to_host: if $remote_host != "" then .rhost == $remote_host
             else (.rhost // "" | ascii_downcase) as $h | any("", "localhost", "127.0.0.1", "::1", "0.0.0.0"; . == $h) end;
-        first(.data.tunnels[]? | select((.rport | tonumber?) == $remote_port and to_host
-            and (open_to_all | not) and lets_in($my_ip))) // empty' <<<"${client_info_json}"
+        [.data.tunnels[]? | select((.rport | tonumber?) == $remote_port and to_host and rank != null)]
+            | sort_by(rank) | .[0] // empty' <<<"${client_info_json}"
 }
 
-# Whether the text is an IPv4 or IPv6 address (and not, say, the page of a hotel's network).
+# Whether the text is an IPv4 or IPv6 address.
 is_ip_address() {
     local n='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])'
     local ipv4="^${n}\\.${n}\\.${n}\\.${n}\$"
@@ -77,28 +78,15 @@ is_ip_address() {
     [[ "$1" =~ $ipv4 || "$1" =~ $ipv6 ]]
 }
 
-# Print this computer's public IP address: only connections from it are let into the tunnel.
-public_ip() {
-    local try rc ip why
-    for try in 1 2 3; do
-        rc=0
-        ip=$(curl -s -f --connect-timeout 5 --max-time 8 https://checkip.amazonaws.com) || rc=$?
-        ip="${ip%$'\r'}"
-        if [ "$rc" -ne 0 ]; then
-            why="curl error ${rc}"
-        elif is_ip_address "$ip"; then
-            echo "$ip"
-            return 0
-        else
-            why="the answer is not an IP address"
-        fi
-        # 22 is an HTTP error; anything else that won't pass (a certificate that isn't trusted) ends it
-        [ "$rc" -eq 0 ] || [ "$rc" -eq 22 ] || procy_curl_transient "$rc" || break
-        [ "$try" -eq 3 ] && break
-        procy_notice "could not look up the public IP address (${why}); trying again ($((try + 1)) of 3)..."
-        procy_retry_pause "$try"
-    done
-    fail "Could not determine public IP address, which the tunnel is limited to: no usable answer from checkip.amazonaws.com (${why})."
+# Print the address the Procy server sees this computer at: new tunnels let only that one in. It is asked over IPv4,
+# because tunnels listen on IPv4 only.
+own_address() {
+    local answer ip
+    answer=$(PROCY_CURL_IPV4=1 procy_api GET /me/ip)
+    ip=$(jq -r '.data.ip? // empty' <<<"$answer" 2>/dev/null) || ip=""
+    [[ "$ip" == ::ffff:*.* ]] && ip="${ip#::ffff:}"
+    is_ip_address "$ip" || fail "Could not create a tunnel: ${PROCY_HOST} did not say which address this computer has, which the tunnel is limited to."
+    echo "$ip"
 }
 
 # Whether a request with this curl exit status and HTTP status may have been carried out although it failed.
@@ -166,7 +154,7 @@ main() {
 
     # 5. Check for an existing matching tunnel or create a new one
     local my_ip tunnel_info_json
-    my_ip=$(public_ip)
+    my_ip=$(own_address)
     tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}" "${my_ip}")
     if [ -z "${tunnel_info_json}" ]; then
         local endpoint

@@ -95,10 +95,11 @@ procy_curl_quote() {
     printf '"%s"' "$s"
 }
 
-# The curl config for an auth type (basic | bearer | none) and secret.
+# The curl config for an auth type (basic | bearer | none) and secret. PROCY_CURL_IPV4=1: connect over IPv4 only.
 procy_curl_config() {
     local auth_type="$1" secret="$2"
     printf 'user-agent = "procy-cli"\n'
+    [ -n "${PROCY_CURL_IPV4:-}" ] && printf 'ipv4\n'
     case "$auth_type" in
         basic) printf 'user = %s\n' "$(procy_curl_quote "$secret")" ;;
         bearer) printf 'header = %s\n' "$(procy_curl_quote "Authorization: Bearer ${secret}")" ;;

@@ -38,7 +38,7 @@ run() {
     : >"${WORK}/jq.argv"
     : >"${WORK}/ssh.log"
     : >"${WORK}/sleep.log"
-    rm -f "${WORK}/login.count" "${WORK}/flaky.count" "${WORK}/tunnel.created"
+    rm -f "${WORK}/login.count" "${WORK}/flaky.count" "${WORK}/tunnel.created" "${WORK}/ipv4"
     local envs=()
     while [[ "${1:-}" == *=* ]]; do envs+=("$1"); shift; done
     env -i PATH="${STUBS}:/usr/local/bin:/usr/bin:/bin" HOME="${WORK}/home" STUB_LOG_DIR="${WORK}" \
@@ -142,37 +142,39 @@ assert_eq "rport-tunnel remote_host stdout is byte-identical" "$NEW_REMOTE_OUT" 
 assert_eq "rport-tunnel remote_host stdout is exactly host|port (golden)" "node3.example|20002" "$OUT"
 assert_contains "remote_host mode PUTs remote=host:port, scheme=other, the ACL and a 60 min idle timeout" "$CURL_LOG" "PUT https://old.example/api/v1/clients/c1/tunnels?remote=192.168.1.50%3A104&scheme=other&acl=203.0.113.9&idle-timeout-minutes=60&protocol=tcp"
 
-# An existing tunnel is used only if it lets this address in, not everyone, and leads to the machine asked for.
+# An existing tunnel is used only if it lets this address in and leads to the machine asked for.
 # tunnel LPORT RHOST ACL: one tunnel to port 22 as JSON; ACL is a JSON value.
 tunnel() { printf '{"id":"t%s","lport":"%s","rhost":"%s","rport":"22","acl":%s}' "$1" "$1" "$2" "$3"; }
 puts() { grep -c '^PUT' <<<"$CURL_LOG"; }
-for acl in null '""' '" "' '"0.0.0.0/0"' '"203.0.113.9,0.0.0.0/0"' '"198.51.100.1"' '"203.0.113.0/29"' '"203.0.113.90"' \
+for acl in '"198.51.100.1"' '"203.0.113.0/29"' '"203.0.113.90"' \
     '"203.0.113.9/33"' '"2001:db8::1"'; do
     run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 "$acl")]" "${ROOT}/procy-tunnel.sh" dev1
     assert_eq "a tunnel for ${acl} is not reused" "0:admin|new.example|20002:1" "$RC:$OUT:$(puts)"
 done
 run "${NEW[@]}" STUB_TUNNELS='[{"id":"t5","lport":"20005","rhost":"127.0.0.1","rport":"22"}]' "${ROOT}/procy-tunnel.sh" dev1
-assert_eq "a tunnel without a list is not reused" "0:admin|new.example|20002:1" "$RC:$OUT:$(puts)"
-for acl in '"203.0.113.9"' '"203.0.113.9/32"' '"203.0.113.0/24"' '"198.51.100.1, 203.0.113.9"'; do
+assert_eq "a tunnel without a list is reused" "0:admin|new.example|20005:0" "$RC:$OUT:$(puts)"
+for acl in null '""' '"0.0.0.0/0"' '"203.0.113.9"' '"203.0.113.9/32"' '"203.0.113.0/24"' '"198.51.100.1, 203.0.113.9"'; do
     run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 "$acl")]" "${ROOT}/procy-tunnel.sh" dev1
     assert_eq "a tunnel for ${acl} is reused" "0:admin|new.example|20005:0" "$RC:$OUT:$(puts)"
 done
 run "${NEW[@]}" STUB_IP=2001:db8::1 STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 '"2001:db8::1"')]" "${ROOT}/procy-tunnel.sh" dev1
 assert_eq "a tunnel for the same IPv6 address is reused" "0:admin|new.example|20005:0" "$RC:$OUT:$(puts)"
-MINE='"203.0.113.9"'
+MINE='"203.0.113.9"' OTHER='"198.51.100.1"'
+run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 '"203.0.113.0/24"'),$(tunnel 20006 127.0.0.1 "$MINE")]" "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "the one for this address alone comes first" "0:admin|new.example|20006:0" "$RC:$OUT:$(puts)"
 run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 192.168.1.50 "$MINE")]" "${ROOT}/procy-tunnel.sh" dev1
 assert_eq "a tunnel to another machine is not taken for the device's" "0:admin|new.example|20002:1" "$RC:$OUT:$(puts)"
 ALL="[$(tunnel 20005 127.0.0.1 null),$(tunnel 20006 127.0.0.1 '"198.51.100.1"'),$(tunnel 20007 192.168.1.50 "$MINE"),$(tunnel 20008 127.0.0.1 "$MINE")]"
 run "${NEW[@]}" STUB_TUNNELS="$ALL" "${ROOT}/procy-tunnel.sh" dev1
-assert_eq "of several, the one that fits is reused" "0:admin|new.example|20008:0" "$RC:$OUT:$(puts)"
+assert_eq "of several, the one for this address is reused, not the open one" "0:admin|new.example|20008:0" "$RC:$OUT:$(puts)"
 run "${NEW[@]}" STUB_TUNNELS="$ALL" "${ROOT}/procy-tunnel.sh" dev1 22 192.168.1.50
 assert_eq "also to a machine behind the device" "0:new.example|20007:0" "$RC:$OUT:$(puts)"
 run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 192.168.1.50 null)]" "${ROOT}/procy-tunnel.sh" dev1 22 192.168.1.50
-assert_eq "where an open one is not reused either" "0:new.example|20002:1" "$RC:$OUT:$(puts)"
+assert_eq "where an open one is reused too" "0:new.example|20005:0" "$RC:$OUT:$(puts)"
 PUT="PUT https://new.example/api/v1/clients/c1/tunnels*"
-run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 null)]" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=e56,ok "${ROOT}/procy-tunnel.sh" dev1
-assert_eq "nor after an unclear answer" "admin|new.example|20002:2" "$OUT:$(puts)"
-run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 null)]" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=exist "${ROOT}/procy-tunnel.sh" dev1
+run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 "$OTHER")]" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=e56,ok "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "one for another address is not used after an unclear answer" "admin|new.example|20002:2" "$OUT:$(puts)"
+run "${NEW[@]}" STUB_TUNNELS="[$(tunnel 20005 127.0.0.1 "$OTHER")]" STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=exist "${ROOT}/procy-tunnel.sh" dev1
 assert_eq "nor when the server says that one exists" "1::1" "$RC:$OUT:$(puts)"
 run "${NEW[@]}" STUB_NO_TUNNELS=1 STUB_FLAKY="$PUT" STUB_FLAKY_SEQ=lost+exist "${ROOT}/procy-tunnel.sh" dev1
 assert_eq "then one that fits is used" "admin|new.example|20002:1" "$OUT:$(puts)"
@@ -231,14 +233,20 @@ for step in e60 400 401 403 423 429 500; do
     assert_contains "with a message (${step})" "$ERR" "❌ Error:"
 done
 
-IP="GET https://checkip.amazonaws.com"
-run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e6,e22,ok "${ROOT}/procy-tunnel.sh" dev1
-assert_eq "the public IP address is looked up three times" "admin|new.example|20002" "$OUT"
+IP="GET https://new.example/api/v1/me/ip"
+run "${NT[@]}" "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "the address comes from the Procy server, and nobody else is asked" "1:0" \
+    "$(grep -cF "$IP" <<<"$CURL_LOG"):$(grep -cv ' https://new.example/api/v1/' <<<"$CURL_LOG")"
+if [ -e "${WORK}/ipv4" ]; then ok "it asks over IPv4, as tunnels have no IPv6"; else not_ok "it asks over IPv4, as tunnels have no IPv6"; fi
+run "${NEW[@]}" "${ROOT}/procy-clients.sh" --json
+if [ -e "${WORK}/ipv4" ]; then not_ok "other requests may use IPv6"; else ok "other requests may use IPv6"; fi
+run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e6,503,ok "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "the address is asked for again after a passing failure" "admin|new.example|20002" "$OUT"
 run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e28 "${ROOT}/procy-tunnel.sh" dev1
-assert_eq "without it there is no tunnel" "1::3:0" "$RC:$OUT:$(grep -c "^$IP" <<<"$CURL_LOG"):$(grep -c '^PUT' <<<"$CURL_LOG")"
-assert_contains "and it says why" "$ERR" "Could not determine public IP address, which the tunnel is limited to: no usable answer from checkip.amazonaws.com (curl error 28)."
-run "${NT[@]}" STUB_FLAKY="$IP" STUB_FLAKY_SEQ=e60 "${ROOT}/procy-tunnel.sh" dev1
-assert_eq "a certificate error there is final" "1:1" "$RC:$(grep -c "^$IP" <<<"$CURL_LOG")"
+assert_eq "without it there is no tunnel" "1::4:0" "$RC:$OUT:$(grep -cF "$IP" <<<"$CURL_LOG"):$(grep -c '^PUT' <<<"$CURL_LOG")"
+assert_contains "and it says why" "$ERR" "Cannot reach new.example (curl error 28)."
+run "${NT[@]}" STUB_IP=::ffff:203.0.113.9 "${ROOT}/procy-tunnel.sh" dev1
+assert_contains "an IPv4 address written as IPv6 is used as IPv4" "$CURL_LOG" "acl=203.0.113.9&"
 for ip in 198.51.100.255 2001:db8::1 ::ffff:c000:201 1:2:3:4:5:6:7:8; do
     run "${NT[@]}" STUB_IP="$ip" "${ROOT}/procy-tunnel.sh" dev1
     assert_contains "${ip} is an address" "$CURL_LOG" "acl=${ip}&"
@@ -259,7 +267,7 @@ if command -v python3 >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; the
     F="${WORK}/flaky"
     mkdir -p "${F}/home" "${F}/bin"
     openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=flaky.example -keyout "${F}/key" -out "${F}/cert" \
-        -addext "subjectAltName=DNS:flaky.example,DNS:checkip.amazonaws.com" 2>/dev/null
+        -addext "subjectAltName=DNS:flaky.example" 2>/dev/null
     python3 "${ROOT}/test/flaky-server.py" "${F}/cert" "${F}/key" "$F" &
     FLAKY_PID=$!
     trap 'kill "${FLAKY_PID}" 2>/dev/null; rm -rf "${WORK}"' EXIT
@@ -288,7 +296,7 @@ if command -v python3 >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; the
     done
     flaky "ok ok ok ok lost" "${ROOT}/procy-tunnel.sh" dev1
     assert_eq "a tunnel whose answer got lost is found" "admin|flaky.example|20002" "$OUT"
-    assert_eq "and not created twice" "GET /clients;GET /clients/c1;GET /clients/c1/ssh-username;GET /;PUT /clients/c1/tunnels;GET /clients/c1;" "$REQUESTS"
+    assert_eq "and not created twice" "GET /clients;GET /clients/c1;GET /clients/c1/ssh-username;GET /me/ip;PUT /clients/c1/tunnels;GET /clients/c1;" "$REQUESTS"
     flaky "ok drop 503 cut ok" "${ROOT}/procy.sh" login --host flaky.example
     assert_eq "procy login survives failed polls" 0 "$RC"
     assert_contains "and signs in" "$ERR" "Signed in to flaky.example as jo"
