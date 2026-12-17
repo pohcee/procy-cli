@@ -52,6 +52,7 @@ Commands (the procy-* commands, same arguments):
   credentials CLIENT [--json]
                      A client's saved credentials, without their secrets.
   help [COMMAND]     This help, or a command's.
+  version            Show the version of this CLI (also: procy --version).
 
 Options:
   --org ORG          Organization (id or name) for this command; needs a session (procy login).
@@ -423,6 +424,18 @@ cmd_org() {
     esac
 }
 
+cmd_version() {
+    case "${1:-}" in
+        -h|--help) echo "Usage: procy version"; echo "  Show the version of this CLI."; exit 0 ;;
+        "") ;;
+        *) fail "procy version takes no arguments." ;;
+    esac
+    local version
+    version="$(procy_version)"
+    [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version isn't known."
+    echo "$version"
+}
+
 main() {
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -433,6 +446,7 @@ main() {
             --host) [ -z "${2:-}" ] && fail "--host needs a value."; export PROCY_HOST_ARG="$2"; shift ;;
             --host=*) export PROCY_HOST_ARG="${1#--host=}" ;;
             -h|--help) usage 0 ;;
+            --version) cmd_version; exit 0 ;;
             --) shift; break ;;
             -*) fail "Unknown option: $1 (see procy help)" ;;
             *) break ;;
@@ -449,6 +463,7 @@ main() {
         whoami) cmd_whoami "$@" ;;
         orgs) cmd_orgs "$@" ;;
         org) cmd_org "$@" ;;
+        version) cmd_version "$@" ;;
         help)
             if [ $# -eq 0 ]; then usage 0; fi
             if is_subcommand "$1"; then
@@ -457,7 +472,7 @@ main() {
                 exec "$target" --help
             fi
             case "$1" in
-                login|logout|whoami|orgs|org) "cmd_$1" --help ;;
+                login|logout|whoami|orgs|org|version) "cmd_$1" --help ;;
                 *) fail "Unknown command: $1 (see procy help)" ;;
             esac
             ;;

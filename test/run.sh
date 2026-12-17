@@ -656,6 +656,8 @@ pcomp_out="$(HOME="${CHOME}" PATH="${STUBS}:/usr/bin:/bin" bash -c '
     c procy --org=Acme scp dev1:/x de
     c procy help tu
     c procy cre
+    c procy vers
+    c procy --vers
     c procy credentials de
 ' _ "${ROOT}/completion.sh" 2>&1)"
 assert_not_contains "completion is registered for procy" "$pcomp_out" "missing:procy"
@@ -667,6 +669,8 @@ assert_contains "procy --profile completes profiles" "$pcomp_out" "procy --profi
 assert_contains "procy org use completes organizations" "$pcomp_out" "procy org use B=>Beta"
 assert_contains "procy scp stops after a remote arg" "$pcomp_out" "procy --org=Acme scp dev1:/x de=>none"
 assert_contains "procy completes the credentials command" "$pcomp_out" "procy cre=>credentials"
+assert_contains "procy completes the version command" "$pcomp_out" "procy vers=>version"
+assert_contains "procy completes --version" "$pcomp_out" "procy --vers=>--version"
 assert_contains "procy credentials completes client names" "$pcomp_out" "procy credentials de=>dev1 dev2"
 assert_contains "procy help completes commands" "$pcomp_out" "procy help tu=>tunnel"
 
@@ -682,11 +686,27 @@ run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "$P" ssh dev1 uptime
 assert_contains "procy ssh connects through the tunnel" "$SSH_LOG" "ssh://admin@node2.example:20001 uptime"
 run "$P" help
 assert_eq "procy help exits 0" 0 "$RC"
-for c in login logout whoami orgs "org use" clients ssh rdp scp rsync sshfs tunnel status metadata credentials; do
+for c in login logout whoami orgs "org use" clients ssh rdp scp rsync sshfs tunnel status metadata credentials version; do
     assert_contains "procy help lists ${c}" "$OUT" "  ${c}"
 done
 run "$P" help tunnel
 assert_contains "procy help tunnel shows procy-tunnel's help" "$OUT" "Create or reuse a tunnel"
+VERSION="$(jq -r .version "${ROOT}/package.json")"
+run "$P" version
+assert_eq "procy version prints the version" "0:${VERSION}" "$RC:$OUT"
+run "$P" --version
+assert_eq "procy --version prints the version" "0:${VERSION}" "$RC:$OUT"
+ln -s "$P" "${WORK}/procy-link"
+run "${WORK}/procy-link" version
+assert_eq "procy version works through a link" "0:${VERSION}" "$RC:$OUT"
+run "$P" version extra
+assert_contains "procy version takes no arguments" "$RC:$ERR" "procy version takes no arguments"
+run "$P" help version
+assert_contains "procy help version shows its help" "$RC:$OUT" "0:Usage: procy version"
+mkdir "${WORK}/nopackage"
+cp "${ROOT}/procy.sh" "${ROOT}/procy-utils.sh" "${WORK}/nopackage"
+run "${WORK}/nopackage/procy.sh" version
+assert_contains "procy version without package.json fails" "$RC:$ERR" "1:❌ Error: package.json is missing"
 run "$P" frobnicate
 assert_eq "procy with an unknown command exits 1" 1 "$RC"
 assert_contains "procy names the unknown command" "$ERR" "Unknown command: frobnicate"

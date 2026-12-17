@@ -124,7 +124,7 @@ _procy_main_completion() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]:-}"
-    local commands="login logout whoami orgs org help clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials"
+    local commands="login logout whoami orgs org help version clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials"
 
     # Find the command word, skipping the global options and their values.
     i=1
@@ -149,7 +149,7 @@ _procy_main_completion() {
             --host) ;;
             *)
                 if [[ "$cur" == -* ]]; then
-                    COMPREPLY=($(compgen -W "--org --profile --host --help" -- "$cur"))
+                    COMPREPLY=($(compgen -W "--org --profile --host --help --version" -- "$cur"))
                 else
                     COMPREPLY=($(compgen -W "$commands" -- "$cur"))
                 fi
