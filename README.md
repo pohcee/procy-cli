@@ -384,6 +384,8 @@ With `python3` and `openssl`, some also run the real `curl` against a local serv
 answers short (`test/flaky-server.py`).
 
 The program for drives has its own: `cd drive && go test ./...`. Those that map real drives need FUSE 3 or WinFsp.
+Some save files in random orders: `PROCY_TEST_SEEDS=5000 go test -run TestRandom ./internal/vfs` tries more of them, and
+`PROCY_TEST_SEED=12` only the one that failed.
 
 ## Contributing
 
