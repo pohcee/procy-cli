@@ -285,6 +285,9 @@ $ procy-sshfs client-01:/home/admin /mnt/remote
 Map a folder of a device, or a share on its network, as a drive of this computer. It works through the Procy server, so
 the device needs no open port, and a device with Windows needs no SSH.
 
+This is a beta: keep a backup of important files, and [tell us](https://github.com/pohcee/procy-cli/issues) if something
+goes wrong.
+
 ```
 $ procy mount web-01:/var/www ~/www              # a folder of a device
 $ procy mount web-01://nas/projects ~/projects   # a share (SMB) that the device can reach
