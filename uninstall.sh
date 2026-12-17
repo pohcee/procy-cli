@@ -51,7 +51,7 @@ main() {
     info "Removing shell completion..."
     local shell_profile=""
     local current_shell
-    current_shell="$(basename "${SHELL}")"
+    current_shell="$(basename "${SHELL:-bash}")"
 
     if [[ "${current_shell}" == "bash" ]]; then
         shell_profile="${HOME}/.bashrc"
@@ -65,6 +65,10 @@ main() {
         # Current header and the one older (rport-scripts) installs wrote.
         local completion_header_pattern="# procy-cli shell completion"
         local legacy_header_pattern="# rport-scripts shell completion"
+        local path_header_pattern="# procy-cli commands"
+        if grep -q "^${path_header_pattern}\$" "${shell_profile}"; then
+            sed -i.bak "/^${path_header_pattern}\$/,+1d" "${shell_profile}"
+        fi
         if grep -q -e "${completion_header_pattern}" -e "${legacy_header_pattern}" -e "${completion_line_pattern}" "${shell_profile}"; then
             sed -i.bak -e "/${completion_header_pattern}/d" -e "/${legacy_header_pattern}/d" -e "/${completion_line_pattern}/d" "${shell_profile}"
             info "Completion script removed from '${shell_profile}'."
@@ -112,6 +116,9 @@ main() {
         echo "    '${SRC_DIR}/procy.sh logout' (before deleting this directory), then remove ${config_dir}."
     elif [ -f "${config_dir}/credentials" ]; then
         echo "  - ${config_dir}/credentials holds your profiles' API tokens; remove it if you no longer need them."
+    fi
+    if [ "${SRC_DIR}" == "${XDG_DATA_HOME:-${HOME}/.local/share}/procy/cli" ]; then
+        echo "  - After that, delete the folder of the commands: rm -r '${SRC_DIR}'"
     fi
     echo "  - For all changes to take effect, start a new shell or run: source ${shell_profile:-~/.bashrc}"
     echo

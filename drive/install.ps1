@@ -1,6 +1,6 @@
 # Installs procy.exe for the person who runs it, and WinFsp, the driver that drives need on Windows:
 #
-#   irm https://github.com/pohcee/procy-cli/releases/latest/download/install.ps1 | iex
+#   irm https://procy.sh/install-cli.ps1 | iex
 #
 # Only WinFsp needs an administrator. PROCY_INSTALL_FROM names a folder with the files of a release, to install without
 # GitHub.

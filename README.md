@@ -4,19 +4,39 @@ The Procy command line: bash helper scripts with integrated command line complet
 
 ## Installation
 
-Simply run the installer. It will check for prerequisites and guide you through the setup.
+**Linux** (run it again to update):
 
 ```bash
-./install.sh
+curl -fsSL https://procy.sh/install-cli | bash
 ```
 
-It links `procy` and the `procy-*` commands into `~/.local/bin` and adds shell completion (bash). Then sign in:
+**Windows**, in PowerShell (run it again to update):
+
+```powershell
+irm https://procy.sh/install-cli.ps1 | iex
+```
+
+Then sign in to your server:
 
 ```bash
 procy login --host procy.yourcompany.com
 ```
 
-`./uninstall.sh` removes the commands and the completion again (run `procy logout` first to revoke your session).
+On Linux this installs the newest release for you alone: the `procy` and `procy-*` commands in `~/.local/bin`, with shell
+completion (bash). Missing packages (`jq`, the SSH client, `rsync`, `sshfs`, `fuse3`) are installed with the package
+manager of Debian, Ubuntu, Fedora, openSUSE, Arch and their relatives, for which `sudo` may ask for your password. Set
+`PROCY_INSTALL_PACKAGES=no` to only be told which are missing. On Windows, `procy.exe` signs in and maps
+[drives](#procy-mount-procy-unmount-procy-mounts); it doesn't have the other commands.
+
+Both short addresses lead to the files `install.sh` and `install.ps1` of the
+[newest release](https://github.com/pohcee/procy-cli/releases/latest), in case you want to read them first.
+
+To install from a clone of this repository instead, run `./install.sh` in it.
+
+### Removing it
+
+Run `procy logout` first to revoke your session, then `~/.local/share/procy/cli/uninstall.sh` (or `./uninstall.sh` in your
+clone), which removes the commands and the completion.
 
 ## Signing in
 
