@@ -3,7 +3,7 @@
 # (bearer) to $STUB_LOG_DIR/curl.log, its own command line to curl.argv, request bodies to curl.body, and answers
 # from fixtures. Credentials are read from the -K config file, as procy_curl passes them.
 # Knobs: STUB_HTTP_CODE (default 200), STUB_CLIENT_STATE (default connected), STUB_NO_TUNNELS=1 (client has no
-# tunnels), STUB_TUNNEL_HOST (tunnel_host on tunnels; "null" for JSON null; unset to omit the field).
+# tunnels), STUB_TUNNELS (its tunnels, as JSON), STUB_TUNNEL_HOST (tunnel_host on tunnels; "null" for JSON null; unset to omit the field).
 # SSH username and credentials: unset, the server is an older one without these routes (plain text 404).
 # STUB_SSH_USERNAME (the answer's username; may be empty), STUB_CREDENTIALS (the JSON list), and STUB_ROUTE_ERR for both
 # routes: forbidden (403), no_device (the API's 404), method (405), server (500), down (no connection).
@@ -14,7 +14,8 @@
 # other token are o1, "orgtok-<org>-<n>" are <org>. Clients by name: dev1 in o1 (and for basic auth); far2 in
 # o2 only; dup in o2 and o3.
 # Failures: STUB_FLAKY is a glob for "<METHOD> <URL>" and STUB_FLAKY_SEQ a comma list with one step per matching
-# request (the last one repeats): ok, a curl exit status (e7), an answer cut short (cut), an HTTP status (503), or
+# request (the last one repeats): ok, a curl exit status (e7), an answer cut short (cut), an HTTP status (503),
+# exist (the server says there is such a tunnel), or
 # lost+<one of these>: the server has created the tunnel, but the answer is that one.
 # STUB_IP: what checkip.amazonaws.com answers (default 203.0.113.9).
 FIXTURES="$(dirname "$(readlink -f "$0")")/../fixtures"
@@ -73,6 +74,9 @@ if [ -n "${STUB_FLAKY:-}" ] && [[ "${method} ${url}" == ${STUB_FLAKY} ]]; then
     fi
     case "$step" in
         ok) ;;
+        exist)
+            printf '{"errors":[{"code":"ERR_CODE_TUNNEL_TO_PORT_EXIST","title":"Tunnel to port 22 already exists."}]}\n400'
+            exit 0 ;;
         e*) [ "${want_code}" -eq 1 ] && printf '\n000'; exit "${step#e}" ;;
         cut) printf '{"data":[{"partial'; [ "${want_code}" -eq 1 ] && printf '\n200'; exit 18 ;;
         *) printf '<html>stub %s</html>' "$step"; [ "${want_code}" -eq 1 ] && printf '\n%s' "$step"; exit 0 ;;
@@ -108,9 +112,10 @@ case "${method} ${path}" in
         esac
         ;;
     "GET /clients/c1")
-        tunnels="[{\"id\":\"t1\",\"lport\":\"20001\",\"rport\":\"22\"${th}}]"
+        tunnels="[{\"id\":\"t1\",\"lport\":\"20001\",\"rhost\":\"127.0.0.1\",\"rport\":\"22\",\"acl\":\"203.0.113.9\"${th}}]"
+        [ -n "${STUB_TUNNELS:-}" ] && tunnels="${STUB_TUNNELS}"
         [ -n "${STUB_NO_TUNNELS:-}" ] && tunnels="[]"
-        [ -e "${LOG}/tunnel.created" ] && tunnels="[{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"22\"${th}}]"
+        [ -e "${LOG}/tunnel.created" ] && tunnels="[{\"id\":\"t2\",\"lport\":\"20002\",\"rhost\":\"127.0.0.1\",\"rport\":\"22\",\"acl\":\"${STUB_IP-203.0.113.9}\"${th}}]"
         body="{\"data\":{\"id\":\"c1\",\"name\":\"dev1\",\"connection_state\":\"${STUB_CLIENT_STATE:-connected}\",\"tunnels\":${tunnels}}}" ;;
     "PUT /clients/c1/tunnels?"*) body="{\"data\":{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"2222\"${th}}}" ;;
     "GET /vault?filter%5Bclient_id%5D=c1") body='{"data":[{"id":7,"key":"ssh-user"}]}' ;;

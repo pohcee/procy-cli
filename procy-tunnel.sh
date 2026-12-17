@@ -44,20 +44,29 @@ EOF
     exit "$exit_code"
 }
 
-# Find an existing tunnel matching the given remote port (and, if given,
-# remote host). Prints the tunnel's JSON object, or nothing if not found.
+# Find an existing tunnel to the given port of the remote host, or of the client itself if none is given. Only a
+# tunnel that lets my_ip in and isn't open to everyone counts: any other would turn the caller away, or leave the
+# device open to more people than the caller expects. Prints the tunnel's JSON object, or nothing if not found.
 find_tunnel() {
     local client_info_json="$1"
     local remote_port="$2"
     local remote_host="$3"
+    local my_ip="$4"
 
-    if [ -n "${remote_host}" ]; then
-        echo "${client_info_json}" | jq -c --arg remote_host "${remote_host}" --argjson remote_port "${remote_port}" \
-            'first(.data.tunnels[]? | select(.rhost == $remote_host and (.rport | tonumber?) == $remote_port)) // empty'
-    else
-        echo "${client_info_json}" | jq -c --argjson remote_port "${remote_port}" \
-            'first(.data.tunnels[]? | select((.rport | tonumber?) == $remote_port)) // empty'
-    fi
+    jq -c --arg remote_host "${remote_host}" --argjson remote_port "${remote_port}" --arg my_ip "${my_ip}" '
+        # An IPv4 address as a number, or null for anything else.
+        def ipv4: split(".") | if length == 4 and all(.[]; test("^[0-9]{1,3}$") and tonumber <= 255)
+            then reduce .[] as $n (0; . * 256 + ($n | tonumber)) else null end;
+        def entries: (.acl // "") | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""));
+        def open_to_all: entries | length == 0 or any(.[]; . == "0.0.0.0/0" or . == "::/0" or . == "0.0.0.0" or . == "::");
+        def lets_in($ip): any(entries[]; . == $ip or (split("/") as $e
+            | ($e[0] | ipv4) as $network | ($ip | ipv4) as $address | ($e[1] // "32") as $bits
+            | $network != null and $address != null and ($bits | test("^[0-9]{1,2}$")) and ($bits | tonumber) <= 32
+            and (pow(2; 32 - ($bits | tonumber)) as $size | ($network / $size | floor) == ($address / $size | floor))));
+        def to_host: if $remote_host != "" then .rhost == $remote_host
+            else (.rhost // "" | ascii_downcase) as $h | any("", "localhost", "127.0.0.1", "::1", "0.0.0.0"; . == $h) end;
+        first(.data.tunnels[]? | select((.rport | tonumber?) == $remote_port and to_host
+            and (open_to_all | not) and lets_in($my_ip))) // empty' <<<"${client_info_json}"
 }
 
 # Whether the text is an IPv4 or IPv6 address (and not, say, the page of a hotel's network).
@@ -156,12 +165,10 @@ main() {
     fi
 
     # 5. Check for an existing matching tunnel or create a new one
-    local tunnel_info_json
-    tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}")
+    local my_ip tunnel_info_json
+    my_ip=$(public_ip)
+    tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}" "${my_ip}")
     if [ -z "${tunnel_info_json}" ]; then
-        local my_ip
-        my_ip=$(public_ip)
-
         local endpoint
         endpoint="/clients/${client_id}/tunnels?remote=$(urlencode "${remote_param}")&scheme=${scheme}&acl=${my_ip}&idle-timeout-minutes=${idle_timeout_minutes}&protocol=tcp"
         local tunnel_response_raw http_code tunnel_response rc try why
@@ -180,7 +187,7 @@ main() {
             procy_notice "no clear answer when creating the tunnel (${why}); checking whether it exists..."
             procy_retry_pause 3
             client_info_json=$(procy_api "GET" "/clients/${client_id}")
-            tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}")
+            tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}" "${my_ip}")
             [ -n "${tunnel_info_json}" ] && break
         done
     fi
@@ -192,7 +199,7 @@ main() {
         if [ "$http_code" -eq 400 ] && echo "${tunnel_response}" | jq -e '.errors[] | select(.code == "ERR_CODE_TUNNEL_TO_PORT_EXIST")' >/dev/null 2>&1; then
             # Tunnel already exists, fetch fresh client info and get the tunnel
             client_info_json=$(procy_api "GET" "/clients/${client_id}")
-            tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}")
+            tunnel_info_json=$(find_tunnel "${client_info_json}" "${remote_port}" "${remote_host}" "${my_ip}")
             [ -z "${tunnel_info_json}" ] && fail "Tunnel to ${remote_param} exists but could not retrieve its details."
         elif [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
             local err_msg
