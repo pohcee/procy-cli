@@ -173,7 +173,7 @@ Please move scripts and profiles to the new names; the old ones will be removed 
 Besides `login`, `logout`, `whoami`, `orgs` and `org use`, every `procy-*` command below is a subcommand with the
 same arguments and output: `procy clients`, `procy ssh client-01`, `procy rdp client-01`, `procy scp ...`, `procy rsync ...`,
 `procy sshfs ...`, `procy tunnel ...`, `procy mount ...`, `procy unmount ...`, `procy mounts`, `procy status`, `procy metadata ...`, `procy credentials ...`.
-`procy help [command]` shows the help.
+`procy help [command]` shows the help, `procy version` (or `procy --version`) the version of the CLI.
 The `procy-*` commands keep working on their own and use the same credentials (`PROCY_ORG` and `PROCY_PROFILE`
 select an organization or profile for them).
 

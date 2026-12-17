@@ -892,6 +892,11 @@ procy_get_client_metadata_json() {
     echo "${metadata_json}"
 }
 
+# The version of this CLI, or nothing if package.json isn't next to this file.
+procy_version() {
+    sed -n 's/^ *"version": *"\([0-9A-Za-z.+-]*\)".*/\1/p' "${BASH_SOURCE[0]%/*}/package.json" 2>/dev/null | head -n 1 || true
+}
+
 # --- End Helper Functions ---
 # --- Drives ---
 #
@@ -903,10 +908,6 @@ PROCY_DRIVE_RELEASES="https://github.com/pohcee/procy-cli/releases"
 # It has one place for all versions, as the drives that are mapped at sign-in are started from there.
 procy_drive_path() {
     printf '%s' "${PROCY_DRIVE_PROGRAM:-${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive}"
-}
-
-procy_drive_version() {
-    sed -n 's/^ *"version": *"\([0-9A-Za-z.+-]*\)".*/\1/p' "${BASH_SOURCE[0]%/*}/package.json" 2>/dev/null | head -n 1
 }
 
 procy_drive_system() {
@@ -969,7 +970,7 @@ procy_drive() {
         return 0
     fi
     if [ -z "${PROCY_DRIVE_PROGRAM:-}" ]; then
-        version="$(procy_drive_version)"
+        version="$(procy_version)"
         if [ ! -x "$path" ] || { [ "$1" == mount ] && [ -n "$version" ] && [ "$("$path" version 2>/dev/null)" != "$version" ]; }; then
             [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version of procy-drive isn't known."
             procy_drive_download "$path" "$version" || exit 1
