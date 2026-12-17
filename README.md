@@ -2,6 +2,13 @@
 
 The Procy command line: bash helper scripts with integrated command line completion that target a [Procy](https://procy.sh/docs/) server. Sometimes it's just better to do things via the CLI.
 
+It works the same with both kinds of server:
+
+- **Hosted (preview):** we run the server for you at [procy.sh](https://procy.sh). Sign up with Google and start with a free trial,
+  no payment method needed. See [getting started on procy.sh](https://procy.sh/docs/hosted/getting-started/).
+- **Self-hosted:** run the open source [Procy server](https://github.com/pohcee/procy-server) yourself. See the
+  [quick start](https://procy.sh/docs/self-hosting/quick-start/).
+
 ## Installation
 
 **Linux** (run it again to update):
@@ -19,7 +26,8 @@ irm https://procy.sh/install-cli.ps1 | iex
 Then sign in to your server:
 
 ```bash
-procy login --host procy.yourcompany.com
+procy login --host procy.sh                 # hosted Procy
+procy login --host procy.yourcompany.com    # your own server
 ```
 
 On Linux this installs the newest release for you alone: the `procy` and `procy-*` commands in `~/.local/bin`, with shell
