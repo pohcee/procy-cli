@@ -62,17 +62,22 @@ packages() {
         if [ -n "$family" ]; then
             echo "Installing packages with ${sudo[*]:+sudo }${manager}: ${needed[*]:-} ${optional[*]:-}"
             if [ "$family" == debian ]; then
-                ${sudo[@]+"${sudo[@]}"} apt-get update -qq </dev/null || true
+                ${sudo[@]+"${sudo[@]}"} apt-get update -qq </dev/null >/dev/null 2>&1 || true
             fi
+            local weak=() # dnf would install half a desktop with sshfs
+            if [ "$manager" == dnf ]; then weak=(--setopt=install_weak_deps=False); fi
             # One by one, so that one that a system doesn't have isn't in the way of the others.
             local p
             for p in ${needed[@]+"${needed[@]}"} ${optional[@]+"${optional[@]}"}; do
                 case "$family" in
                     debian) ${sudo[@]+"${sudo[@]}"} env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$p" ;;
-                    redhat) ${sudo[@]+"${sudo[@]}"} "$manager" install -y -q "$p" ;;
+                    redhat) ${sudo[@]+"${sudo[@]}"} "$manager" install -y -q ${weak[@]+"${weak[@]}"} "$p" ;;
                     suse) ${sudo[@]+"${sudo[@]}"} zypper --non-interactive --quiet install --no-recommends "$p" ;;
                     arch) ${sudo[@]+"${sudo[@]}"} pacman -S --needed --noconfirm "$p" ;;
-                esac </dev/null >/dev/null || echo "⚠️ Couldn't install the package ${p}."
+                esac </dev/null >"${TEMP}/log" 2>&1 || {
+                    tail -n 5 "${TEMP}/log"
+                    echo "⚠️ Couldn't install the package ${p}."
+                }
             done
         fi
     fi
