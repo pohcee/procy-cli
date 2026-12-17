@@ -510,7 +510,7 @@ func (it *Item) _begin(ctx context.Context, h *Handle, drop bool, off int64) (*o
 		return fd, it.cut(fd, drop)
 	}
 	if it.info.Dirty && it.info.Open {
-		it.info.By = h.by
+		it.info.changedBy(h.by)
 		// It may have been sent so, if it couldn't be made safe here.
 		if slices.ContainsFunc(it.info.Sent, func(s sent) bool { return s.Contents == it.info.Contents }) {
 			it.info.Contents = it.c.next()
@@ -525,8 +525,10 @@ func (it *Item) _begin(ctx context.Context, h *Handle, drop bool, off int64) (*o
 			it.info.Base, it.info.SaveAs, it.info.Missed = based.version, based.saveAs, true
 		}
 		it.info.Seq = it.c.next()
+		it.info.By, it.info.Others = h.by, nil
 	}
-	it.info.Open, it.info.By = true, h.by
+	it.info.Open = true
+	it.info.changedBy(h.by)
 	it.info.Contents = it.c.next()
 	// The notes first: else a crash would leave contents that look as if they were the device's, or complete. They needn't
 	// be on the disk yet if the old ones say nothing of contents: what is found without a mark and without notes is kept.

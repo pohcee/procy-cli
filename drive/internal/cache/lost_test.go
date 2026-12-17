@@ -505,3 +505,78 @@ func TestStartWithManyUnsavedFiles(t *testing.T) {
 		t.Fatalf("%+v", n)
 	}
 }
+
+// A start finds an unsaved file, and beside it the notes of one without changes that had the same name.
+func TestUnsavedFileBesideACleanOne(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
+	copied := w.conflict()
+	arrived, on := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		if p == fakeserver.Received && r.Op == "put" && r.Path == copied {
+			once.Do(func() { close(arrived); <-on })
+		}
+		return nil
+	})
+	w.by = "writer"
+	h := w.open("doc", true)
+	must(t, h.Truncate(t.Context(), 0))
+	w.put(h, 0, "ours 2")
+	h.it.mu.Lock()
+	h.it.queue(0)
+	h.it.mu.Unlock()
+	<-arrived
+	w.by = "editor"
+	e := w.open(copied, true)
+	w.put(e, 0, "EDITED")
+	close(on)
+	w.until("saved", func() bool { return w.on("ours 2") && !h.it.changed() })
+	w.s.Down(true)
+	must(t, e.Sync())
+	w.c.Close()
+	w.notes()           // only of one file, as no path led to the other
+	for i := range 20 { // the order of what is found is another one each time
+		_, meta := w.c.files("0123456789abcdef")
+		must(t, (&info{Name: copied, Seq: 1, Used: time.Now()}).write(meta, false))
+		must(t, os.WriteFile(filepath.Join(w.c.dir, "0123456789abcdef"+dataSuffix), nil, 0o600))
+		w.start()
+		if n, _ := w.c.Unsaved(); n != 1 {
+			t.Fatalf("start %d: %d unsaved files, though there is one: nobody saves it, nor says so (Left: %d)", i, n, Left(w.dir))
+		}
+		w.c.Close()
+	}
+}
+
+// The names of temporary files aren't kept for ever.
+func TestNotesOfTemporaryNamesGo(t *testing.T) {
+	w := newWorld(t, func(o *Options) { o.SaveAfter = time.Hour })
+	w.write("tmp", "new")
+	w.c.Rename("tmp", "doc", Renamed{})
+	if w.c.seen[w.c.key("tmp")] == nil {
+		t.Fatal("nothing was noted")
+	}
+	w.settle()
+	w.c.Close()
+	w.start()
+	if s := w.c.seen[w.c.key("tmp")]; s != nil {
+		t.Fatalf("%+v", s.Sights)
+	}
+}
+
+// A file that we took away is put back, with its old time. Who hasn't read it can't replace it once it was seen there again.
+func TestTakenAwayAndPutBack(t *testing.T) {
+	w := newWorld(t, nil)
+	v1, v2 := Version{1, 1}, Version{2, 2}
+	w.c.mu.Lock()
+	defer w.c.mu.Unlock()
+	w.c.saw("doc", v1, "a")
+	w.c.saw("doc", v2, "b")
+	w.c.seenRemoved("doc", &v2)
+	if w.c.basisOf("doc", v2, "a") != nil {
+		t.Fatal("what we took away may be replaced")
+	}
+	w.c.saw("doc", v2, "b")
+	if w.c.basisOf("doc", v2, "a") == nil {
+		t.Fatal("a hasn't read it")
+	}
+}

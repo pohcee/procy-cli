@@ -3,6 +3,7 @@ package vfs
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/cache"
 	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
+	"github.com/pohcee/procy-cli/drive/internal/program"
 )
 
 var bothKept = map[string]string{"doc": "colleague's long work", "doc (conflict": "mine"}
@@ -679,5 +681,251 @@ func TestNoCopyOfWhatAProgramReplacedItself(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Word moves the old file aside. Before its new one is on the device, a colleague saves: ours goes to a conflict copy.
+// Later another program here edits the colleague's file, and then word saves again. It has never seen that file.
+func TestAnotherProgramEditsAfterAConflict(t *testing.T) {
+	for _, first := range []string{"backup", "old one aside"} {
+		for _, again := range wayNames[2:] {
+			t.Run(first+", "+again, func(t *testing.T) {
+				s := fakeserver.New(t)
+				s.Storage.Write("doc", "v1")
+				p := newComputer(t, s, "pc", nil)
+				p.by = "word"
+				p.read("doc")
+				ways[first](p, "doc", "ours 1")
+				s.Storage.Write("doc", "colleague")
+				p.v.stale("doc")
+				p.settle()
+				p.by = "other"
+				got := p.read("doc")
+				h, err := p.node("doc").Open(p.ctx(), Mode{Write: true})
+				p.must(err)
+				_, err = h.WriteAt(p.ctx(), []byte(" and more"), int64(len(got)))
+				p.must(err)
+				h.Close()
+				p.settle()
+				p.by = "word"
+				ways[again](p, "doc", "ours 2")
+				p.settle()
+				if !p.has("colleague and more") || !p.has("ours 2") {
+					t.Fatalf("lost: %v; told %v", device(s), p.told())
+				}
+			})
+		}
+	}
+}
+
+// A file of ours isn't on the device yet, and a colleague saves one under its name. We save again, as word does. With
+// conflict there was one shortly before; without it, the file is new.
+func TestColleagueSavesBeforeOurFirstSaveIsThere(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		t.Run(fmt.Sprint("conflict ", conflict), func(t *testing.T) {
+			s := fakeserver.New(t)
+			p := newComputer(t, s, "pc", nil)
+			p.by = "word"
+			if conflict {
+				s.Storage.Write("doc", "v1")
+				p.v.stale("doc")
+				p.read("doc")
+				s.Storage.Write("doc", "colleague 1")
+				p.v.stale("doc")
+				ways["old one aside"](p, "doc", "ours 1")
+			} else {
+				p.write("doc", "ours 1")
+			}
+			s.Storage.Write("doc", "colleague 2")
+			p.v.stale("doc")
+			ways["old one aside"](p, "doc", "ours 2")
+			p.settle()
+			if !p.has("colleague 2") || !p.has("ours 2") {
+				t.Fatalf("lost: %v; told %v", device(s), p.told())
+			}
+		})
+	}
+}
+
+// A program here deletes the file, or moves it away, and a colleague makes another one. That isn't what comes next for
+// the program, even after others here have worked on it.
+func TestColleagueMakesTheFileAgain(t *testing.T) {
+	for _, how := range []string{"deleted", "moved away", "moved away, then a restart"} {
+		t.Run(how, func(t *testing.T) {
+			s := fakeserver.New(t)
+			s.Storage.Write("doc", "v1")
+			dir := t.TempDir()
+			same := func(o *Options) { o.Cache.Dir = dir }
+			p := newComputer(t, s, "pc", same)
+			p.by = program.ID(os.Getpid()) // which still runs after the restart
+			p.read("doc")
+			if how == "deleted" {
+				p.remove("doc")
+			} else {
+				p.rename("doc", "before")
+			}
+			s.Storage.Write("doc", "colleague")
+			p.v.stale("doc")
+			if how == "moved away, then a restart" {
+				p.v.Close()
+				by := p.by
+				p = newComputer(t, s, "pc", same)
+				p.by = by
+			} else {
+				p.readAs("other", "doc")
+				p.writeAs("other", "doc", "colleague and other").Close()
+				p.settle()
+			}
+			ways["new file over the old"](p, "doc", "ours")
+			p.settle()
+			if !p.has("colleague") || !p.has("ours") {
+				t.Fatalf("lost: %v", device(s))
+			}
+			p.tells(cache.NoticeConflict)
+		})
+	}
+}
+
+// A file gets a name that seems to be free, but a colleague has just used it. The program hears of no error, as it has
+// asked to replace what is there.
+func TestRenameToANameJustTaken(t *testing.T) {
+	for _, saved := range []bool{true, false} {
+		t.Run(fmt.Sprint("saved ", saved), func(t *testing.T) {
+			s := fakeserver.New(t)
+			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
+			p.write("tmp", "mine")
+			if saved {
+				p.settle()
+			}
+			p.names("")
+			s.Storage.Write("doc", "colleague's long work")
+			p.rename("tmp", "doc")
+			p.settle()
+			p.device(bothKept)
+			p.tells(cache.NoticeConflict)
+		})
+	}
+}
+
+// A save arrives without an answer, and the file gets another name. What it has left under the old one is nobody else's.
+func TestNameOfASaveWithoutAnswerIsUsedAgain(t *testing.T) {
+	for i := range 4 {
+		saved, listed := i < 2, i%2 == 0
+		t.Run(fmt.Sprint("saved ", saved, ", listed ", listed), func(t *testing.T) {
+			s := fakeserver.New(t)
+			p := newComputer(t, s, "pc", nil)
+			p.write("tmp", "second")
+			p.settle()
+			var arrived atomic.Bool
+			s.Hook(func(at fakeserver.Point, r *fakeserver.Request, _ int64) error {
+				if r.Op == "put" && r.Path == "doc" && at == fakeserver.Done && arrived.CompareAndSwap(false, true) {
+					return fakeserver.ErrSilent
+				}
+				return nil
+			})
+			p.write("doc", "first")
+			p.until("arrived", arrived.Load)
+			release := p.v.c.Hold("doc")
+			p.v.c.Rename("doc", "doc.old", cache.Renamed{By: []string{""}}) // as if the server didn't have it yet
+			if !listed {
+				p.v.mu.Lock()
+				p.v.root.drop(p.v.at("doc"))
+				p.v.mu.Unlock()
+			}
+			from := "tmp"
+			if !saved {
+				from = "tmp2"
+				p.write(from, "second")
+			}
+			p.rename(from, "doc")
+			release()
+			p.settle()
+			want := map[string]string{"doc": "second", "doc.old": "first"}
+			if !saved {
+				want["tmp"] = "second"
+			}
+			p.device(want)
+			p.tells()
+		})
+	}
+}
+
+// The file that a colleague makes while ours isn't saved yet shows in the folder before our next one gets the name.
+func TestColleaguesFileShowsBetweenOurSaves(t *testing.T) {
+	for _, how := range []string{"moved away", "deleted"} {
+		t.Run(how, func(t *testing.T) {
+			s := fakeserver.New(t)
+			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour; o.Fresh = time.Millisecond })
+			p.by = "word"
+			p.write("doc", "ours 1")
+			p.write("tmp", "mine")
+			s.Storage.Write("doc", "colleague's long work")
+			if how == "deleted" {
+				p.remove("doc")
+			} else {
+				p.rename("doc", "before")
+			}
+			p.until("listed", func() bool { return slices.Contains(p.names(""), "doc") })
+			p.rename("tmp", "doc")
+			if how != "deleted" {
+				p.remove("before")
+			}
+			p.settle()
+			p.device(bothKept)
+			p.tells(cache.NoticeConflict)
+		})
+	}
+}
+
+// What went to a conflict copy is still known after the drive was mapped again, and the program started again.
+func TestConflictThenARestart(t *testing.T) {
+	s := fakeserver.New(t)
+	s.Storage.Write("doc", "v1")
+	dir := t.TempDir()
+	same := func(o *Options) { o.Cache.Dir = dir }
+	p := newComputer(t, s, "pc", same)
+	p.by = "word, which has ended"
+	p.read("doc")
+	ways["backup"](p, "doc", "ours 1")
+	s.Storage.Write("doc", "colleague's long work")
+	p.settle()
+	p.v.Close()
+	p = newComputer(t, s, "pc", same)
+	p.by = "word again"
+	ways["new file over the old"](p, "doc", "mine")
+	p.settle()
+	p.device(bothKept)
+}
+
+// Two programs change a new file before it is saved. What the first one knows of it counts as well, not only the last one.
+func TestTwoProgramsChangeANewFile(t *testing.T) {
+	for _, way := range wayNames {
+		t.Run(way, func(t *testing.T) {
+			s := fakeserver.New(t)
+			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
+			change := func(data string) {
+				h, err := p.node("doc").Open(As(p.ctx(), "b"), Mode{Write: true})
+				p.must(err)
+				_, err = h.ReadAt(p.ctx(), make([]byte, 100), 0)
+				if err != nil && !errors.Is(err, io.EOF) {
+					t.Fatal(err)
+				}
+				_, err = h.WriteAt(As(p.ctx(), "b"), []byte(data), 0)
+				p.must(err)
+				h.Close()
+				p.settle()
+			}
+			p.writeAs("a", "doc", "from a").Close()
+			change("from a and b")
+			s.Storage.Write("doc", "colleague")
+			p.v.stale("doc")
+			change("colleague and b")
+			p.by = "a"
+			ways[way](p, "doc", "more from a")
+			p.settle()
+			if !p.has("colleague and b") || !p.has("more from a") {
+				t.Fatal(device(s))
+			}
+		})
 	}
 }

@@ -305,6 +305,9 @@ func (it *Item) judge(ctx context.Context, i *info, now *remote.Entry, waited in
 			return again(VersionOf(now))
 		}
 	}
+	if it.c.LeftBehind(ctx, i.target(), now) { // else it would be deleted soon
+		return again(VersionOf(now))
+	}
 	if len(i.Sent) > 0 && waited < 2 {
 		return nil, false, nil
 	}
@@ -665,7 +668,7 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 		it.mu.Unlock()
 		c.mu.Unlock()
 	}
-	over, by := it.info.Over, it.info.By
+	over, by := it.info.Over, it.info.programs()
 	it.info.From, it.info.Base, it.info.Sent, it.info.Over = VersionOf(e), nil, nil, nil
 	it.info.Dirty, it.info.Open, it.info.Recovered, it.info.SaveAs = false, false, false, ""
 	it.info.NewCopy, it.info.Missed, it.info.Half = false, false, false
@@ -685,12 +688,12 @@ func (it *Item) saved(ctx context.Context, i *info, e *remote.Entry) error {
 	it.info.Name = name
 	it.savedAt = c.next()
 	if i.SaveAs == "" {
-		c.seenSaved(name, over, v, by)
+		c.seenSaved(name, over, v, by...)
 	} else {
 		if !i.Recovered {
-			c.seenCopied(i.Name, name, v, by)
+			c.seenCopied(i.Name, name, v, by...)
 		}
-		c.seenSaved(name, nil, v, by)
+		c.seenSaved(name, nil, v, by...)
 	}
 	keep := true
 	switch {

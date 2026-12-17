@@ -645,7 +645,7 @@ func (n *Node) Rename(ctx context.Context, name string, to *Node, newName string
 	if standing == cache.OnlyHere {
 		return v.renameHere(ctx, k, from, to, newName, dest, target, replace, by)
 	}
-	return v.renameThere(ctx, k, from, to, newName, dest, target, by)
+	return v.renameThere(ctx, k, from, to, newName, dest, target, replace, by)
 }
 
 // renameHere renames a file that the device doesn't have yet. So there is nothing to do there: it is saved as dest.
@@ -678,13 +678,30 @@ func (v *VFS) renameHere(ctx context.Context, k *Node, from string, to *Node, ne
 	if now != nil && now.ReadOnly {
 		return syscall.EACCES
 	}
-	v.c.Release(dest)
+	freed := v.c.Release(dest)
+	if target == nil && !freed.Is(now) {
+		now = nil // nobody here knew of it, so the save must find it
+	}
 	v.c.Rename(from, dest, cache.Renamed{Replaced: now, By: by})
 	v.move(k, from, to, newName, target)
 	return nil
 }
 
-func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, newName, dest string, target *Node, by []string) error {
+// unknown looks at a file that the device has, but the tree hasn't: whether it is somebody else's, or else what to replace.
+func (v *VFS) unknown(ctx context.Context, path string) (expect *remote.Expect, theirs bool, _ error) {
+	now, err := v.r.Stat(ctx, path)
+	switch {
+	case notFound(err):
+		return &remote.Expect{Absent: true}, false, nil
+	case err != nil:
+		return nil, false, err
+	case now.Dir:
+		return nil, false, syscall.EISDIR
+	}
+	return now.Expected(), !v.c.LeftBehind(ctx, path, now), nil
+}
+
+func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, newName, dest string, target *Node, replace bool, by []string) error {
 	guard, ours := "", false
 	if v.c.Seen(from) {
 		now, err := v.r.Stat(ctx, from)
@@ -701,11 +718,20 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 	}
 	var e, replaced *remote.Entry
 	var freed *cache.Version // what the device still has there, though a program has deleted it
+	unknown := false         // there is a file that the tree doesn't have
 	var err error
 	for try := 1; ; try++ {
 		replaced = nil
 		var expect *remote.Expect
 		switch {
+		case unknown:
+			var theirs bool
+			if expect, theirs, err = v.unknown(ctx, dest); err != nil {
+				return err
+			}
+			if theirs {
+				return v.renameBeside(ctx, k, from, dest, by)
+			}
 		case target != nil:
 			kept, err := v.keepOther(ctx, target, dest)
 			if err != nil {
@@ -743,8 +769,10 @@ func (v *VFS) renameThere(ctx context.Context, k *Node, from string, to *Node, n
 				expect = freed.Expected()
 			}
 		}
-		e, err = v.r.Rename(ctx, from, dest, freed != nil || target != nil, expect)
-		if remote.Code(err) != remote.CodeChanged || try == maxTries {
+		e, err = v.r.Rename(ctx, from, dest, freed != nil || target != nil || unknown, expect)
+		code := remote.Code(err)
+		unknown = unknown || code == remote.CodeExists && replace && target == nil
+		if code != remote.CodeChanged && (code != remote.CodeExists || !unknown) || try == maxTries {
 			break
 		}
 	}

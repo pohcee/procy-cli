@@ -97,6 +97,8 @@ type info struct {
 	Missed bool `json:"missed,omitempty"`
 	// By is the program that changed the file last.
 	By string `json:"by,omitempty"`
+	// Others are programs that changed it before that, since it was last saved.
+	Others []string `json:"others,omitempty"`
 	// After are files that programs deleted, and that the device keeps until this one is saved: else it would have nothing
 	// for a while when a program first moves the old file away, and then writes the new one.
 	After []after `json:"after,omitempty"`
@@ -225,5 +227,16 @@ func (i *info) clone() *info {
 	c.Sent = slices.Clone(i.Sent)
 	c.Leftover = slices.Clone(i.Leftover)
 	c.After = slices.Clone(i.After)
+	c.Others = slices.Clone(i.Others)
 	return &c
 }
+
+func (i *info) changedBy(by string) {
+	if i.By != by && !slices.Contains(i.Others, i.By) {
+		i.Others = append(i.Others, i.By)
+	}
+	i.By = by
+}
+
+// programs returns all whose changes the device doesn't have yet.
+func (i *info) programs() []string { return append(slices.Clone(i.Others), i.By) }

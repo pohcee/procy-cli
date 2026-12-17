@@ -36,8 +36,11 @@ type seen struct {
 	CopyIs *Version `json:"copy_is,omitempty"`
 	// CopyGone: somebody deleted or renamed the copy, so the person has dealt with the conflict.
 	CopyGone bool `json:"copy_gone,omitempty"`
-	// Gone is the version that we took away from this name, by a rename or a deletion. What comes next replaces it.
+	// Gone is the version that we took away from this name, by a rename or a deletion. The file of ours that comes next
+	// replaces it. It is forgotten once anything else is seen there.
 	Gone *Version `json:"gone,omitempty"`
+	// Left is what a save that wasn't confirmed may have left here. Who has seen never knows that too.
+	Left *Version `json:"left,omitempty"`
 }
 
 // missed returns the version that a save of the programs by is based on, if somebody else has made now of it without them
@@ -46,10 +49,17 @@ func (s *seen) missed(now Version, by ...string) *Version {
 	if s.Gone != nil && *s.Gone == now {
 		return nil
 	}
+	if s.Left != nil && *s.Left == now {
+		return s.missedBut(never, now, by...)
+	}
+	return s.missedBut(now, now, by...)
+}
+
+func (s *seen) missedBut(also, now Version, by ...string) *Version {
 	knows := false
 	for _, x := range s.Sights {
 		if x.By != "" && slices.Contains(by, x.By) {
-			if x.Version != now {
+			if x.Version != now && x.Version != also {
 				return &x.Version
 			}
 			knows = true
@@ -59,7 +69,7 @@ func (s *seen) missed(now Version, by ...string) *Version {
 		return nil
 	}
 	for _, x := range s.Sights {
-		if x.Version != now {
+		if x.Version != now && x.Version != also {
 			return &x.Version
 		}
 	}
@@ -132,6 +142,10 @@ func (c *Cache) seenOf(name string) *seen {
 func (c *Cache) saw(name string, v Version, by string) *sight {
 	s := c.seenOf(name)
 	n := len(s.Sights)
+	if s.Gone != nil {
+		s.Gone = nil
+		c.seenChanged(name)
+	}
 	s.forget(by, v)
 	x := s.add(v, by)
 	if len(s.Sights) != n || x.open == 0 {
@@ -169,17 +183,14 @@ func (c *Cache) basisOf(name string, now Version, by ...string) *basis {
 	return &basis{version: &was}
 }
 
-// seenSaved notes that the program by has saved a file as v. over is what it replaced; nil is nothing.
-func (c *Cache) seenSaved(name string, over *Version, v Version, by string) {
+// seenSaved notes that a file with changes of the programs by was saved as v. over is what it replaced; nil is nothing.
+func (c *Cache) seenSaved(name string, over *Version, v Version, by ...string) {
 	s := c.seenOf(name)
-	if over == nil && s.Gone == nil {
-		s.Sights = nil // nothing was there
+	s.replaced(over, v)
+	for _, p := range by {
+		s.forget(p, v)
+		s.add(v, p)
 	}
-	s.turned(over, v)
-	s.turned(s.Gone, v)
-	s.Gone = nil
-	s.forget(by, v)
-	s.add(v, by)
 	s.tidy()
 	if of, ok := c.copies[c.key(name)]; ok { // somebody works on the copy
 		if x := c.seen[of]; x != nil && x.CopyGone {
@@ -190,16 +201,47 @@ func (c *Cache) seenSaved(name string, over *Version, v Version, by string) {
 	c.seenChanged(name)
 }
 
-// seenCopied notes that what the program by saved of a file went to a copy.
-func (c *Cache) seenCopied(name, to string, v Version, by string) {
-	s := c.seenOf(name)
-	if !slices.ContainsFunc(s.Sights, func(x *sight) bool { return x.By == by }) {
-		s.add(never, by)
+// replaced notes that v of ours has taken the place of was; nil is nothing.
+func (s *seen) replaced(was *Version, v Version) {
+	switch {
+	case was != nil:
+		s.turned(was, v) // if it isn't Gone, somebody else has made it since, and who knows only Gone doesn't know it
+	case s.Gone != nil:
+		s.turned(s.Gone, v)
+	default:
+		s.Sights = nil
 	}
+	s.Gone = nil
+}
+
+// seenUnsaved notes that the programs by had a file of ours under a name, for which the device hasn't confirmed one. If it
+// has another one there than was sent, that is somebody else's.
+func (c *Cache) seenUnsaved(name string, i *info, by ...string) {
+	s := c.seenOf(name)
+	if n := len(i.Sent); n > 0 {
+		s.Left = &i.Sent[n-1].Version
+	}
+	s.addNever(by)
+	c.seenChanged(name)
+}
+
+func (s *seen) addNever(by []string) {
+	for _, p := range by {
+		if !slices.ContainsFunc(s.Sights, func(x *sight) bool { return x.By == p }) {
+			s.add(never, p)
+		}
+	}
+}
+
+// seenCopied notes that what the programs by saved of a file went to a copy.
+func (c *Cache) seenCopied(name, to string, v Version, by ...string) {
+	s := c.seenOf(name)
+	s.addNever(by)
 	if s.Copy != "" {
 		delete(c.copies, c.key(s.Copy))
 	}
 	s.Copy, s.CopyIs, s.CopyGone = to, &v, false
+	s.Gone = nil // what comes next doesn't replace it, as somebody else's file is there
 	c.copies[c.key(to)] = c.key(name)
 	c.seenChanged(name)
 }
@@ -234,9 +276,8 @@ func (c *Cache) seenRenamed(from, to string, v Version, replaced *Version) {
 	}
 	n := &seen{}
 	if t != nil {
-		n.Sights, n.Copy, n.CopyIs, n.CopyGone = t.Sights, t.Copy, t.CopyIs, t.CopyGone
-		n.turned(replaced, v)
-		n.turned(t.Gone, v)
+		n.Sights, n.Copy, n.CopyIs, n.CopyGone, n.Gone, n.Left = t.Sights, t.Copy, t.CopyIs, t.CopyGone, t.Gone, t.Left
+		n.replaced(replaced, v)
 	}
 	if f != nil {
 		rest := clones(f.Sights)
@@ -432,7 +473,10 @@ func (c *Cache) loadSeen() error {
 			if !lives {
 				x.By = ""
 			}
-			if s.Gone == nil || x.Version != *s.Gone {
+			if x.Version == never && !lives && s.Copy == "" {
+				continue
+			}
+			if s.Gone == nil || x.Version != *s.Gone || lives {
 				s.add(x.Version, x.By)
 			}
 		}

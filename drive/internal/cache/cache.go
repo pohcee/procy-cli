@@ -201,6 +201,10 @@ func (c *Cache) Close() {
 	c.mu.Lock()
 	c.closed = true
 	items := c.all()
+	aside := map[*Item]bool{} // no path leads to them
+	for id, it := range c.items {
+		aside[it] = id == it.id
+	}
 	c.mu.Unlock()
 	c.stop()
 	for _, it := range items { // so that all see that it stopped
@@ -222,6 +226,10 @@ func (c *Cache) Close() {
 			clean = clean && err == nil
 		}
 		it.closeData()
+		if aside[it] && !it.gone && !it.info.Dirty {
+			it.gone = true
+			it.unlink()
+		}
 		it.mu.Unlock()
 	}
 	if err := c.writeSeen(true); err != nil {
@@ -385,15 +393,15 @@ func (c *Cache) loadItem(id string, crashed, marked bool) {
 			newer, older = old, it
 		}
 		c.items[c.key(i.Name)] = newer
-		if !older.info.Dirty {
+		if older.info.Dirty {
+			// It was being replaced when the program ended. Nobody can tell any more, so it isn't thrown away.
+			if !older.info.Recovered {
+				older.info.recover()
+			}
+			c.items[older.id] = older // no path has this key while it is saved
+		} else {
 			c.drop(older.id)
-			return
 		}
-		// It was being replaced when the program ended. Nobody can tell any more, so it isn't thrown away.
-		if !older.info.Recovered {
-			older.info.recover()
-		}
-		c.items[older.id] = older // no path has this key while it is saved
 	} else {
 		c.items[c.key(i.Name)] = it
 	}
@@ -671,6 +679,25 @@ func (c *Cache) Foreign(ctx context.Context, name string, now *remote.Entry, by 
 	return s != nil && s.missed(*known, by...) != nil
 }
 
+// LeftBehind tells whether now is what an earlier save of ours has left under a name that the file no longer has.
+func (c *Cache) LeftBehind(ctx context.Context, name string, now *remote.Entry) bool {
+	var all []sent
+	for _, it := range c.unsavedItems() {
+		it.mu.Lock()
+		for _, l := range it.info.Leftover {
+			if c.key(l.Name) == c.key(name) {
+				all = append(all, l.Sent...)
+			}
+		}
+		it.mu.Unlock()
+	}
+	if slices.ContainsFunc(all, func(s sent) bool { return s.arrived(now) }) {
+		return true
+	}
+	damaged, err := c.damaged(ctx, name, now, all)
+	return err == nil && damaged
+}
+
 // inUse tells whether programs have changes in an item that the device doesn't have, or may still make some. Such an item
 // is never given up for a save of another one: only a program that deletes or replaces the file itself can do that.
 func (it *Item) inUse() bool {
@@ -741,6 +768,13 @@ func (c *Cache) Remove(name string, v *Version) {
 		}
 		it.mu.Unlock()
 	}
+	if it != nil && v == nil {
+		it.mu.Lock()
+		if it.onlyOurs() {
+			c.seenUnsaved(name, it.info, it.info.programs()...)
+		}
+		it.mu.Unlock()
+	}
 	c.seenRemoved(name, v)
 	c.mu.Unlock()
 	if it != nil {
@@ -768,11 +802,16 @@ func (c *Cache) landed(name string, it *Item, now *remote.Entry) {
 	i := it.info.clone()
 	it.mu.Unlock()
 	if i.Dirty && !i.Missed && i.SaveAs == "" {
-		c.seenSaved(name, i.Over, *VersionOf(now), i.By)
+		c.seenSaved(name, i.Over, *VersionOf(now), i.programs()...)
 		it.mu.Lock() // the changes are based on that save now, as the notes about versions say too
 		it.info.Base, it.info.Over = VersionOf(now), VersionOf(now)
 		it.mu.Unlock()
 	}
+}
+
+// onlyOurs tells whether the programs that made the file know of none that the device has under its name.
+func (it *Item) onlyOurs() bool {
+	return it.info.Dirty && it.info.Over == nil && !it.info.Missed && it.info.SaveAs == ""
 }
 
 // Rename gives a file another path. The one that had it is forgotten, or, if it has changes that this one isn't based on,
@@ -822,6 +861,9 @@ func (c *Cache) Rename(from, to string, r Renamed) {
 	if it != nil {
 		c.items[c.key(to)] = it
 		it.mu.Lock()
+		if r.Now == nil && it.onlyOurs() && c.key(from) != c.key(to) {
+			c.seenUnsaved(from, it.info, append(it.info.programs(), r.By...)...)
+		}
 		if r.Now == nil && it.info.Dirty {
 			if len(it.info.Sent) > 0 {
 				it.info.Leftover = append(it.info.Leftover, leftover{Name: it.info.target(), Sent: it.info.Sent})
