@@ -511,7 +511,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	if device {
 		answer["mode"], answer["device_key"] = "device", cmpStr(lieKey, d.Key)
 		person, deviceEnd := pipePair()
-		toDevice, fromDevice, closeDevice = person, person, func() { _ = person.Close() }
+		toDevice, fromDevice, closeDevice = person, person, func() { _ = person.TCPConn.Close() }
 		channelTarget := cmpStr(lieTarget, target)
 		go func() {
 			o := session.AcceptOptions{
@@ -668,32 +668,30 @@ func relay(a, b session.Conn) {
 	_ = b.Close()
 }
 
-// end is one end of pipePair.
-type end struct {
-	r *io.PipeReader
-	w *io.PipeWriter
+// pipePair is a loopback TCP connection between the server's relay and the device (an unbuffered pipe could stall
+// TLS 1.3). The person's end's Close only ends its writing, as an eof frame does.
+func pipePair() (person *personEnd, device *net.TCPConn) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = l.Close() }()
+	got := make(chan net.Conn, 1)
+	go func() {
+		c, _ := l.Accept()
+		got <- c
+	}()
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	return &personEnd{c.(*net.TCPConn)}, (<-got).(*net.TCPConn)
 }
 
-func (e *end) Read(p []byte) (int, error)  { return e.r.Read(p) }
-func (e *end) Write(p []byte) (int, error) { return e.w.Write(p) }
-func (e *end) CloseWrite() error           { return e.w.Close() }
-func (e *end) Close() error {
-	_ = e.w.Close()
-	return e.r.Close()
-}
-
-// pipePair is a connection in memory whose ends can each end their writing alone. The person's end's Close only ends
-// its writing, as an eof frame does.
-func pipePair() (person *personEnd, device *end) {
-	r1, w1 := io.Pipe()
-	r2, w2 := io.Pipe()
-	return &personEnd{end{r: r2, w: w1}}, &end{r: r1, w: w2}
-}
-
-type personEnd struct{ end }
+type personEnd struct{ *net.TCPConn }
 
 // Close ends the writing toward the device; reading ends when the device ends.
-func (p *personEnd) Close() error { return p.w.Close() }
+func (p *personEnd) Close() error { return p.CloseWrite() }
 
 // EchoServer listens on 127.0.0.1 and sends back what it gets, ending its writing when the reading ends. It
 // returns the port.
