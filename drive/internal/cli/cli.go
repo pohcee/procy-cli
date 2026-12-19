@@ -13,7 +13,6 @@ import (
 	"syscall"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
-	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/licenses"
 )
 
@@ -30,14 +29,18 @@ type app struct {
 func (a *app) say(format string, args ...any)  { _, _ = fmt.Fprintf(a.out, format+"\n", args...) }
 func (a *app) note(format string, args ...any) { _, _ = fmt.Fprintf(a.err, format+"\n", args...) }
 
-const usage = `Usage: NAME [--org ORG] [--profile NAME] [--host HOST] <command> [args]
+const usageHead = `Usage: NAME [--org ORG] [--profile NAME] [--host HOST] <command> [args]
 
-Drives:
+`
+
+const usageDrives = `Drives:
   mount DEVICE:FOLDER WHERE    Map a folder of a device, or a share on its network, to this computer.
   unmount WHERE                Unmap it, when all is saved.
   mounts                       List the mapped drives, and what isn't saved yet.
 
-Sign in:
+`
+
+const usageRest = `Sign in:
   login [--host HOST]          Sign this computer in: confirm a code in the browser.
   logout                       End the session.
   whoami                       Show the server, the user and the organization.
@@ -191,12 +194,24 @@ func (p *params) parse(first bool, option func(name string) (bool, error)) error
 	return nil
 }
 
+// usage is the help of the program: without drives where they aren't built.
+func usage() string {
+	if drivesBuilt {
+		return usageHead + usageDrives + usageRest
+	}
+	return usageHead + usageRest
+}
+
 func (a *app) help(command string) error {
-	text, ok := map[string]string{
-		"": usage, "mount": usageMount, "unmount": usageUnmount, "mounts": usageMounts, "login": usageLogin,
+	helps := map[string]string{
+		"": usage(), "login": usageLogin,
 		"logout": "Usage: NAME logout\n\nEnds the session of this computer on the server, and deletes it here.\n",
 		"whoami": "Usage: NAME whoami\n\nShows the server, the user and the organization.\n",
-	}[command]
+	}
+	if drivesBuilt {
+		helps["mount"], helps["unmount"], helps["mounts"] = usageMount, usageUnmount, usageMounts
+	}
+	text, ok := helps[command]
 	if !ok {
 		return fmt.Errorf("unknown command %s (see %s help)", command, a.name)
 	}
@@ -238,14 +253,10 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	command, rest := rest[0], rest[1:]
+	if hiddenCommand(command) {
+		return a.hidden(ctx, command, rest)
+	}
 	switch command {
-	case drive.Command:
-		return a.background(ctx, rest)
-	case "__start":
-		if len(rest) != 1 {
-			return errUsage
-		}
-		return drive.Start(rest[0], "", false)
 	case "help":
 		if len(rest) == 0 {
 			return a.help("")
@@ -258,10 +269,13 @@ func (a *app) run(ctx context.Context, args []string) error {
 		_, err := io.WriteString(a.out, licenses.Text)
 		return err
 	}
-	do, ok := map[string]func(context.Context, *params) error{
-		"mount": a.mount, "unmount": a.unmount, "umount": a.unmount, "mounts": a.mounts,
+	commands := map[string]func(context.Context, *params) error{
 		"login": a.login, "logout": a.logout, "whoami": a.whoami,
-	}[command]
+	}
+	for name, do := range a.driveCommands() {
+		commands[name] = do
+	}
+	do, ok := commands[command]
 	if !ok {
 		return fmt.Errorf("unknown command %s (see %s help)", command, a.name)
 	}
@@ -284,27 +298,4 @@ func (a *app) options(p *params, flags map[string]*bool) error {
 		}
 		return a.global(p, name)
 	})
-}
-
-// background is the program of one drive.
-func (a *app) background(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return errUsage
-	}
-	o := drive.RunOptions{App: "procy-drive/" + Version, Attended: len(args) > 1 && args[1] == "attended"}
-	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeNamedPipe != 0 {
-		o.Secret = drive.ReadSecret(os.Stdin)
-	}
-	log, err := drive.OpenLog(args[0])
-	if err != nil {
-		return err
-	}
-	defer func() { _ = log.Close() }()
-	o.Log = log
-	o.Quick = os.Getenv("PROCY_TEST_QUICK") != ""
-	err = drive.Run(ctx, args[0], o)
-	if errors.Is(err, drive.ErrMounted) && !o.Attended {
-		return nil // else systemd would try until the person unmounts it, and mount it again then
-	}
-	return err
 }

@@ -14,7 +14,6 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
-	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
 
@@ -226,7 +225,7 @@ func (a *app) logout(ctx context.Context, p *params) error {
 		a.say("Not signed in.")
 		return nil
 	}
-	drive.DeleteRead()
+	deleteDriveReads()
 	if done, all := old.Revoke(ctx); done < all {
 		a.say("Signed out of %s here. The server confirmed %d of %d tokens; the others are over or it can't be reached.", old.Host, done, all)
 		return nil
@@ -269,4 +268,23 @@ func (a *app) whoami(ctx context.Context, p *params) error {
 		auth.FromCredentials: "PROCY_CREDENTIALS (API token)", auth.FromToken: "PROCY_TOKEN", auth.FromProfile: "profile " + au.Profile,
 	}[au.From])
 	return nil
+}
+
+// signedIn asks who we are, with a new token for the organization if the old one was revoked.
+func (a *app) signedIn(ctx context.Context, au *auth.Auth) (s *api.Server, user string, err error) {
+	var me struct {
+		Username string `json:"username"`
+	}
+	for {
+		if s, err = au.Server(ctx); err != nil {
+			return nil, "", err
+		}
+		err = s.Get(ctx, "/me", &me)
+		if api.Status(err) != 401 {
+			return s, me.Username, err
+		}
+		if !au.Refused() {
+			return nil, "", au.Why()
+		}
+	}
 }
