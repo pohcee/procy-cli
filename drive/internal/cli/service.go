@@ -184,6 +184,8 @@ func (a *app) service(ctx context.Context, p *params) error {
 		return a.serviceControl(ctx, s, paths, o.sub)
 	case "logs":
 		return a.serviceLogs(ctx, s, paths, o)
+	case "install":
+		return a.serviceInstall(ctx, s, paths, o)
 	}
 	return a.serviceUsage()
 }

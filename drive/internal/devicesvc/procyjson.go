@@ -40,14 +40,15 @@ func (s System) ReadProcyJSON(path string, asRoot bool) (ProcyJSON, error) {
 		return pj, fmt.Errorf("%s can't be read: %w", path, err)
 	}
 	if pj.PairingURL != "" {
-		if err := checkURL(pj.PairingURL); err != nil {
+		if err := CheckURL(pj.PairingURL); err != nil {
 			return ProcyJSON{}, fmt.Errorf("%s: pairing_url %w", path, err)
 		}
 	}
 	return pj, nil
 }
 
-func checkURL(s string) error {
+// CheckURL refuses an address that isn't http(s), or has a user, a query or a fragment.
+func CheckURL(s string) error {
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil ||
 		u.RawQuery != "" || u.Fragment != "" {
