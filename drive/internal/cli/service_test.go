@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -224,16 +225,22 @@ func TestServiceLogs(t *testing.T) {
 	followEvery = 10 * time.Millisecond
 	t.Cleanup(func() { followEvery = old })
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan string)
+	out := &syncBuffer{}
+	done := make(chan struct{})
 	go func() {
-		out, _ := command(ctx, func(a *app) func(context.Context, *params) error { return a.service }, "logs", "-f", "-n", "1")
-		done <- out
+		a := &app{name: "procy", out: out, err: out}
+		_ = a.service(ctx, &params{args: []string{"logs", "-f", "-n", "1"}})
+		close(done)
 	}()
-	time.Sleep(50 * time.Millisecond)
-	d.Write(t, "/var/log/rport/rport.log", strings.Join(lines, "\n")+"\nline 101\n", 0o644)
-	time.Sleep(50 * time.Millisecond)
+	require.Eventually(t, func() bool { return out.String() == "line 100\n" }, 5*time.Second, time.Millisecond)
+	f, err := os.OpenFile(d.System.Path("/var/log/rport/rport.log"), os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	_, err = f.WriteString("line 101\n")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.Eventually(t, func() bool { return out.String() == "line 100\nline 101\n" }, 5*time.Second, time.Millisecond)
 	cancel() // Ctrl+C
-	require.Equal(t, "line 100\nline 101\n", <-done)
+	<-done
 
 	// Without log_file: the journal
 	d.Write(t, "/etc/rport/rport.conf", strings.Replace(fakedevice.PairedConf, `log_file = "/var/log/rport/rport.log"`, "", 1), 0o640)
