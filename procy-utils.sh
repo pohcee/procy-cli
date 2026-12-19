@@ -910,25 +910,41 @@ procy_drive_path() {
     printf '%s' "${PROCY_DRIVE_PROGRAM:-${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive}"
 }
 
+# The name of this computer's build of the program ("linux-amd64"), for connections: Linux (64- and 32-bit) and
+# macOS. Fails where there is none.
+procy_go_system() {
+    local os arch
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *) fail "On Windows, use procy.exe. Install it in PowerShell: irm ${PROCY_DRIVE_RELEASES}/latest/download/install.ps1 | iex" ;;
+    esac
+    case "$os:$(uname -m)" in
+        *:x86_64 | *:amd64) arch=amd64 ;;
+        *:aarch64 | *:arm64) arch=arm64 ;;
+        linux:armv6l | linux:armv7l | linux:armv8l | linux:arm) arch=arm ;;
+        linux:i386 | linux:i486 | linux:i586 | linux:i686 | linux:x86) arch=386 ;;
+        *) fail "There is no procy-drive for this computer ($(uname -m))." ;;
+    esac
+    printf '%s-%s' "$os" "$arch"
+}
+
+# The build for drives: Linux, 64-bit only.
 procy_drive_system() {
-    local arch
     case "$(uname -s)" in
         Linux) ;;
         Darwin) fail "Drives work on Linux and Windows, not on macOS yet. procy sshfs may do instead." ;;
         *) fail "On Windows, drives need procy.exe. Install it in PowerShell: irm ${PROCY_DRIVE_RELEASES}/latest/download/install.ps1 | iex" ;;
     esac
     case "$(uname -m)" in
-        x86_64 | amd64) arch=amd64 ;;
-        aarch64 | arm64) arch=arm64 ;;
-        *) fail "There is no procy-drive for this computer ($(uname -m))." ;;
+        x86_64 | amd64 | aarch64 | arm64) procy_go_system ;;
+        *) fail "There is no procy-drive for this computer ($(uname -m)). Drives need 64-bit Linux." ;;
     esac
-    printf 'linux-%s' "$arch"
 }
 
 # Downloads the program, and puts it in its place only if it has the checksum of the release.
 procy_drive_download() {
-    local path="$1" version="$2" system file url dir want got
-    system="$(procy_drive_system)" || exit 1
+    local path="$1" version="$2" system="$3" file url dir want got
     file="procy-drive-${system}"
     url="${PROCY_DRIVE_RELEASES}/download/${version}"
     command -v curl >/dev/null || fail "'curl' is required but not installed. Please install it."
@@ -973,8 +989,35 @@ procy_drive() {
         version="$(procy_version)"
         if [ ! -x "$path" ] || { [ "$1" == mount ] && [ -n "$version" ] && [ "$("$path" version 2>/dev/null)" != "$version" ]; }; then
             [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version of procy-drive isn't known."
-            procy_drive_download "$path" "$version" || exit 1
+            local system
+            system="$(procy_drive_system)" || exit 1
+            procy_drive_download "$path" "$version" "$system" || exit 1
         fi
     fi
+    exec "$path" "$@"
+}
+
+# procy_go_program: the path of the program for connections (procy forward, connect and the commands built on them),
+# downloaded from the release of this version if it isn't there or is another version. Fails where there is none.
+procy_go_program() {
+    local path version
+    path="$(procy_drive_path)"
+    if [ -z "${PROCY_DRIVE_PROGRAM:-}" ]; then
+        version="$(procy_version)"
+        [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version of procy-drive isn't known."
+        if [ ! -x "$path" ] || [ "$("$path" version 2>/dev/null)" != "$version" ]; then
+            local system
+            system="$(procy_go_system)" || exit 1
+            procy_drive_download "$path" "$version" "$system" || exit 1
+        fi
+    fi
+    [ -x "$path" ] || fail "${path} is not a program."
+    printf '%s' "$path"
+}
+
+# Runs the program for connections.
+procy_go() {
+    local path
+    path="$(procy_go_program)" || exit 1
     exec "$path" "$@"
 }

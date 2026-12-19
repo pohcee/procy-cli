@@ -38,6 +38,7 @@ run() {
     : >"${WORK}/jq.argv"
     : >"${WORK}/ssh.log"
     : >"${WORK}/sleep.log"
+    : >"${WORK}/go.log"
     rm -f "${WORK}/login.count" "${WORK}/flaky.count" "${WORK}/tunnel.created" "${WORK}/ipv4"
     local envs=()
     while [[ "${1:-}" == *=* ]]; do envs+=("$1"); shift; done
@@ -52,10 +53,14 @@ run() {
     ARGV="${CURL_ARGV}$(cat "${WORK}/jq.argv")"
     SSH_LOG="$(cat "${WORK}/ssh.log")"
     SLEEP_LOG="$(cat "${WORK}/sleep.log")"
+    GO_LOG="$(cat "${WORK}/go.log")"
 }
 
-NEW=(PROCY_HOST=new.example PROCY_CREDENTIALS=newuser:newpass)
-OLD=(RPORT_HOST=old.example RPORT_CREDENTIALS=olduser:oldpass)
+# The Go program is the stub (test/stubs/procy-drive): by default it says the server is too old for connections, so
+# the commands use a tunnel as before.
+GO=(PROCY_DRIVE_PROGRAM="${STUBS}/procy-drive")
+NEW=(PROCY_HOST=new.example PROCY_CREDENTIALS=newuser:newpass "${GO[@]}")
+OLD=(RPORT_HOST=old.example RPORT_CREDENTIALS=olduser:oldpass "${GO[@]}")
 mkdir -p "${WORK}/home"
 
 echo "# clients --json"
@@ -591,6 +596,50 @@ assert_contains "and is replaced for the next drive" "$RC:$CURL_LOG" "procy-driv
 run PATH=/usr/bin:/bin PROCY_DRIVE_PROGRAM=/bin/echo "${ROOT}/procy.sh" mount a b
 assert_eq "PROCY_DRIVE_PROGRAM names another program" "mount a b" "$OUT"
 
+echo "# the Go program for connections"
+GREL="${WORK}/go-release"
+mkdir -p "$GREL"
+for sys in linux-amd64 linux-arm linux-386 darwin-arm64 darwin-amd64; do
+    cat >"${GREL}/procy-drive-${sys}" <<EOF2
+#!/bin/bash
+if [ "\$1" == version ]; then echo "${DRIVE_VERSION}"; exit; fi
+echo "${sys} org=\${PROCY_ORG:-} profile=\${PROCY_PROFILE:-} host=\${PROCY_HOST_ARG:-}"
+printf '<%s>' "\$@"
+echo
+EOF2
+done
+(cd "$GREL" && sha256sum procy-drive-* >checksums.txt)
+gorun() { local data="${WORK}/godata-$1"; shift; rm -rf "$data"; run PATH="${DRIVES}/bin:/usr/bin:/bin" RELEASE="$GREL" XDG_DATA_HOME="$data" "$@"; }
+gorun 1 "${ROOT}/procy.sh" forward web-01 8080
+assert_eq "procy forward runs the program's forward" "0:linux-amd64 org= profile= host=|<forward><web-01><8080>" "$RC:$(paste -sd'|' <<<"$OUT")"
+assert_contains "it downloads the program of this version first" "$CURL_LOG" "releases/download/${DRIVE_VERSION}/procy-drive-linux-amd64"
+gorun 2 "${ROOT}/procy.sh" --org Beta --profile ops --host h.example forward --local 9000 -- -x 127.0.0.1:80
+assert_eq "procy forward passes the options and what procy resolved on" \
+    "0:linux-amd64 org=Beta profile=ops host=h.example|<forward><--local><9000><--><-x><127.0.0.1:80>" "$RC:$(paste -sd'|' <<<"$OUT")"
+gorun 3 "${ROOT}/procy.sh" connect --stdio web-01 22
+assert_eq "procy connect runs the program's connect" "0:<connect><--stdio><web-01><22>" "$RC:$(tail -n1 <<<"$OUT")"
+gorun 4 MACHINE=armv7l "${ROOT}/procy.sh" forward web-01 8080
+assert_contains "32-bit ARM gets procy-drive-linux-arm" "$RC:$OUT" "0:linux-arm "
+gorun 5 MACHINE=i686 "${ROOT}/procy.sh" forward web-01 8080
+assert_contains "32-bit x86 gets procy-drive-linux-386" "$RC:$OUT" "0:linux-386 "
+gorun 6 SYSTEM=Darwin MACHINE=arm64 "${ROOT}/procy.sh" forward web-01 8080
+assert_contains "a Mac with Apple silicon gets procy-drive-darwin-arm64" "$RC:$OUT" "0:darwin-arm64 "
+gorun 7 SYSTEM=Darwin MACHINE=x86_64 "${ROOT}/procy.sh" connect --check web-01 22
+assert_contains "an Intel Mac gets procy-drive-darwin-amd64" "$RC:$OUT" "0:darwin-amd64 "
+gorun 8 MACHINE=mips "${ROOT}/procy.sh" forward web-01 8080
+assert_eq "on a processor without a program, procy forward exits 1" "1:" "$RC:$OUT"
+assert_contains "and says there is no program for this computer" "$ERR" "There is no procy-drive for this computer (mips)."
+gorun 9 SYSTEM=Darwin MACHINE=arm64 "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "procy mount on a Mac still refuses" "$RC:$ERR" "1:❌ Error: Drives work on Linux and Windows, not on macOS yet."
+assert_eq "and downloads nothing" "" "$CURL_LOG"
+gorun 10 MACHINE=armv7l "${ROOT}/procy.sh" mount dev1:/x y
+assert_contains "nor on 32-bit Linux" "$RC:$ERR" "1:❌ Error: There is no procy-drive for this computer (armv7l)"
+run "${GO[@]}" "${ROOT}/procy.sh" forward --help
+assert_contains "procy forward --help is the program's" "$GO_LOG" "<forward><--help>"
+run "${ROOT}/procy.sh" help
+assert_contains "procy help lists forward" "$OUT" "  forward DEVICE [HOST:]PORT"
+assert_contains "procy help lists connect" "$OUT" "  connect --stdio DEVICE [HOST:]PORT"
+
 echo "# completion"
 comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     source "$1"
@@ -659,6 +708,10 @@ pcomp_out="$(HOME="${CHOME}" PATH="${STUBS}:/usr/bin:/bin" bash -c '
     c procy vers
     c procy --vers
     c procy credentials de
+    c procy forw
+    c procy con
+    c procy forward de
+    c procy connect --stdio de
 ' _ "${ROOT}/completion.sh" 2>&1)"
 assert_not_contains "completion is registered for procy" "$pcomp_out" "missing:procy"
 assert_contains "procy completes commands" "$pcomp_out" "procy ss=>ssh sshfs"
@@ -673,6 +726,10 @@ assert_contains "procy completes the version command" "$pcomp_out" "procy vers=>
 assert_contains "procy completes --version" "$pcomp_out" "procy --vers=>--version"
 assert_contains "procy credentials completes client names" "$pcomp_out" "procy credentials de=>dev1 dev2"
 assert_contains "procy help completes commands" "$pcomp_out" "procy help tu=>tunnel"
+assert_contains "procy completes forward" "$pcomp_out" "procy forw=>forward"
+assert_contains "procy completes connect" "$pcomp_out" "procy con=>connect"
+assert_contains "procy forward completes client names" "$pcomp_out" "procy forward de=>dev1 dev2"
+assert_contains "procy connect completes client names after options" "$pcomp_out" "procy connect --stdio de=>dev1 dev2"
 
 echo "# procy dispatcher"
 P="${ROOT}/procy.sh"

@@ -15,6 +15,9 @@ fi
 # shellcheck source=procy-utils.sh
 source "$UTILS_FILE"
 
+# The commands of the Go program (procy-drive), which procy runs with the resolved options in the environment.
+PROCY_GO_COMMANDS=(forward connect)
+
 # The procy-* commands procy runs as subcommands.
 PROCY_SUBCOMMANDS=(clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials)
 
@@ -41,6 +44,11 @@ Commands (the procy-* commands, same arguments):
   rsync [-d] SRC DST Sync files over SSH.
   sshfs CLIENT:path MOUNTPOINT
                      Mount a client directory.
+  forward DEVICE [HOST:]PORT [--local PORT] [--end-to-end]
+                     Reach a port of a device, or of a host on its network, on this computer
+                     (localhost:PORT), through your sign-in, without a port on the server.
+  connect --stdio DEVICE [HOST:]PORT
+                     The same for one connection on stdin and stdout, e.g. as an SSH ProxyCommand.
   tunnel CLIENT [port] [host]
                      Create or reuse a tunnel.
   mount CLIENT:path FOLDER
@@ -60,6 +68,9 @@ Options:
   --profile NAME     Use profile NAME from ~/.config/procy/credentials (default: PROCY_PROFILE).
   --host HOST        The Procy server (default: PROCY_HOST, the profile's or the session's host).
 
+Connections (forward, connect, and ssh, scp, rsync, sshfs and rdp built on them) are encrypted from this computer
+to the device when its Procy client is up to date; --end-to-end or PROCY_END_TO_END=1 refuses any other.
+
 Credentials, first match wins: PROCY_CREDENTIALS (user:token, HTTP basic), PROCY_TOKEN (bearer),
 --profile / PROCY_PROFILE, then the session of 'procy login'.
 EOF
@@ -77,6 +88,14 @@ procy_subcommand_path() {
         fi
     done
     command -v "procy-${name}" || fail "procy-${name} not found."
+}
+
+is_go_command() {
+    local c
+    for c in "${PROCY_GO_COMMANDS[@]}"; do
+        [ "$c" == "$1" ] && return 0
+    done
+    return 1
 }
 
 is_subcommand() {
@@ -466,6 +485,9 @@ main() {
         version) cmd_version "$@" ;;
         help)
             if [ $# -eq 0 ]; then usage 0; fi
+            if is_go_command "$1"; then
+                procy_go "$1" --help
+            fi
             if is_subcommand "$1"; then
                 local target
                 target="$(procy_subcommand_path "$1")"
@@ -477,6 +499,9 @@ main() {
             esac
             ;;
         *)
+            if is_go_command "$cmd"; then
+                procy_go "$cmd" "$@"
+            fi
             is_subcommand "$cmd" || fail "Unknown command: ${cmd} (see procy help)"
             local target
             target="$(procy_subcommand_path "$cmd")"
