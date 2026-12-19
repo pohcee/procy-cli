@@ -202,8 +202,8 @@ type Connect struct {
 	Tunnels    int          // tunnel requests (an old server's way)
 	// RefuseTunnel refuses tunnel requests with this message (400).
 	RefuseTunnel string
-	open       map[*websocket.Conn]struct{}
-	listeners  []net.Listener
+	open         map[*websocket.Conn]struct{}
+	listeners    []net.Listener
 }
 
 // Connect adds procy connect to the server, with the device pacs-gateway (p1) in o1, updated and online.
