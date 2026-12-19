@@ -1,0 +1,62 @@
+#!/bin/bash
+# Stand-in for the Go program (procy-drive) in its connect and forward commands, as of I-6 of the connections plan.
+# Logs "<args>" (one line per run, words in <>) and then "env PROCY_ORG=... PROCY_PROFILE=... PROCY_HOST_ARG=...
+# PROCY_END_TO_END=..." to $STUB_LOG_DIR/go.log.
+# Knobs: STUB_GO_EXIT (default 3: the server is too old), STUB_GO_PORT (the port forward --print-port prints,
+# default 49152), STUB_FORWARD_STAY=1 (forward stays until it gets SIGTERM, then logs "stopped").
+# Only bash builtins (and /bin/sleep, by its path): the tests run it with a short PATH.
+log="${STUB_LOG_DIR:-/dev/null}/go.log"
+{
+    printf '<%s>' "$@"
+    printf '\nenv PROCY_ORG=%s PROCY_PROFILE=%s PROCY_HOST_ARG=%s PROCY_END_TO_END=%s\n' \
+        "${PROCY_ORG:-}" "${PROCY_PROFILE:-}" "${PROCY_HOST_ARG:-}" "${PROCY_END_TO_END:-}"
+} >>"$log" 2>/dev/null
+
+if [ "${1:-}" == version ]; then
+    echo "${STUB_GO_VERSION:-0.0.0}"
+    exit 0
+fi
+
+# The command, after the global options.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --org|--profile|--host) shift 2 ;;
+        --org=*|--profile=*|--host=*) shift ;;
+        *) break ;;
+    esac
+done
+command="${1:-}"
+case " $* " in
+    *" --check "*) mode=check ;;
+    *" --stdio "*) mode=stdio ;;
+    *" --print-port "*) mode=print-port ;;
+    *) mode="" ;;
+esac
+
+code="${STUB_GO_EXIT:-3}"
+case "$code" in
+    0)
+        case "$command:$mode" in
+            connect:check)
+                echo '{"version":1,"client_id":"c1","client_name":"dev1","user":"alice","encrypted":true,"device_key":"SHA256:x","online":true}'
+                ;;
+            forward:print-port)
+                echo "${STUB_GO_PORT:-49152}"
+                echo "Connected to dev1 as alice. Encrypted from this computer to dev1." >&2
+                if [ -n "${STUB_FORWARD_STAY:-}" ]; then
+                    /bin/sleep 30 &
+                    s=$!
+                    trap 'kill "$s" 2>/dev/null; echo stopped >>"$log"; exit 0' TERM INT
+                    wait "$s"
+                    echo "not stopped" >>"$log"
+                fi
+                ;;
+        esac
+        exit 0
+        ;;
+    2) echo "Error: There is no such device, or you don't have access to it." >&2 ;;
+    3) echo "Error: This Procy server can't connect through a sign-in yet." >&2 ;;
+    4) echo "Error: dev1 can't be reached encrypted to itself yet: its Procy client is older." >&2 ;;
+    *) echo "Error: the network failed." >&2 ;;
+esac
+exit "$code"

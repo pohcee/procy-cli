@@ -213,9 +213,9 @@ func (p *params) parse(first bool, option func(name string) (bool, error)) error
 // usage is the help of the program: without drives where they aren't built.
 func usage() string {
 	if drivesBuilt {
-		return usageHead + usageDrives + usageRest
+		return usageHead + usageDevices + "\n" + usageDrives + usageRest
 	}
-	return usageHead + usageRest
+	return usageHead + usageDevices + "\n" + usageRest
 }
 
 func (a *app) help(command string) error {
@@ -271,6 +271,11 @@ func (a *app) run(ctx context.Context, args []string) error {
 	command, rest := rest[0], rest[1:]
 	if hiddenCommand(command) {
 		return a.hidden(ctx, command, rest)
+	}
+	if do, ok := a.deviceCommands()[command]; ok { // clients, ssh, scp and rdp: ssh.go
+		return do(ctx, rest)
+	} else if do, ok := a.deviceCommands()[strings.Join(rest, " ")]; ok && command == "help" {
+		return do(ctx, []string{"--help"})
 	}
 	switch command {
 	case "help":

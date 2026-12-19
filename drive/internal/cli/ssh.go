@@ -1,0 +1,468 @@
+package cli
+
+// procy ssh and procy scp: Windows' own ssh.exe and scp.exe, with this program's connect --stdio as ProxyCommand, so
+// no port is opened on the server. They use only the commands of I-6 (connect --check, connect --stdio, forward), run
+// as programs, like the Bash commands of Linux and macOS do.
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
+	"io"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/pohcee/procy-cli/drive/internal/api"
+	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/winssh"
+)
+
+const usageSSH = `Usage: NAME ssh [--] DEVICE [COMMAND...]
+
+Opens an SSH session on a device, or runs COMMAND there, with the OpenSSH client of this computer. The connection goes
+through your sign-in to Procy: no port is opened on the server. The username is the device's SSH credential.
+PROCY_END_TO_END=1: only if the connection is encrypted from this computer to the device.
+`
+
+const usageSCP = `Usage: NAME scp [--] SOURCE DESTINATION
+
+Copies files and folders between this computer and a device. One of them is DEVICE:PATH, the other a path here:
+
+  NAME scp report.pdf web-01:/tmp/
+  NAME scp web-01:/var/log/syslog .
+`
+
+// usageDevices lists the commands of this file and of clients.go and rdp.go, for the help of the program.
+const usageDevices = `Devices:
+  clients [--json] [NAME]      List the devices.
+  ssh DEVICE [COMMAND]         Open an SSH session on a device (needs the OpenSSH client).
+  scp SOURCE DESTINATION       Copy files (DEVICE:PATH on one side; needs the OpenSSH client).
+  rdp DEVICE [PORT] [HOST]     Open Remote Desktop on a device, or a computer it reaches.
+`
+
+// Seams for the tests.
+var (
+	// selfProgram is this program, for the ProxyCommand and the forward of rdp.
+	selfProgram = os.Executable
+	// sshProgram finds ssh or scp.
+	sshProgram = winssh.Find
+	// exit ends the program with the status of ssh or scp.
+	exit = os.Exit
+)
+
+// Exit statuses of connect and forward (I-6).
+const (
+	exitServerOld     = 3
+	msgServerTooOld   = "This Procy server can't connect through a sign-in yet."
+	msgEndToEndTunnel = "PROCY_END_TO_END is set, so no tunnel is used."
+)
+
+func endToEnd() bool {
+	switch os.Getenv("PROCY_END_TO_END") {
+	case "", "0", "false", "no":
+		return false
+	}
+	return true
+}
+
+// globals are the options of this program's call, for the programs it starts.
+func (a *app) globals() []string {
+	var g []string
+	for _, o := range []struct{ name, value string }{{"--org", a.choice.Org}, {"--profile", a.choice.Profile}, {"--host", a.choice.Host}} {
+		if o.value != "" {
+			g = append(g, o.name, o.value)
+		}
+	}
+	return g
+}
+
+// deviceCommands are the commands of this file, clients.go and rdp.go.
+func (a *app) deviceCommands() map[string]func(context.Context, []string) error {
+	return map[string]func(context.Context, []string) error{
+		"clients": a.clients, "ssh": a.ssh, "scp": a.scp, "rdp": a.rdp,
+	}
+}
+
+// words reads the arguments of a device command: the global options and those in flags (with a value) until the
+// first word, or "--". It returns the words, or errHelp after printing the usage.
+func (a *app) words(args []string, usage string, flags map[string]*string, switches map[string]*bool) ([]string, error) {
+	p := &params{args: args}
+	err := p.parse(true, func(name string) (bool, error) {
+		if name == "-h" || name == "--help" {
+			return true, errHelp
+		}
+		if to, ok := flags[name]; ok {
+			v, err := p.value(name)
+			*to = v
+			return true, err
+		}
+		if to, ok := switches[name]; ok {
+			*to = true
+			return true, nil
+		}
+		return a.global(p, name)
+	})
+	if errors.Is(err, errHelp) {
+		_, _ = io.WriteString(a.out, strings.ReplaceAll(usage, "NAME", a.name))
+		return nil, errHelp
+	}
+	return append(p.words, p.args...), err
+}
+
+// device is a device that connections go to.
+type device struct {
+	id, name string
+	au       *auth.Auth
+	s        *api.Server
+}
+
+func (a *app) device(ctx context.Context, name string) (*device, error) {
+	au, err := auth.Resolve(ctx, a.choice)
+	if err != nil {
+		return nil, err
+	}
+	s, _, err := a.signedIn(ctx, au)
+	if err != nil {
+		return nil, err
+	}
+	d, err := connect.FindDevice(ctx, au, s, name)
+	if err != nil {
+		return nil, err
+	}
+	return &device{id: d.ID, name: name, au: au, s: s}, nil
+}
+
+// sshUsername is the username for SSH that the server picks for the device.
+func (d *device) sshUsername(ctx context.Context) (string, error) {
+	var answer struct {
+		Username string `json:"username"`
+	}
+	err := d.s.Get(ctx, "/clients/"+url.PathEscape(d.id)+"/ssh-username", &answer)
+	if status := api.Status(err); status == 404 || status == 405 {
+		return "", errors.New("this Procy server can't tell the SSH username of a device yet; it has to be updated")
+	}
+	if err != nil {
+		return "", err
+	}
+	if answer.Username == "" {
+		return "", fmt.Errorf("no SSH username is saved for %s. Add an SSH credential to it in Procy", d.name)
+	}
+	if strings.HasPrefix(answer.Username, "-") || strings.ContainsFunc(answer.Username, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "", fmt.Errorf("the SSH username of %s can't be used", d.name)
+	}
+	return answer.Username, nil
+}
+
+// hostAlias is the name of the device for SSH: its known host key, and the host in user@host.
+func (d *device) hostAlias() string {
+	return "procy-" + regexp.MustCompile(`[^A-Za-z0-9._-]`).ReplaceAllString(d.id, "-")
+}
+
+// child runs this program with args and returns its exit status and what it said on stderr.
+func (a *app) child(ctx context.Context, args ...string) (int, string, error) {
+	self, err := selfProgram()
+	if err != nil {
+		return 0, "", err
+	}
+	var errs strings.Builder
+	cmd := exec.CommandContext(ctx, self, append(a.globals(), args...)...)
+	cmd.Stderr = &errs
+	err = cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), errs.String(), nil
+	}
+	return 0, errs.String(), err
+}
+
+// childError is the reason a child gave: its last line with "Error: ", else its last line.
+func childError(status int, said string) error {
+	var last string
+	for line := range strings.Lines(said) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "Error: "); ok {
+			last = rest
+		} else if last == "" || !strings.HasPrefix(last, "Error") {
+			last = line
+		}
+	}
+	if last == "" {
+		return fmt.Errorf("the connection failed (status %d)", status)
+	}
+	return errors.New(strings.TrimSuffix(last, "."))
+}
+
+// way is how SSH reaches a device: through connect --stdio (proxy), else through a local forward on a server too
+// old for that (port).
+type way struct {
+	proxy string // the ProxyCommand
+	port  int
+	stop  func()
+}
+
+// reach checks that the device can be reached, and how. A refusal is never tried another way.
+func (a *app) reach(ctx context.Context, d *device, scheme string) (*way, error) {
+	status, said, err := a.child(ctx, "connect", "--check", "--", d.id, "22")
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case 0:
+		self, err := selfProgram()
+		if err != nil {
+			return nil, err
+		}
+		args := append([]string{self}, a.globals()...)
+		args = append(args, "connect", "--stdio", "--scheme", scheme, "--", d.id, "22")
+		return &way{proxy: proxyCommand(osName(), args)}, nil
+	case exitServerOld:
+		if endToEnd() {
+			return nil, errors.New(msgServerTooOld + " " + msgEndToEndTunnel)
+		}
+		a.note("%s", strings.TrimSuffix(msgServerTooOld, ".")+"; using a tunnel.")
+		f, err := a.startForward(ctx, scheme, d.id, "22")
+		if err != nil {
+			return nil, err
+		}
+		return &way{port: f.port, stop: f.stop}, nil
+	}
+	return nil, childError(status, said)
+}
+
+// sshOptions are the options of ssh and scp for a way. Host keys aren't checked, as by the Bash commands
+// (Decision 6 of the plan).
+func (w *way) sshOptions(d *device, portFlag string) []string {
+	o := []string{"-o", "HostKeyAlias=" + d.hostAlias(), "-o", "UserKnownHostsFile=" + os.DevNull,
+		"-o", "StrictHostKeyChecking=no", "-o", "LogLevel=quiet"}
+	if w.proxy != "" {
+		return append([]string{"-o", "ProxyCommand=" + w.proxy}, o...)
+	}
+	return append([]string{portFlag, strconv.Itoa(w.port)}, o...)
+}
+
+func (w *way) host(d *device) string {
+	if w.proxy != "" {
+		return d.hostAlias()
+	}
+	return "127.0.0.1"
+}
+
+// run runs ssh or scp, and ends the program with its status if that isn't 0.
+func (a *app) runSSH(ctx context.Context, program string, args []string) error {
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, a.out, a.err
+	err := cmd.Run()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) && ctx.Err() == nil {
+		exit(ee.ExitCode())
+		return nil
+	}
+	return err
+}
+
+func (a *app) ssh(ctx context.Context, args []string) error {
+	words, err := a.words(args, usageSSH, nil, nil)
+	if err != nil || len(words) == 0 {
+		return cmpErr(err, a, usageSSH)
+	}
+	program, err := sshProgram("ssh")
+	if err != nil {
+		return err
+	}
+	d, err := a.device(ctx, words[0])
+	if err != nil {
+		return err
+	}
+	w, err := a.reach(ctx, d, "ssh")
+	if err != nil {
+		return err
+	}
+	if w.stop != nil {
+		defer w.stop()
+	}
+	user, err := d.sshUsername(ctx)
+	if err != nil {
+		return err
+	}
+	return a.runSSH(ctx, program, append(append(w.sshOptions(d, "-p"), user+"@"+w.host(d)), words[1:]...))
+}
+
+// cmpErr is the error of a command with missing words: the usage.
+func cmpErr(err error, a *app, usage string) error {
+	if errors.Is(err, errHelp) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, _ = io.WriteString(a.err, strings.ReplaceAll(usage, "NAME", a.name))
+	return errUsage
+}
+
+// remotePath splits DEVICE:PATH. A drive letter (C:\x, C:/x) and a path with a slash before the colon are local.
+func remotePath(s string) (dev, path string, ok bool) {
+	dev, path, ok = strings.Cut(s, ":")
+	if !ok || dev == "" || strings.ContainsAny(dev, `/\`) || len(dev) == 1 && (path == "" || path[0] == '\\' || path[0] == '/') {
+		return "", "", false
+	}
+	return dev, path, true
+}
+
+func (a *app) scp(ctx context.Context, args []string) error {
+	words, err := a.words(args, usageSCP, nil, nil)
+	if err != nil || len(words) != 2 {
+		return cmpErr(err, a, usageSCP)
+	}
+	src, dst := words[0], words[1]
+	sd, sp, sRemote := remotePath(src)
+	dd, dp, dRemote := remotePath(dst)
+	if sRemote == dRemote {
+		return errors.New("one of SOURCE and DESTINATION is DEVICE:PATH, the other a path on this computer")
+	}
+	name, path := dd, dp
+	if sRemote {
+		name, path = sd, sp
+	}
+	program, err := sshProgram("scp")
+	if err != nil {
+		return err
+	}
+	d, err := a.device(ctx, name)
+	if err != nil {
+		return err
+	}
+	w, err := a.reach(ctx, d, "scp")
+	if err != nil {
+		return err
+	}
+	if w.stop != nil {
+		defer w.stop()
+	}
+	user, err := d.sshUsername(ctx)
+	if err != nil {
+		return err
+	}
+	remote := user + "@" + w.host(d) + ":" + path
+	if sRemote {
+		src = remote
+	} else {
+		dst = remote
+	}
+	return a.runSSH(ctx, program, append(append([]string{"-r"}, w.sshOptions(d, "-P")...), src, dst))
+}
+
+// forwarding is a forward of this program, on a random port of this computer.
+type forwarding struct {
+	port int
+	stop func()
+}
+
+// startForward runs this program's forward --local 0 --print-port, and returns when it listens.
+func (a *app) startForward(ctx context.Context, scheme, id, target string) (*forwarding, error) {
+	self, err := selfProgram()
+	if err != nil {
+		return nil, err
+	}
+	args := append(a.globals(), "forward", "--local", "0", "--print-port", "--scheme", scheme, "--", id, target)
+	cmd := exec.Command(self, args...)
+	// The forward writes while this program does: one at a time.
+	sw := &syncWriter{w: a.err}
+	if a.out == a.err {
+		a.out = sw
+	}
+	a.err = sw
+	cmd.Stderr = sw
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	stop := func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+	line, _ := bufio.NewReader(out).ReadString('\n')
+	port, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil || port <= 0 || port > 65535 {
+		err := cmd.Wait()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return nil, fmt.Errorf("can't connect to %s (status %d)", id, ee.ExitCode())
+		}
+		return nil, fmt.Errorf("the forward to %s gave no port", id)
+	}
+	go func() { _, _ = io.Copy(io.Discard, out) }()
+	go func() {
+		<-ctx.Done()
+		_ = cmd.Process.Kill()
+	}()
+	return &forwarding{port: port, stop: stop}, nil
+}
+
+// osName is runtime.GOOS; a variable for the tests.
+var osName = func() string { return runtime.GOOS }
+
+// proxyCommand quotes a command for ssh's ProxyCommand: for cmd.exe-style parsing on Windows, for sh elsewhere, with
+// % doubled for ssh's own expansion (%h and the like).
+func proxyCommand(goos string, args []string) string {
+	quoted := make([]string, len(args))
+	for i, s := range args {
+		if goos == "windows" {
+			quoted[i] = windowsQuote(s)
+		} else {
+			quoted[i] = "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return strings.ReplaceAll(strings.Join(quoted, " "), "%", "%%")
+}
+
+// windowsQuote quotes an argument as Windows programs read their command line (as syscall.EscapeArg does).
+func windowsQuote(s string) string {
+	if s != "" && !strings.ContainsAny(s, " \t\"") {
+		return s
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	slashes := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch c {
+		case '\\':
+			slashes++
+		case '"':
+			b.WriteString(strings.Repeat(`\`, slashes+1))
+			slashes = 0
+		default:
+			slashes = 0
+		}
+		b.WriteByte(c)
+	}
+	b.WriteString(strings.Repeat(`\`, slashes))
+	b.WriteByte('"')
+	return b.String()
+}
+
+// syncWriter lets one write at a time.
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(b)
+}
