@@ -1,0 +1,126 @@
+package connect
+
+import (
+	"fmt"
+	"net/http"
+)
+
+// Exit statuses of procy connect and forward.
+const (
+	ExitDone      = 0
+	ExitError     = 1 // network, proxy, anything unexpected
+	ExitRefused   = 2 // the server or the device refused: never try another way
+	ExitOldServer = 3 // the server can't do this yet; the caller may open a port tunnel, unless end to end
+	ExitNotE2E    = 4 // end to end was asked, and the connection wouldn't be encrypted to the device
+)
+
+// Error is why a connection didn't open, or ended, with the exit status that says what the caller may do.
+type Error struct {
+	Exit    int
+	Code    string
+	Message string
+}
+
+func (e *Error) Error() string { return e.Message }
+
+// Codes that procy makes itself.
+const (
+	CodeOldServer = "old_server"
+	CodeNetwork   = "network"
+)
+
+// What procy says for the codes of the server, when the server says nothing.
+var said = map[string]string{
+	"unauthorized":       "The server doesn't accept your sign-in. Sign in again: procy login.",
+	"forbidden":          "You may not open connections to devices in this organization.",
+	"transfer_limit":     "The organization has reached its transfer limit.",
+	"no_access":          "There is no such device, or you don't have access to it.",
+	"restricted_tunnels": "Rules limit your tunnels in Procy.",
+	"device_offline":     "The device is offline.",
+	"device_paused":      "The device is paused.",
+	"device_old":         "The device can't be reached encrypted to itself: its Procy client has to be updated.",
+	"node_updating":      "Procy is being updated.",
+	"not_allowed":        "The device doesn't allow connections to this address (tunnel_allowed).",
+	"unreachable":        "The device can't reach this address.",
+	"limit":              "You have too many connections open.",
+	"bad_request":        "The server didn't accept the device, address or port.",
+	"wrong_key":          "The device didn't prove the key that the server named; nothing was sent to it.",
+	"bad_hello":          "The device was asked for another address than you gave; nothing was sent to it.",
+	"signed_out":         "Your sign-in ended.",
+	"access_lost":        "You don't have access to the device any more.",
+	"device_gone":        "The device is gone.",
+	"server_stopping":    "The Procy server is stopping.",
+}
+
+// What to do next, after the server's message.
+var hints = map[string]string{
+	"restricted_tunnels": "Use procy tunnel.",
+	"node_updating":      "Try again in a few minutes.",
+}
+
+// refusal is an Error for a code of the server, or of the device.
+func refusal(code, message string, endToEnd bool) *Error {
+	if message == "" {
+		message = said[code]
+	}
+	if message == "" {
+		message = fmt.Sprintf("The connection was refused (%s).", code)
+	}
+	if h := hints[code]; h != "" {
+		message += " " + h
+	}
+	exit := ExitRefused
+	if endToEnd && (code == "device_old" || code == "node_updating") {
+		exit = ExitNotE2E
+	}
+	return &Error{Exit: exit, Code: code, Message: message}
+}
+
+// endError is a connection that the server ended.
+func endError(code, message string) *Error {
+	e := refusal(code, message, false)
+	e.Exit = ExitError
+	return e
+}
+
+// Fatal tells whether an error ends every connection to the device, not only this one: the sign-in or the access
+// is gone.
+func Fatal(err *Error) bool {
+	switch err.Code {
+	case "unauthorized", "forbidden", "transfer_limit", "no_access", "restricted_tunnels", "signed_out",
+		"access_lost", "device_gone", "device_paused", CodeOldServer:
+		return true
+	}
+	return false
+}
+
+func oldServer(endToEnd bool, device string) *Error {
+	if endToEnd {
+		return &Error{Exit: ExitNotE2E, Code: CodeOldServer, Message: "This Procy server can't connect through a sign-in yet, " +
+			"so the connection can't be encrypted to " + device + ". Nothing was opened."}
+	}
+	return &Error{Exit: ExitOldServer, Code: CodeOldServer, Message: "This Procy server can't connect through a sign-in yet."}
+}
+
+// foreign is an answer without Procy-Connect that doesn't mean an old server: a proxy or a portal in between.
+func foreign(host string, status int) *Error {
+	return &Error{Exit: ExitError, Code: CodeNetwork, Message: fmt.Sprintf(
+		"Something between this computer and %s answered HTTP %d %s, not the Procy server. A proxy or a network login page may be in the way.",
+		host, status, http.StatusText(status))}
+}
+
+// Sentence says how the bytes of a connection travel. It is one of the sentences that may be said about this.
+func Sentence(i Info) string {
+	switch {
+	case i.Encrypted:
+		return "Encrypted from this computer to " + i.ClientName + "."
+	case i.Plain:
+		return "Not encrypted between this computer and Procy."
+	}
+	return "Encrypted to Procy, and from Procy to " + i.ClientName + "."
+}
+
+// Connected is the first line about a connection: who reached what, and how.
+func Connected(i Info) string {
+	return fmt.Sprintf("Connected to %s as %s. %s", i.ClientName, i.User, Sentence(i))
+}

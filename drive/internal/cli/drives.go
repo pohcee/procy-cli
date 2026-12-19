@@ -17,6 +17,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/autostart"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
 	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
@@ -242,7 +243,7 @@ func (a *app) spec(ctx context.Context, o *mountOptions, src *address.Source) (*
 	if err := s.CheckDrives(ctx); err != nil {
 		return nil, err
 	}
-	device, err := findDevice(ctx, au, s, src.Device)
+	device, err := connect.FindDevice(ctx, au, s, src.Device)
 	if err != nil {
 		return nil, err
 	}
@@ -260,35 +261,6 @@ func (a *app) spec(ctx context.Context, o *mountOptions, src *address.Source) (*
 		}
 	}
 	return spec, nil
-}
-
-func findDevice(ctx context.Context, au *auth.Auth, s *api.Server, name string) (*api.Device, error) {
-	found, err := s.Devices(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	switch len(found) {
-	case 1:
-		return &found[0], nil
-	case 0:
-	default:
-		ids := []string{}
-		for _, d := range found {
-			ids = append(ids, d.ID)
-		}
-		return nil, fmt.Errorf("several devices are named %q. Use the id of one: %s", name, strings.Join(ids, ", "))
-	}
-	others, names := au.OtherOrgs(ctx)
-	for i, other := range others {
-		s, err := other.Server(ctx)
-		if err != nil {
-			continue
-		}
-		if found, err := s.Devices(ctx, name); err == nil && len(found) > 0 {
-			return nil, fmt.Errorf("%q is in your organization %q: add --org %q", name, names[i], names[i])
-		}
-	}
-	return nil, fmt.Errorf("there is no device %q", name)
 }
 
 // savedSignIn returns the id of the saved sign-in of an account, or 0: then the person is asked for the password.

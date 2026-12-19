@@ -13,6 +13,7 @@ import (
 	"syscall"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
 	"github.com/pohcee/procy-cli/drive/internal/licenses"
 )
 
@@ -21,6 +22,7 @@ var Version = "dev"
 
 type app struct {
 	name     string // as it was called
+	in       io.Reader
 	out, err io.Writer
 	choice   auth.Choice
 	terminal func() (in *os.File, done func(), err error)
@@ -40,7 +42,11 @@ const usageDrives = `Drives:
 
 `
 
-const usageRest = `Sign in:
+const usageRest = `Connections:
+  forward DEVICE [HOST:]PORT   Reach a port of a device on this computer, signed in as you.
+  connect --stdio DEVICE PORT  Connect standard input and output to a port of a device, as for ssh's ProxyCommand.
+
+Sign in:
   login [--host HOST]          Sign this computer in: confirm a code in the browser.
   logout                       End the session.
   whoami                       Show the server, the user and the organization.
@@ -98,9 +104,11 @@ Lists the mapped drives, how they are, and how many files aren't saved on the de
 var errUsage = errors.New("")
 
 // Main runs a command and returns the exit status.
-func Main(args []string, stdout, stderr io.Writer) int {
+func Main(args []string, stdout, stderr io.Writer) int { return run(args, os.Stdin, stdout, stderr) }
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prepareTerminal()
-	a := &app{name: "procy", out: stdout, err: stderr, terminal: openTerminal}
+	a := &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	err := a.run(ctx, args)
@@ -113,6 +121,10 @@ func Main(args []string, stdout, stderr io.Writer) int {
 		return 130
 	}
 	a.note("Error: %s", err)
+	var ce *connect.Error
+	if errors.As(err, &ce) {
+		return ce.Exit
+	}
 	return 1
 }
 
@@ -204,7 +216,7 @@ func usage() string {
 
 func (a *app) help(command string) error {
 	helps := map[string]string{
-		"": usage(), "login": usageLogin,
+		"": usage(), "login": usageLogin, "connect": usageConnect,
 		"logout": "Usage: NAME logout\n\nEnds the session of this computer on the server, and deletes it here.\n",
 		"whoami": "Usage: NAME whoami\n\nShows the server, the user and the organization.\n",
 	}
@@ -271,6 +283,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	}
 	commands := map[string]func(context.Context, *params) error{
 		"login": a.login, "logout": a.logout, "whoami": a.whoami,
+		"connect": a.connect,
 	}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
