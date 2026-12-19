@@ -184,6 +184,9 @@ func FindDevice(ctx context.Context, au *auth.Auth, s *api.Server, name string) 
 	return nil, fmt.Errorf("there is no device %q", name)
 }
 
+// Resolve finds the id of the device of o, as Open does.
+func Resolve(ctx context.Context, a *auth.Auth, o Options) (string, error) { return resolve(ctx, a, o) }
+
 // resolve finds the id of the device.
 func resolve(ctx context.Context, a *auth.Auth, o Options) (string, error) {
 	if o.Port < 1 || o.Port > 65535 {

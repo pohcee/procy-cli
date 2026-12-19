@@ -11,9 +11,11 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/connect"
+	"github.com/pohcee/procy-cli/drive/internal/tunnel"
 )
 
 // Options of a forward. Out gets the lines about it; Notes (else Out) what changes while it runs.
@@ -27,6 +29,8 @@ type Options struct {
 type Forward struct {
 	Port int
 	Info connect.Info
+	// Tunnel is the port tunnel that the connections go through, on a server too old to connect through a sign-in.
+	Tunnel *tunnel.Tunnel
 
 	o         Options
 	device    *connect.Device
@@ -46,6 +50,10 @@ type Forward struct {
 // end are an *connect.Error, and nothing listens.
 func Listen(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
 	d, err := connect.Prepare(ctx, a, o.Options)
+	var old *connect.Error
+	if errors.As(err, &old) && old.Exit == connect.ExitOldServer {
+		return listenTunnel(ctx, a, o)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -66,6 +74,49 @@ func Listen(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
 		return nil, err
 	}
 	f.tell(connect.Connected(info))
+	return f, nil
+}
+
+// listenTunnel forwards through a port tunnel, on a server too old to connect through a sign-in. It is never used
+// for end to end (connect.Prepare says ExitNotE2E then).
+func listenTunnel(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
+	id, err := connect.Resolve(ctx, a, o.Options)
+	if err != nil {
+		return nil, err
+	}
+	s, err := a.Server(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s4, err := tunnel.ServerIPv4(s)
+	if err != nil {
+		return nil, err
+	}
+	t, err := tunnel.Open(ctx, s, s4, id, o.Device, o.Host, o.Port)
+	var refused *tunnel.Error
+	if errors.As(err, &refused) {
+		return nil, &connect.Error{Exit: connect.ExitRefused, Code: "tunnel", Message: refused.Message}
+	}
+	if err != nil {
+		return nil, err
+	}
+	info := connect.Info{ClientID: id, ClientName: o.Device}
+	f := &Forward{Info: info, Tunnel: t, o: o, conns: map[io.Closer]struct{}{}, stop: make(chan struct{})}
+	f.open = func(ctx context.Context) (io.ReadWriteCloser, connect.Info, error) {
+		c, err := (&net.Dialer{Timeout: 30 * time.Second}).DialContext(ctx, "tcp", t.Addr())
+		if err != nil {
+			return nil, info, fmt.Errorf("can't reach the tunnel on %s: %w", t.Addr(), err)
+		}
+		return c, info, nil
+	}
+	if err := f.listen(o.Local); err != nil {
+		return nil, err
+	}
+	if o.Out != nil {
+		_, _ = fmt.Fprintf(o.Out, "This Procy server can't connect through a sign-in yet. Using a tunnel on %s, open to %s only.\n",
+			t.Addr(), t.Address)
+		_, _ = fmt.Fprintln(o.Out, f.Line())
+	}
 	return f, nil
 }
 

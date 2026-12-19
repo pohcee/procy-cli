@@ -143,7 +143,9 @@ type ConnectDevice struct {
 	Org       string
 	Encrypted bool // it said ConnectVersion 1 and its key
 	Online    bool
-	Key       string // its fingerprint
+	Key       string           // its fingerprint
+	Tunnels   []map[string]any // its port tunnels, as the server lists them
+	TunnelQ   []url.Values     // the tunnel requests
 	key       session.Key
 }
 
@@ -198,7 +200,10 @@ type Connect struct {
 	Queries    []url.Values // of the websockets
 	Relayed    bytes.Buffer // what passed through the server, both ways
 	Tunnels    int          // tunnel requests (an old server's way)
+	// RefuseTunnel refuses tunnel requests with this message (400).
+	RefuseTunnel string
 	open       map[*websocket.Conn]struct{}
+	listeners  []net.Listener
 }
 
 // Connect adds procy connect to the server, with the device pacs-gateway (p1) in o1, updated and online.
@@ -207,6 +212,12 @@ func (s *Server) Connect(a *API) *Connect {
 	c.AddDevice("p1", "pacs-gateway", "o1", true)
 	s.Mux.HandleFunc("/api/v1/connect", c.preflight)
 	s.Mux.HandleFunc("/api/v1/ws/connect", c.socket)
+	s.Mux.HandleFunc("GET /api/v1/me/ip", func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"ip": host}})
+	})
+	s.Mux.HandleFunc("GET /api/v1/clients/{id}", c.client)
+	s.Mux.HandleFunc("PUT /api/v1/clients/{id}/tunnels", c.tunnel)
 	return c
 }
 
@@ -251,6 +262,9 @@ func (c *Connect) CloseAll() {
 	for ws := range c.open {
 		_ = ws.NetConn().Close()
 	}
+	for _, l := range c.listeners {
+		_ = l.Close()
+	}
 }
 
 func refuseJSON(w http.ResponseWriter, status int, code, title string) {
@@ -275,8 +289,7 @@ var messages = map[string]string{
 
 // who checks the token and finds the device, as the server does for both routes.
 func (c *Connect) who(w http.ResponseWriter, r *http.Request) (*ConnectDevice, bool) {
-	org := ""
-	c.api.Change(func() { org = c.api.Tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] })
+	org := c.orgOf(r)
 	if org == "" {
 		refuseJSON(w, 401, "unauthorized", messages["unauthorized"])
 		return nil, false
@@ -287,6 +300,107 @@ func (c *Connect) who(w http.ResponseWriter, r *http.Request) (*ConnectDevice, b
 		return nil, false
 	}
 	return d, true
+}
+
+// orgOf returns the organization of the request's token, or "".
+func (c *Connect) orgOf(r *http.Request) string {
+	org := ""
+	c.api.Change(func() { org = c.api.Tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] })
+	return org
+}
+
+// client is GET /clients/{id}, with the connection state and tunnels of the devices of connect.
+func (c *Connect) client(w http.ResponseWriter, r *http.Request) {
+	org := c.orgOf(r)
+	if org == "" {
+		refuseJSON(w, 401, "", "unauthorized")
+		return
+	}
+	id := r.PathValue("id")
+	c.mu.Lock()
+	d := c.Devices[id]
+	if d != nil && d.Org == org {
+		state := "connected"
+		if !d.Online {
+			state = "disconnected"
+		}
+		out := map[string]any{"id": d.ID, "name": d.Name, "connection_state": state, "tunnels": append([]map[string]any{}, d.Tunnels...)}
+		c.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": out})
+		return
+	}
+	c.mu.Unlock()
+	var found map[string]string
+	c.api.Change(func() {
+		for _, x := range c.api.Devices[org] {
+			if x["id"] == id {
+				found = x
+			}
+		}
+	})
+	if found == nil {
+		refuseJSON(w, 404, "", "client not found")
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": found})
+}
+
+// tunnel is PUT /clients/{id}/tunnels: a port of this computer that leads to the target.
+func (c *Connect) tunnel(w http.ResponseWriter, r *http.Request) {
+	org := c.orgOf(r)
+	if org == "" {
+		refuseJSON(w, 401, "", "unauthorized")
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Tunnels++
+	d := c.Devices[r.PathValue("id")]
+	if d == nil || d.Org != org {
+		refuseJSON(w, 404, "", "client not found")
+		return
+	}
+	q := r.URL.Query()
+	d.TunnelQ = append(d.TunnelQ, q)
+	if c.RefuseTunnel != "" {
+		refuseJSON(w, 400, "ERR_CODE_TUNNELS_DISABLED", c.RefuseTunnel)
+		return
+	}
+	remote := q.Get("remote")
+	target := remote
+	if !strings.Contains(remote, ":") {
+		target = net.JoinHostPort("127.0.0.1", remote)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		refuseJSON(w, 500, "", err.Error())
+		return
+	}
+	go func() {
+		for {
+			down, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = down.Close()
+					return
+				}
+				relay(down.(*net.TCPConn), up.(*net.TCPConn))
+			}()
+		}
+	}()
+	c.listeners = append(c.listeners, l)
+	host, port, _ := net.SplitHostPort(target)
+	t := map[string]any{"id": strconv.Itoa(len(d.Tunnels) + 1), "lport": strconv.Itoa(l.Addr().(*net.TCPAddr).Port),
+		"rport": port, "rhost": host, "acl": q.Get("acl"), "scheme": q.Get("scheme")}
+	if !strings.Contains(remote, ":") {
+		t["rhost"] = ""
+	}
+	d.Tunnels = append(d.Tunnels, t)
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": t})
 }
 
 func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {

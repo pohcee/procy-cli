@@ -341,3 +341,38 @@ func waitSockets(t *testing.T, c interface{ Counts() (int, int, int) }, n int) {
 	}
 	t.Fatal("no websocket")
 }
+
+// On a server too old to connect through a sign-in, forward uses a port tunnel open to this computer only.
+func TestForwardOldServer(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.Change(func() { c.Old = true })
+	t.Cleanup(c.CloseAll)
+	local := freePort(t)
+	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	lines := r.lines(t, 2)
+	require.Regexp(t, `^This Procy server can't connect through a sign-in yet\. Using a tunnel on 127\.0\.0\.1:\d+, open to 127\.0\.0\.1 only\.$`, lines[0])
+	require.Equal(t, "localhost:"+strconv.Itoa(local)+" → pacs-gateway 127.0.0.1:"+strconv.Itoa(port)+"        Ctrl+C to stop", lines[1])
+	talk(t, "127.0.0.1:"+strconv.Itoa(local), "through a tunnel")
+	d := c.Devices["p1"]
+	c.Change(func() { require.Len(t, d.TunnelQ, 1) })
+	require.Equal(t, "127.0.0.1", d.TunnelQ[0].Get("acl"))
+	r.stop()
+	r.wait(t)
+
+	// The same tunnel again.
+	r = start(t, "forward", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+	r.lines(t, 2)
+	c.Change(func() { require.Len(t, d.TunnelQ, 1) })
+
+	// Never with --end-to-end.
+	_, errs, status := procyIn(nil, "forward", "--end-to-end", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, 4, status, errs)
+	c.Change(func() { require.Len(t, d.TunnelQ, 1) })
+
+	// A refused tunnel request is shown.
+	c.Change(func() { c.RefuseTunnel = "Tunnels are off in this organization." })
+	_, errs, status = procyIn(nil, "forward", "--local", "0", "pacs-gateway", "8080")
+	require.Equal(t, 2, status, errs)
+	require.Contains(t, errs, "Tunnels are off in this organization.")
+}

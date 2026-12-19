@@ -31,6 +31,18 @@ const (
 // netDial makes a TCP connection; tests replace it.
 var netDial = (&net.Dialer{Timeout: dialTimeout, KeepAlive: keepAlive}).DialContext
 
+type ipv4Key struct{}
+
+// IPv4 makes the connections dialled with this context use IPv4 only (when not through a proxy).
+func IPv4(ctx context.Context) context.Context { return context.WithValue(ctx, ipv4Key{}, true) }
+
+func network(ctx context.Context) string {
+	if v, _ := ctx.Value(ipv4Key{}).(bool); v {
+		return "tcp4"
+	}
+	return "tcp"
+}
+
 // TLS returns the TLS settings for the Procy server: TLS 1.2 or later, the system's certificates, and those of the
 // PEM file PROCY_CA_FILE.
 func TLS() (*tls.Config, error) {
@@ -299,7 +311,7 @@ func dial(ctx context.Context, scheme, addr string) (net.Conn, error) {
 	}
 	var c net.Conn
 	if p == nil {
-		c, err = netDial(ctx, "tcp", addr)
+		c, err = netDial(ctx, network(ctx), addr)
 		if err != nil {
 			if s := system(); s.script != "" && !s.enabled {
 				err = fmt.Errorf("%w. Internet Options use a proxy script (PAC), which procy doesn't read: "+
@@ -411,15 +423,32 @@ func Transport() (*http.Transport, error) {
 	return shared(), nil
 }
 
-var shared = sync.OnceValue(func() *http.Transport {
+var shared = sync.OnceValue(func() *http.Transport { return newTransport(false) })
+
+func newTransport(ipv4 bool) *http.Transport {
+	ctxOf := func(ctx context.Context) context.Context {
+		if ipv4 {
+			return IPv4(ctx)
+		}
+		return ctx
+	}
 	return &http.Transport{
-		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return dial(ctx, "http", addr) },
+		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return dial(ctxOf(ctx), "http", addr) },
 		DialTLSContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-			return dial(ctx, "https", addr)
+			return dial(ctxOf(ctx), "https", addr)
 		},
 		MaxIdleConns: 10, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: time.Minute,
 	}
-})
+}
+
+// ClientIPv4 is Client with connections over IPv4 only (when not through a proxy): port tunnels listen on IPv4,
+// so the address that the server sees has to be one.
+func ClientIPv4() (*http.Client, error) {
+	if _, err := TLS(); err != nil {
+		return nil, err
+	}
+	return &http.Client{Transport: newTransport(true), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
+}
 
 // Client is an HTTP client with Transport that follows no redirect, which could lead secrets elsewhere.
 func Client() (*http.Client, error) {

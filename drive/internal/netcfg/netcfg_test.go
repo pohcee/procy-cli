@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -375,4 +376,18 @@ func TestPACIsNamed(t *testing.T) {
 	err := echo(t, "procy.example:443")
 	require.ErrorContains(t, err, "PAC")
 	require.ErrorContains(t, err, "HTTPS_PROXY")
+}
+
+func TestIPv4(t *testing.T) {
+	clean(t)
+	var got []string
+	old := netDial
+	netDial = func(_ context.Context, network, _ string) (net.Conn, error) {
+		got = append(got, network)
+		return nil, errors.New("no")
+	}
+	t.Cleanup(func() { netDial = old })
+	_, _ = dial(t.Context(), "http", "procy.example:80")
+	_, _ = dial(IPv4(t.Context()), "http", "procy.example:80")
+	require.Equal(t, []string{"tcp", "tcp4"}, got)
 }
