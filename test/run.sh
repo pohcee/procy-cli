@@ -580,7 +580,7 @@ echo "# remote desktop"
 rdp_bin() {
     local dir="${WORK}/rdp-$1" tool
     mkdir -p "$dir"
-    for tool in basename bash cat dirname env grep head jq mktemp readlink sed tail tr wc; do
+    for tool in basename bash cat dirname env grep head jq mkfifo mktemp readlink rm sed tail tr wc; do
         ln -sf "$(command -v "$tool")" "${dir}/${tool}"
     done
     ln -sf "${STUBS}/curl" "${dir}/curl"
@@ -624,6 +624,31 @@ run "${NEW[@]}" STUB_NO_TUNNELS=1 PATH="$(rdp_bin open Darwin)" "${ROOT}/procy-r
 RDP_FILE="${SSH_LOG#open }"
 assert_eq "macOS without a username" $'0:full address:s:new.example:20002\nprompt for credentials:i:1' "$RC:$(tr -d '\r' <"$RDP_FILE")"
 rm -f "$RDP_FILE" && rmdir "$(dirname "$RDP_FILE")"
+RDPC=("${NEW[@]}" STUB_GO_EXIT=0 STUB_CREDENTIALS="$CREDS")
+run "${RDPC[@]}" STUB_FORWARD_STAY=1 PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "procy-rdp through forward exits 0" 0 "$RC"
+assert_eq "FreeRDP connects to the random local port of the forward" 'xfreerdp /v:127.0.0.1:49152 /dynamic-resolution +clipboard /u:CORP\jo' "$SSH_LOG"
+assert_contains "the forward has a random local port and prints it" "$GO_LOG" "<forward><--local><0><--print-port><--scheme><rdp><--><c1><3389>"
+assert_contains "the forward is stopped after the program exits" "$GO_LOG" "stopped"
+assert_not_contains "no tunnel is opened" "$CURL_LOG" "/tunnels"
+assert_contains "what the forward says is shown" "$ERR" "Encrypted from this computer to dev1."
+run "${RDPC[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1 3390 192.168.1.50
+assert_contains "another host and port behind the client" "$GO_LOG" "<--><c1><192.168.1.50:3390>"
+run "${RDPC[@]}" PATH="$(rdp_bin open Darwin)" "${ROOT}/procy-rdp.sh" dev1
+RDP_FILE="${SSH_LOG#open }"
+assert_eq "the .rdp file of macOS has the local port" $'0:full address:s:127.0.0.1:49152\nusername:s:CORP\\jo\nprompt for credentials:i:1' "$RC:$(tr -d '\r' <"$RDP_FILE")"
+rm -f "$RDP_FILE" && rmdir "$(dirname "$RDP_FILE")"
+assert_contains "on macOS the forward stays until Ctrl+C" "$ERR" "Ctrl+C"
+for code in 1 2 4; do
+    run "${RDPC[@]}" STUB_GO_EXIT=$code PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+    assert_eq "procy-rdp: exit ${code} of the forward exits 1 and opens no program" "1:" "$RC:$SSH_LOG"
+    assert_not_contains "procy-rdp: exit ${code} of the forward opens no tunnel" "$CURL_LOG" "/tunnels"
+done
+run "${RDP[@]}" PROCY_END_TO_END=1 PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "procy-rdp: PROCY_END_TO_END=1 on an old server exits 1" "1:" "$RC:$SSH_LOG"
+assert_not_contains "procy-rdp: and opens no tunnel" "$CURL_LOG" "/tunnels"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_contains "procy-rdp on an old server says it uses a tunnel" "$ERR" "This Procy server can't connect through a sign-in yet; using a tunnel."
 run "${RDP[@]}" PATH="$(rdp_bin none)" "${ROOT}/procy-rdp.sh" dev1
 assert_eq "without a remote desktop program it fails" 1 "$RC"
 assert_contains "it says so" "$ERR" "No remote desktop program found"

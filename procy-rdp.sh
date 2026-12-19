@@ -24,7 +24,9 @@ usage() {
     local exit_code="${1:-1}"
     cat <<EOF
 Usage: $0 [-u USER] <client_name> [remote_port] [remote_host]
-  Open this computer's remote desktop program on a Procy client via tunnel.
+  Open this computer's remote desktop program on a Procy client, through a random port of this computer that
+  procy forward listens on while it runs (no port on the server). On a Procy server too old for that, through a
+  tunnel open to this computer's address only. PROCY_END_TO_END=1: only if encrypted to the device.
 
   remote_port defaults to 3389. With remote_host, connect through the client to another host reachable on its network.
 
@@ -106,6 +108,59 @@ open_rdp() {
     esac
 }
 
+# --- The forward ---
+#
+# The remote desktop program connects to 127.0.0.1:PORT, a random port of this computer where `procy-drive forward`
+# listens while it runs: no port is opened on the server. Only without the program for this computer, or on a server
+# too old for it, a tunnel for this computer's address is used, as before.
+
+FORWARD_PID=""
+FORWARD_DIR=""
+
+stop_forward() {
+    if [ -n "$FORWARD_PID" ]; then
+        kill "$FORWARD_PID" 2>/dev/null || true
+        wait "$FORWARD_PID" 2>/dev/null || true
+        FORWARD_PID=""
+    fi
+    [ -n "$FORWARD_DIR" ] && rm -rf "$FORWARD_DIR"
+    FORWARD_DIR=""
+}
+
+# start_forward TARGET: sets FORWARD_ADDRESS to 127.0.0.1:PORT, or to nothing when a tunnel is to be used.
+# TARGET is [HOST:]PORT behind the client. Fails when the connection is refused: then nothing else is tried.
+start_forward() {
+    local target="$1" program errors rc=0 why port=""
+    FORWARD_ADDRESS=""
+    errors="$(mktemp)"
+    program="$(procy_go_program 2>"$errors")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        why="$(sed -n 's/^❌ Error: //p' "$errors" | tail -n1)"
+        rm -f "$errors"
+    else
+        rm -f "$errors"
+        FORWARD_DIR="$(mktemp -d)"
+        mkfifo "${FORWARD_DIR}/port"
+        trap stop_forward EXIT
+        trap 'exit 130' INT TERM
+        "$program" forward --local 0 --print-port --scheme rdp -- "${PROCY_CLIENT_ID}" "$target" >"${FORWARD_DIR}/port" &
+        FORWARD_PID=$!
+        exec 4<"${FORWARD_DIR}/port"
+        IFS= read -r port <&4 || port=""
+        if [[ "$port" =~ ^[0-9]{1,5}$ ]]; then
+            FORWARD_ADDRESS="127.0.0.1:${port}"
+            return 0
+        fi
+        wait "$FORWARD_PID" || rc=$?
+        FORWARD_PID=""
+        # refused (2), not encrypted under --end-to-end (4), an error (1): the forward has said why
+        [ "$rc" -eq 3 ] || fail "Can't connect to the remote desktop of the client."
+        why="This Procy server can't connect through a sign-in yet."
+    fi
+    procy_end_to_end && fail "${why} PROCY_END_TO_END is set, so no tunnel is used."
+    printf '%s; using a tunnel.\n' "${why%.}" >&2
+}
+
 # --- Main Script ---
 main() {
     local user="" user_given=""
@@ -148,6 +203,24 @@ main() {
         user=$(saved_username)
     fi
     [[ "$user" == -* || "$user" =~ [[:cntrl:]] ]] && fail "The username '$(procy_printable "$user")' can't be used."
+
+    local target="$remote_port"
+    if [ -n "$remote_host" ]; then
+        target="${remote_host}:${remote_port}"
+        [[ "$remote_host" == *:* ]] && target="[${remote_host}]:${remote_port}"
+    fi
+    start_forward "$target"
+    if [ -n "$FORWARD_ADDRESS" ]; then
+        open_rdp "$program" "$user" "$FORWARD_ADDRESS"
+        if [ "$program" == open ]; then
+            # The app reads the file after `open` has returned, and its session needs the forward.
+            echo "rdp: the connection to \"${client_name}\" stays open until Ctrl+C." >&2
+            wait "$FORWARD_PID" || true
+            FORWARD_PID=""
+        fi
+        stop_forward
+        return 0
+    fi
 
     # With a host, procy-tunnel needs no SSH username.
     local connection address
