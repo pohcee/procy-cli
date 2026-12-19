@@ -1,0 +1,196 @@
+//go:build !windows
+
+package cli
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
+	"github.com/pohcee/procy-cli/drive/internal/winssh"
+)
+
+// fakeSelf stands in for this program's connect and forward (I-6). FAKE_CHECK is the status of connect --check;
+// forward prints FAKE_PORT and stays until it is killed, or exits with FAKE_FORWARD.
+const fakeSelf = `#!/bin/sh
+echo "$*" >>"$FAKE_DIR/self.log"
+case " $* " in
+*" --check "*)
+    [ "${FAKE_CHECK:-0}" = 0 ] || echo "Error: There is no such device, or you don't have access to it." >&2
+    exit "${FAKE_CHECK:-0}" ;;
+*" forward "*)
+    echo $$ >"$FAKE_DIR/forward.pid"
+    if [ -n "$FAKE_FORWARD" ]; then echo "Error: refused" >&2; exit "$FAKE_FORWARD"; fi
+    echo "${FAKE_PORT:-50123}"
+    exec sleep 30 ;;
+esac
+`
+
+// fakeProgram records its arguments, one to a line, in DIR/NAME.args.
+const fakeProgram = `#!/bin/sh
+for a in "$@"; do echo "$a"; done >"$FAKE_DIR/$(basename "$0").args"
+`
+
+type devices struct {
+	s   *fakeserver.Server
+	api *fakeserver.API
+	dir string
+}
+
+func setupDevices(t *testing.T, dirName string) *devices {
+	s, api := setup(t)
+	signIn(t, s)
+	s.Mux.HandleFunc("/api/v1/clients/{id}/ssh-username", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"username":"ubuntu","source":"credential"}}`))
+	})
+	dir := filepath.Join(t.TempDir(), dirName)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	t.Setenv("FAKE_DIR", dir)
+	t.Setenv("PROCY_END_TO_END", "")
+	write := func(name, text string) string {
+		p := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(p, []byte(text), 0o755)) //nolint:gosec // fake programs
+		return p
+	}
+	self := write("procy drive's", fakeSelf)
+	write("ssh", fakeProgram)
+	write("scp", fakeProgram)
+	oldSelf, oldSSH, oldExit, oldRDP := selfProgram, sshProgram, exit, rdpProgram
+	t.Cleanup(func() { selfProgram, sshProgram, exit, rdpProgram = oldSelf, oldSSH, oldExit, oldRDP })
+	selfProgram = func() (string, error) { return self, nil }
+	sshProgram = func(name string) (string, error) { return filepath.Join(dir, name), nil }
+	exit = func(code int) { t.Errorf("exit %d", code) }
+	return &devices{s: s, api: api, dir: dir}
+}
+
+func (d *devices) read(t *testing.T, name string) string {
+	b, err := os.ReadFile(filepath.Join(d.dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	require.NoError(t, err)
+	return string(b)
+}
+
+func lines(s ...string) string { return strings.Join(s, "\n") + "\n" }
+
+func TestSSHThroughConnect(t *testing.T) {
+	d := setupDevices(t, "with space")
+	ok(t, "ssh", "nas", "uptime")
+	self := filepath.Join(d.dir, "procy drive's")
+	require.Equal(t, lines("-o", "ProxyCommand="+proxyCommand("linux", []string{self, "connect", "--stdio", "--scheme", "ssh", "--", "c1", "22"}),
+		"-o", "HostKeyAlias=procy-c1", "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=quiet",
+		"ubuntu@procy-c1", "uptime"), d.read(t, "ssh.args"))
+	require.Equal(t, "connect --check -- c1 22\n", d.read(t, "self.log"), "checked first; no forward")
+}
+
+func TestSSHDashName(t *testing.T) {
+	d := setupDevices(t, "x")
+	ok(t, "ssh", "--", "-rf")
+	require.Contains(t, d.read(t, "ssh.args"), "ubuntu@procy-c2\n")
+	ok(t, "--org", "o1", "ssh", "--", "-rf", "ls", "-l")
+	require.Contains(t, d.read(t, "ssh.args"), "ubuntu@procy-c2\nls\n-l\n")
+	require.Contains(t, d.read(t, "self.log"), "--org o1 connect --check -- c2 22")
+}
+
+func TestSCPThroughConnect(t *testing.T) {
+	d := setupDevices(t, "x")
+	ok(t, "scp", "nas:/etc/hosts", "here")
+	args := d.read(t, "scp.args")
+	require.True(t, strings.HasPrefix(args, "-r\n-o\nProxyCommand="), args)
+	require.Contains(t, args, "--scheme' 'scp'")
+	require.True(t, strings.HasSuffix(args, "ubuntu@procy-c1:/etc/hosts\nhere\n"), args)
+	ok(t, "scp", "--", "here", "-rf:/tmp/")
+	require.True(t, strings.HasSuffix(d.read(t, "scp.args"), "here\nubuntu@procy-c2:/tmp/\n"))
+	fails(t, "one of SOURCE and DESTINATION", "scp", "a", "b")
+}
+
+func TestSSHRefusedIsNeverTriedAnotherWay(t *testing.T) {
+	for _, code := range []string{"1", "2", "4"} {
+		d := setupDevices(t, "x"+code)
+		t.Setenv("FAKE_CHECK", code)
+		fails(t, "There is no such device, or you don't have access to it", "ssh", "nas")
+		require.Empty(t, d.read(t, "ssh.args"), "ssh doesn't run")
+		require.NotContains(t, d.read(t, "self.log"), "forward", "no other way")
+	}
+}
+
+func TestSSHOldServer(t *testing.T) {
+	d := setupDevices(t, "x")
+	t.Setenv("FAKE_CHECK", "3")
+	out := ok(t, "ssh", "nas")
+	require.Contains(t, out, "This Procy server can't connect through a sign-in yet; using a tunnel.")
+	require.Contains(t, d.read(t, "self.log"), "forward --local 0 --print-port --scheme ssh -- c1 22")
+	args := d.read(t, "ssh.args")
+	require.True(t, strings.HasPrefix(args, "-p\n50123\n-o\nHostKeyAlias=procy-c1\n"), args)
+	require.True(t, strings.HasSuffix(args, "ubuntu@127.0.0.1\n"), args)
+	gone(t, d)
+
+	d = setupDevices(t, "y")
+	t.Setenv("FAKE_CHECK", "3")
+	t.Setenv("PROCY_END_TO_END", "1")
+	fails(t, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
+	require.NotContains(t, d.read(t, "self.log"), "forward")
+	require.Empty(t, d.read(t, "ssh.args"))
+}
+
+// gone checks that the forward has ended.
+func gone(t *testing.T, d *devices) {
+	t.Helper()
+	pid, err := strconv.Atoi(strings.TrimSpace(d.read(t, "forward.pid")))
+	require.NoError(t, err)
+	require.ErrorIs(t, syscall.Kill(pid, 0), syscall.ESRCH, "the forward was stopped")
+}
+
+func TestSSHMissing(t *testing.T) {
+	d := setupDevices(t, "x")
+	sshProgram = func(string) (string, error) { return "", winssh.ErrMissingWindows }
+	fails(t, "Settings → System → Optional features → OpenSSH Client", "ssh", "nas")
+	fails(t, "OpenSSH Client", "scp", "nas:/x", "y")
+	require.Empty(t, d.read(t, "self.log"), "nothing is asked of the server")
+
+	// rdp doesn't need it
+	var address string
+	rdpProgram = func(_ context.Context, a string) error { address = a; return nil }
+	ok(t, "rdp", "nas")
+	require.Equal(t, "127.0.0.1:50123", address)
+}
+
+func TestRDP(t *testing.T) {
+	d := setupDevices(t, "x")
+	d.api.Change(func() {
+		d.api.Credentials = []map[string]any{{"id": 3, "type": "rdp", "username": "jo", "domain": "CORP", "default": true}}
+	})
+	var address string
+	rdpProgram = func(_ context.Context, a string) error {
+		address = a
+		pid, err := strconv.Atoi(strings.TrimSpace(d.read(t, "forward.pid")))
+		require.NoError(t, err)
+		require.NoError(t, syscall.Kill(pid, 0), "the forward runs while Remote Desktop is open")
+		return nil
+	}
+	t.Setenv("FAKE_PORT", "50999")
+	out := ok(t, "rdp", "nas")
+	require.Equal(t, "127.0.0.1:50999", address, "Remote Desktop connects to the random port of the forward")
+	require.Contains(t, out, `Sign in as: CORP\jo`)
+	require.Equal(t, "forward --local 0 --print-port --scheme rdp -- c1 3389\n", d.read(t, "self.log"))
+	gone(t, d)
+
+	ok(t, "rdp", "-u", "admin", "--", "-rf", "3390", "192.168.1.50")
+	require.Contains(t, d.read(t, "self.log"), "forward --local 0 --print-port --scheme rdp -- c2 192.168.1.50:3390")
+
+	address = ""
+	t.Setenv("FAKE_FORWARD", "2")
+	fails(t, "can't connect to c1", "rdp", "nas")
+	require.Empty(t, address, "a refused forward opens no Remote Desktop")
+	fails(t, "isn't a port", "rdp", "nas", "x")
+}

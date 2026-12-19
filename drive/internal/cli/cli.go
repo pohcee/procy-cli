@@ -238,6 +238,11 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return errUsage
 	}
 	command, rest := rest[0], rest[1:]
+	if do, ok := a.deviceCommands()[command]; ok { // clients, ssh, scp and rdp: ssh.go
+		return do(ctx, rest)
+	} else if do, ok := a.deviceCommands()[strings.Join(rest, " ")]; ok && command == "help" {
+		return do(ctx, []string{"--help"})
+	}
 	switch command {
 	case drive.Command:
 		return a.background(ctx, rest)
