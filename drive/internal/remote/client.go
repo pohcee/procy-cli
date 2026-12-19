@@ -8,11 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/pohcee/procy-cli/drive/internal/netcfg"
 )
 
 // Phase is what a Client is doing.
@@ -97,10 +100,7 @@ func New(o Options) *Client {
 	}
 	c.d = &dialer{
 		url: o.URL, header: o.Header, target: o.Target, check: o.Check, t: c.t, stats: &c.stats,
-		client: &websocket.Dialer{
-			Proxy: http.ProxyFromEnvironment, TLSClientConfig: o.TLS, HandshakeTimeout: c.t.dial,
-			ReadBufferSize: 64 << 10, WriteBufferSize: 64 << 10,
-		},
+		client: wsDialer(o.TLS, c.t.dial),
 	}
 	return c
 }
@@ -527,4 +527,21 @@ func (c *Client) Put(ctx context.Context, path string, size, mtime int64, expect
 		return nil, fmt.Errorf("%w: %w", ErrUnknown, err)
 	}
 	return e, err
+}
+
+// wsDialer goes through the proxy of this computer, trusting the certificates of netcfg, or tls if it isn't nil.
+func wsDialer(tls *tls.Config, timeout time.Duration) *websocket.Dialer {
+	if tls != nil {
+		return &websocket.Dialer{
+			Proxy: http.ProxyFromEnvironment, TLSClientConfig: tls, HandshakeTimeout: timeout,
+			ReadBufferSize: 64 << 10, WriteBufferSize: 64 << 10,
+		}
+	}
+	d, err := netcfg.Dialer()
+	if err != nil {
+		fail := func(context.Context, string, string) (net.Conn, error) { return nil, err }
+		d = &websocket.Dialer{NetDialContext: fail, NetDialTLSContext: fail}
+	}
+	d.HandshakeTimeout = timeout
+	return d
 }
