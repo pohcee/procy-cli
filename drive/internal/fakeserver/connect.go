@@ -1,0 +1,739 @@
+package fakeserver
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/pohcee/procy-server/share/session"
+)
+
+// SessionBuilt tells whether the session module has its TLS yet. Until it has, tests use FakeDial and FakeAccept,
+// which check the same things without TLS, so that the bytes are readable on the server.
+func SessionBuilt() bool {
+	_, err := session.ParseFingerprint("SHA256:" + strings.Repeat("A", 43))
+	return err == nil || err.Error() != "not built yet"
+}
+
+// FakeKey is a person's or device's key for FakeDial and FakeAccept: a file of random bytes, made if it isn't there.
+func FakeKey(path string) (session.Key, string, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // G304: a test
+	if errors.Is(err, os.ErrNotExist) {
+		if err = os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return session.Key{}, "", err
+		}
+		b = make([]byte, 32)
+		_, _ = rand.Read(b)
+		err = os.WriteFile(path, b, 0o600)
+	}
+	if err != nil {
+		return session.Key{}, "", err
+	}
+	sum := sha256.Sum256(b)
+	return session.Key{}, "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:]), nil
+}
+
+// fakeHello is what FakeDial sends: the hello, and the keys that TLS would prove.
+type fakeHello struct {
+	Key    string `json:"key"`  // the person's
+	Peer   string `json:"peer"` // the device's, as the person was told
+	Target string `json:"target"`
+}
+
+func writeMessage(w io.Writer, v any) error {
+	b, _ := json.Marshal(v)
+	out := binary.BigEndian.AppendUint16(nil, uint16(len(b))) //nolint:gosec // G115: small
+	_, err := w.Write(append(out, b...))
+	return err
+}
+
+func readMessage(r io.Reader, v any) error {
+	var n [2]byte
+	if _, err := io.ReadFull(r, n[:]); err != nil {
+		return err
+	}
+	size := binary.BigEndian.Uint16(n[:])
+	if size > session.MaxMessage {
+		return errors.New("message too long")
+	}
+	b := make([]byte, size)
+	if _, err := io.ReadFull(r, b); err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
+
+type fakeConn struct{ io.ReadWriteCloser }
+
+func (c fakeConn) CloseWrite() error {
+	if w, ok := c.ReadWriteCloser.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return c.Close()
+}
+
+// FakeDial is session.Dial without TLS, for tests.
+func FakeDial(_ context.Context, raw io.ReadWriteCloser, o session.DialOptions, key string) (session.Conn, error) {
+	if err := writeMessage(raw, fakeHello{Key: key, Peer: o.PeerKey, Target: o.Hello.Target}); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	var a session.Answer
+	if err := readMessage(raw, &a); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	if !a.OK {
+		_ = raw.Close()
+		return nil, &session.Refused{Code: a.Code, Message: a.Message}
+	}
+	return fakeConn{raw}, nil
+}
+
+// fakeAccept is session.Accept without TLS.
+func fakeAccept(ctx context.Context, raw io.ReadWriteCloser, own string, o session.AcceptOptions) (session.Conn, net.Conn, error) {
+	var h fakeHello
+	if err := readMessage(raw, &h); err != nil {
+		return nil, nil, err
+	}
+	refuse := func(r *session.Refused) (session.Conn, net.Conn, error) {
+		_ = writeMessage(raw, session.Answer{Code: r.Code, Message: r.Message})
+		_ = raw.Close()
+		return nil, nil, r
+	}
+	if h.Peer != own {
+		return refuse(&session.Refused{Code: session.CodeWrongKey})
+	}
+	if r := o.Check(h.Key, session.Hello{Target: h.Target}); r != nil {
+		return refuse(r)
+	}
+	up, err := o.Dial(ctx, h.Target)
+	if err != nil {
+		return refuse(&session.Refused{Code: session.CodeUnreachable, Message: err.Error()})
+	}
+	if err := writeMessage(raw, session.Answer{OK: true}); err != nil {
+		_ = up.Close()
+		return nil, nil, err
+	}
+	return fakeConn{raw}, up, nil
+}
+
+// ConnectDevice is a device for procy connect.
+type ConnectDevice struct {
+	ID, Name  string
+	Org       string
+	Encrypted bool // it said ConnectVersion 1 and its key
+	Online    bool
+	Key       string           // its fingerprint
+	Tunnels   []map[string]any // its port tunnels, as the server lists them
+	TunnelQ   []url.Values     // the tunnel requests
+	key       session.Key
+}
+
+// NewTLS starts a server with TLS, at https://127.0.0.1:PORT; CAFile has its certificate.
+func NewTLS(t testing.TB) *Server {
+	s := New(t)
+	s.Server.Close()
+	s.Server = httptest.NewTLSServer(s.Mux)
+	return s
+}
+
+// CAFile writes the certificate of a server with TLS to a file, for PROCY_CA_FILE.
+func (s *Server) CAFile(t testing.TB) string {
+	path := filepath.Join(t.TempDir(), "ca.pem")
+	b := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: s.Certificate().Raw})
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Connect is the part of the server for procy connect and forward.
+type Connect struct {
+	s   *Server
+	api *API
+
+	mu sync.Mutex
+	// Old has no route: 404 without Procy-Connect, as a server before connections.
+	Old bool
+	// Foreign answers every request with this status and without Procy-Connect, as a proxy or a portal.
+	Foreign int
+	// Refuse refuses the preflight with this code (403).
+	Refuse string
+	// RefuseSocket refuses the websocket before the upgrade (HTTPStatus, or 403) or in the answer.
+	RefuseSocket string
+	RefuseBefore bool
+	HTTPStatus   int
+	// ServerMode answers mode server even for a device that is encrypted (a server that lies, or an old node).
+	ServerMode bool
+	// LieKey names this device key in the answer instead of the device's.
+	LieKey string
+	// NamedKey names this device key in the preflight and the answer, as a server that lies about it throughout.
+	NamedKey string
+	// LieTarget names this target to the device instead of the person's.
+	LieTarget string
+	// End sends an end frame with this code once a connection is open.
+	End string
+
+	Devices    map[string]*ConnectDevice // by id
+	Preflights int
+	Sockets    int
+	Queries    []url.Values // of the websockets
+	Relayed    bytes.Buffer // what passed through the server, both ways
+	Tunnels    int          // tunnel requests (an old server's way)
+	// RefuseTunnel refuses tunnel requests with this message (400).
+	RefuseTunnel string
+	open         map[*websocket.Conn]struct{}
+	listeners    []net.Listener
+}
+
+// Connect adds procy connect to the server, with the device pacs-gateway (p1) in o1, updated and online.
+func (s *Server) Connect(a *API) *Connect {
+	c := &Connect{s: s, api: a, Devices: map[string]*ConnectDevice{}, open: map[*websocket.Conn]struct{}{}}
+	c.AddDevice("p1", "pacs-gateway", "o1", true)
+	s.Mux.HandleFunc("/api/v1/connect", c.preflight)
+	s.Mux.HandleFunc("/api/v1/ws/connect", c.socket)
+	s.Mux.HandleFunc("GET /api/v1/me/ip", func(w http.ResponseWriter, r *http.Request) {
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"ip": host}})
+	})
+	s.Mux.HandleFunc("GET /api/v1/clients/{id}", c.client)
+	s.Mux.HandleFunc("PUT /api/v1/clients/{id}/tunnels", c.tunnel)
+	return c
+}
+
+// Change lets a test change the server while it is used.
+func (c *Connect) Change(f func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	f()
+}
+
+// AddDevice adds a device, with a key of its own.
+func (c *Connect) AddDevice(id, name, org string, encrypted bool) *ConnectDevice {
+	d := &ConnectDevice{ID: id, Name: name, Org: org, Encrypted: encrypted, Online: true}
+	dir, err := os.MkdirTemp("", "device")
+	if err != nil {
+		panic(err)
+	}
+	path := filepath.Join(dir, "device.key")
+	if SessionBuilt() {
+		k, err := session.LoadOrCreateKey(path)
+		if err != nil {
+			panic(err)
+		}
+		d.key, d.Key = k, k.Fingerprint()
+	} else if _, d.Key, err = FakeKey(path); err != nil {
+		panic(err)
+	}
+	_ = os.RemoveAll(dir)
+	c.mu.Lock()
+	c.Devices[id] = d
+	c.mu.Unlock()
+	c.api.Change(func() {
+		c.api.Devices[org] = append(c.api.Devices[org], map[string]string{"id": id, "name": name})
+	})
+	return d
+}
+
+// CloseAll ends every websocket.
+func (c *Connect) CloseAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ws := range c.open {
+		_ = ws.NetConn().Close()
+	}
+	for _, l := range c.listeners {
+		_ = l.Close()
+	}
+}
+
+func refuseJSON(w http.ResponseWriter, status int, code, title string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []any{map[string]string{"code": code, "title": title}}})
+}
+
+var messages = map[string]string{
+	"no_access":          "There is no such device, or you don't have access to it.",
+	"forbidden":          "You may not open tunnels.",
+	"unauthorized":       "The sign-in isn't valid.",
+	"restricted_tunnels": "Rules limit your tunnels.",
+	"device_offline":     "The device is offline.",
+	"device_old":         "The device can't be reached encrypted to itself.",
+	"node_updating":      "The server is being updated.",
+	"not_allowed":        "The device doesn't allow this target.",
+	"unreachable":        "The device can't reach the target.",
+	"limit":              "Too many connections.",
+	"signed_out":         "You signed out.",
+}
+
+// who checks the token and finds the device, as the server does for both routes.
+func (c *Connect) who(w http.ResponseWriter, r *http.Request) (*ConnectDevice, bool) {
+	org := c.orgOf(r)
+	if org == "" {
+		refuseJSON(w, 401, "unauthorized", messages["unauthorized"])
+		return nil, false
+	}
+	d := c.Devices[r.URL.Query().Get("client_id")]
+	if d == nil || d.Org != org {
+		refuseJSON(w, 403, "no_access", messages["no_access"])
+		return nil, false
+	}
+	return d, true
+}
+
+// orgOf returns the organization of the request's token, or "".
+func (c *Connect) orgOf(r *http.Request) string {
+	org := ""
+	c.api.Change(func() { org = c.api.Tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")] })
+	return org
+}
+
+// client is GET /clients/{id}, with the connection state and tunnels of the devices of connect.
+func (c *Connect) client(w http.ResponseWriter, r *http.Request) {
+	org := c.orgOf(r)
+	if org == "" {
+		refuseJSON(w, 401, "", "unauthorized")
+		return
+	}
+	id := r.PathValue("id")
+	c.mu.Lock()
+	d := c.Devices[id]
+	if d != nil && d.Org == org {
+		state := "connected"
+		if !d.Online {
+			state = "disconnected"
+		}
+		out := map[string]any{"id": d.ID, "name": d.Name, "connection_state": state, "tunnels": append([]map[string]any{}, d.Tunnels...)}
+		c.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": out})
+		return
+	}
+	c.mu.Unlock()
+	var found map[string]string
+	c.api.Change(func() {
+		for _, x := range c.api.Devices[org] {
+			if x["id"] == id {
+				found = x
+			}
+		}
+	})
+	if found == nil {
+		refuseJSON(w, 404, "", "client not found")
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": found})
+}
+
+// tunnel is PUT /clients/{id}/tunnels: a port of this computer that leads to the target.
+func (c *Connect) tunnel(w http.ResponseWriter, r *http.Request) {
+	org := c.orgOf(r)
+	if org == "" {
+		refuseJSON(w, 401, "", "unauthorized")
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.Tunnels++
+	d := c.Devices[r.PathValue("id")]
+	if d == nil || d.Org != org {
+		refuseJSON(w, 404, "", "client not found")
+		return
+	}
+	q := r.URL.Query()
+	d.TunnelQ = append(d.TunnelQ, q)
+	if c.RefuseTunnel != "" {
+		refuseJSON(w, 400, "ERR_CODE_TUNNELS_DISABLED", c.RefuseTunnel)
+		return
+	}
+	remote := q.Get("remote")
+	target := remote
+	if !strings.Contains(remote, ":") {
+		target = net.JoinHostPort("127.0.0.1", remote)
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		refuseJSON(w, 500, "", err.Error())
+		return
+	}
+	go func() {
+		for {
+			down, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = down.Close()
+					return
+				}
+				relay(down.(*net.TCPConn), up.(*net.TCPConn))
+			}()
+		}
+	}()
+	c.listeners = append(c.listeners, l)
+	host, port, _ := net.SplitHostPort(target)
+	t := map[string]any{"id": strconv.Itoa(len(d.Tunnels) + 1), "lport": strconv.Itoa(l.Addr().(*net.TCPAddr).Port),
+		"rport": port, "rhost": host, "acl": q.Get("acl"), "scheme": q.Get("scheme")}
+	if !strings.Contains(remote, ":") {
+		t["rhost"] = ""
+	}
+	d.Tunnels = append(d.Tunnels, t)
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": t})
+}
+
+func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.Foreign != 0 {
+		w.WriteHeader(c.Foreign)
+		return
+	}
+	if c.Old {
+		http.NotFound(w, r)
+		return
+	}
+	c.Preflights++
+	w.Header().Set("Procy-Connect", "1")
+	d, ok := c.who(w, r)
+	if !ok {
+		return
+	}
+	if c.Refuse != "" {
+		refuseJSON(w, 403, c.Refuse, messages[c.Refuse])
+		return
+	}
+	key := ""
+	if d.Encrypted {
+		key = cmpStr(c.NamedKey, d.Key)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+		"version": 1, "client_id": d.ID, "client_name": d.Name, "user": "user", "encrypted": d.Encrypted,
+		"device_key": key, "online": d.Online,
+	}})
+}
+
+func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	if c.Foreign != 0 {
+		c.mu.Unlock()
+		w.WriteHeader(c.Foreign)
+		return
+	}
+	if c.Old {
+		c.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	c.Sockets++
+	q := r.URL.Query()
+	c.Queries = append(c.Queries, q)
+	w.Header().Set("Procy-Connect", "1")
+	d, ok := c.who(w, r)
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	if c.RefuseBefore {
+		c.mu.Unlock()
+		refuseJSON(w, cmpInt(c.HTTPStatus, 403), c.RefuseSocket, messages[c.RefuseSocket])
+		return
+	}
+	refuse, serverMode, lieKey, lieTarget, end := c.RefuseSocket, c.ServerMode, cmpStr(c.LieKey, c.NamedKey), c.LieTarget, c.End
+	c.mu.Unlock()
+
+	ws, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"Procy-Connect": {"1"}})
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	c.open[ws] = struct{}{}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.open, ws)
+		c.mu.Unlock()
+		_ = ws.Close()
+	}()
+	var writing sync.Mutex
+	send := func(kind int, b []byte) error {
+		writing.Lock()
+		defer writing.Unlock()
+		return ws.WriteMessage(kind, b)
+	}
+	sendJSON := func(v any) error {
+		b, _ := json.Marshal(v)
+		return send(websocket.TextMessage, b)
+	}
+	host := q.Get("host")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	target := net.JoinHostPort(host, q.Get("port"))
+	device := d.Encrypted && q.Get("key") != "" && !serverMode
+	e2e := q.Get("end_to_end") == "1"
+	if refuse == "" && e2e && !d.Encrypted {
+		refuse = "device_old"
+	}
+	if refuse != "" {
+		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": messages[refuse]})
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+		return
+	}
+
+	// The device: a pipe to its side of the session, or a plain connection to the target.
+	var toDevice io.WriteCloser
+	var fromDevice io.Reader
+	var closeDevice func()
+	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "client_id": d.ID, "client_name": d.Name,
+		"user": "user", "connection_id": "conn-" + strconv.Itoa(len(c.Queries))}
+	if device {
+		answer["mode"], answer["device_key"] = "device", cmpStr(lieKey, d.Key)
+		person, deviceEnd := pipePair()
+		toDevice, fromDevice, closeDevice = person, person, func() { _ = person.TCPConn.Close() }
+		channelTarget := cmpStr(lieTarget, target)
+		go func() {
+			o := session.AcceptOptions{
+				Key: d.key, ALPN: session.ALPNPerson,
+				Check: func(fp string, h session.Hello) *session.Refused {
+					if fp != q.Get("key") {
+						return &session.Refused{Code: session.CodeWrongKey}
+					}
+					if h.Target != channelTarget {
+						return &session.Refused{Code: session.CodeBadHello}
+					}
+					return nil
+				},
+				Dial: func(ctx context.Context, t string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", t)
+				},
+			}
+			var inner session.Conn
+			var up net.Conn
+			var err error
+			if SessionBuilt() {
+				inner, up, err = session.Accept(context.Background(), deviceEnd, o)
+			} else {
+				inner, up, err = fakeAccept(context.Background(), deviceEnd, d.Key, o)
+			}
+			if err != nil {
+				_ = deviceEnd.Close()
+				return
+			}
+			relay(inner, up.(session.Conn))
+			_ = deviceEnd.Close()
+		}()
+	} else {
+		answer["mode"] = "server"
+		switch {
+		case !d.Encrypted:
+			answer["reason"] = "device_old"
+		case q.Get("key") == "":
+			answer["reason"] = "no_person_key"
+		default:
+			answer["reason"] = "node_old"
+		}
+		up, err := net.DialTimeout("tcp", target, 10*time.Second)
+		if err != nil {
+			_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": "unreachable", "message": messages["unreachable"]})
+			return
+		}
+		tc := up.(*net.TCPConn)
+		toDevice, fromDevice, closeDevice = writeCloser{tc}, tc, func() { _ = tc.Close() }
+	}
+	defer closeDevice()
+	if sendJSON(answer) != nil {
+		return
+	}
+	if end != "" {
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			_ = sendJSON(map[string]any{"type": "end", "code": end, "message": messages[end]})
+			_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+			_ = ws.NetConn().Close()
+		}()
+	}
+	done := make(chan struct{})
+	go func() { // device → procy
+		defer close(done)
+		b := make([]byte, 32<<10)
+		for {
+			n, err := fromDevice.Read(b)
+			if n > 0 {
+				c.relayed(b[:n])
+				if send(websocket.BinaryMessage, b[:n]) != nil {
+					return
+				}
+			}
+			if err != nil {
+				_ = sendJSON(map[string]string{"type": "eof"})
+				return
+			}
+		}
+	}()
+	inDone := make(chan struct{})
+	go func() { // procy → device
+		defer close(inDone)
+		for {
+			kind, b, err := ws.ReadMessage()
+			if err != nil {
+				closeDevice()
+				return
+			}
+			if kind == websocket.BinaryMessage {
+				c.relayed(b)
+				if _, err := toDevice.Write(b); err != nil {
+					return
+				}
+				continue
+			}
+			var m struct{ Type string }
+			if json.Unmarshal(b, &m) == nil && m.Type == "eof" {
+				_ = toDevice.Close()
+			}
+		}
+	}()
+	<-done
+	select {
+	case <-inDone:
+	case <-time.After(5 * time.Second):
+	}
+	_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+}
+
+func (c *Connect) relayed(b []byte) {
+	c.mu.Lock()
+	c.Relayed.Write(b)
+	c.mu.Unlock()
+}
+
+// Seen returns what passed through the server.
+func (c *Connect) Seen() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return bytes.Clone(c.Relayed.Bytes())
+}
+
+// Counts returns the preflights, websockets and tunnel requests so far.
+func (c *Connect) Counts() (preflights, sockets, tunnels int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Preflights, c.Sockets, c.Tunnels
+}
+
+// LastQuery returns the query of the last websocket.
+func (c *Connect) LastQuery() url.Values {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.Queries) == 0 {
+		return nil
+	}
+	return c.Queries[len(c.Queries)-1]
+}
+
+type writeCloser struct{ c *net.TCPConn }
+
+func (w writeCloser) Write(b []byte) (int, error) { return w.c.Write(b) }
+func (w writeCloser) Close() error                { return w.c.CloseWrite() }
+
+// relay copies both ways, passing on the end of each direction.
+func relay(a, b session.Conn) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = io.Copy(b, a); _ = b.CloseWrite() }()
+	go func() { defer wg.Done(); _, _ = io.Copy(a, b); _ = a.CloseWrite() }()
+	wg.Wait()
+	_ = a.Close()
+	_ = b.Close()
+}
+
+// pipePair is a loopback TCP connection between the server's relay and the device (an unbuffered pipe could stall
+// TLS 1.3). The person's end's Close only ends its writing, as an eof frame does.
+func pipePair() (person *personEnd, device *net.TCPConn) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = l.Close() }()
+	got := make(chan net.Conn, 1)
+	go func() {
+		c, _ := l.Accept()
+		got <- c
+	}()
+	c, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		panic(err)
+	}
+	return &personEnd{c.(*net.TCPConn)}, (<-got).(*net.TCPConn)
+}
+
+type personEnd struct{ *net.TCPConn }
+
+// Close ends the writing toward the device; reading ends when the device ends.
+func (p *personEnd) Close() error { return p.CloseWrite() }
+
+// EchoServer listens on 127.0.0.1 and sends back what it gets, ending its writing when the reading ends. It
+// returns the port.
+func EchoServer(t testing.TB) int {
+	return TargetServer(t, func(c *net.TCPConn) {
+		_, _ = io.Copy(c, c)
+		_ = c.CloseWrite()
+	})
+}
+
+// TargetServer listens on 127.0.0.1 and runs serve for each connection. It returns the port.
+func TargetServer(t testing.TB, serve func(*net.TCPConn)) int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = c.Close() }()
+				serve(c.(*net.TCPConn))
+			}()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func cmpInt(a, b int) int {
+	if a != 0 {
+		return a
+	}
+	return b
+}
+
+func cmpStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}

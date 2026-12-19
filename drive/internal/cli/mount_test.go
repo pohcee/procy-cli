@@ -1,3 +1,5 @@
+//go:build (linux && (amd64 || arm64)) || windows
+
 package cli
 
 import (

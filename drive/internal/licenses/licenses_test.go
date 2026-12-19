@@ -39,7 +39,9 @@ func TestText(t *testing.T) {
 		root = filepath.Join(root, "..", "..", "share", "go") // as some distributions have it
 	}
 	modules["The Go standard library and runtime, https://go.dev"] = root
-	for _, target := range []string{"linux amd64", "linux arm64", "windows amd64", "windows arm64"} {
+	for _, target := range []string{
+		"linux amd64", "linux arm64", "linux arm", "linux 386", "darwin amd64", "darwin arm64", "windows amd64", "windows arm64",
+	} {
 		system, arch, _ := strings.Cut(target, " ")
 		out := run([]string{"CGO_ENABLED=0", "GOFLAGS=", "GOOS=" + system, "GOARCH=" + arch},
 			"list", "-deps", "-f", "{{with .Module}}{{if not .Main}}{{.Path}} {{.Version}}\t{{.Dir}}{{end}}{{end}}", "./cmd/procy-drive")

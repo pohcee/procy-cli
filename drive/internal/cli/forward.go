@@ -1,0 +1,93 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"strconv"
+
+	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
+	"github.com/pohcee/procy-cli/drive/internal/forward"
+)
+
+const usageForward = `Usage: NAME forward [options] [--] DEVICE [HOST:]PORT
+
+Makes a port of a device, or of a computer it reaches, a port of this computer, through the Procy server and signed
+in as you. Each connection to localhost:PORT here is one to the device; nothing listens on the network.
+
+  NAME forward pacs-gateway 11112              localhost:11112 to port 11112 of the device
+  NAME forward --local 8443 web-01 10.0.0.5:443
+
+DEVICE is a name or an id in Procy; HOST is 127.0.0.1 unless you give one.
+
+Options:
+  --local PORT    The port on this computer; else the same as the device's. 0: one that is free.
+  --end-to-end    Only connect if it is encrypted from this computer to the device (also PROCY_END_TO_END=1).
+  --print-port    Write the port alone on the first line of standard output, and the rest on standard error.
+  --scheme S      What the connections are for, as Tunnel Activity shows them: ssh, rdp, scp, rsync, sshfs or forward.
+
+Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
+`
+
+func (a *app) forward(ctx context.Context, p *params) error {
+	o := forward.Options{Local: -1}
+	printPort := false
+	err := p.parse(false, func(name string) (ok bool, err error) {
+		switch name {
+		case "-h", "--help":
+			return true, errHelp
+		case "--end-to-end":
+			o.EndToEnd = true
+		case "--print-port":
+			printPort = true
+		case "--scheme":
+			o.Scheme, err = p.value(name)
+		case "--local":
+			var v string
+			if v, err = p.value(name); err == nil {
+				if o.Local, err = strconv.Atoi(v); err != nil || o.Local < 0 || o.Local > 65535 {
+					err = errors.New("--local has to be a port from 0 to 65535")
+				}
+			}
+		default:
+			return a.global(p, name)
+		}
+		return true, err
+	})
+	if err != nil {
+		return err
+	}
+	if err := connectArgs(p.words, &o.Options); err != nil {
+		if errors.Is(err, errUsage) {
+			_ = a.help("forward")
+		}
+		return err
+	}
+	if o.Local < 0 {
+		o.Local = o.Port
+	}
+	o.Out, o.Notes = a.out, a.err
+	if printPort {
+		o.Out = a.err
+	}
+	au, err := auth.Resolve(ctx, a.choice)
+	if err != nil {
+		return err
+	}
+	f, err := forward.Listen(ctx, au, o)
+	if err != nil {
+		return err
+	}
+	if printPort {
+		a.say("%d", f.Port)
+	}
+	err = f.Serve(ctx)
+	if err == nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var e *connect.Error
+	if errors.As(err, &e) {
+		return e // its message is said already
+	}
+	return err
+}

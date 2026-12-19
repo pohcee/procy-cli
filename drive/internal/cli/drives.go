@@ -1,3 +1,5 @@
+//go:build (linux && (amd64 || arm64)) || windows
+
 package cli
 
 import (
@@ -15,9 +17,33 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/autostart"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
 	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
+
+// drivesBuilt: this program has drives.
+const drivesBuilt = true
+
+func (a *app) driveCommands() map[string]func(context.Context, *params) error {
+	return map[string]func(context.Context, *params) error{"mount": a.mount, "unmount": a.unmount, "umount": a.unmount, "mounts": a.mounts}
+}
+
+// hiddenCommand is one that the program starts itself.
+func hiddenCommand(name string) bool { return name == drive.Command || name == "__start" }
+
+func (a *app) hidden(ctx context.Context, command string, rest []string) error {
+	if command == drive.Command {
+		return a.background(ctx, rest)
+	}
+	if len(rest) != 1 {
+		return errUsage
+	}
+	return drive.Start(rest[0], "", false)
+}
+
+// deleteDriveReads deletes what drives only kept to read again.
+func deleteDriveReads() { drive.DeleteRead() }
 
 type mountOptions struct {
 	source, where     string
@@ -217,7 +243,7 @@ func (a *app) spec(ctx context.Context, o *mountOptions, src *address.Source) (*
 	if err := s.CheckDrives(ctx); err != nil {
 		return nil, err
 	}
-	device, err := findDevice(ctx, au, s, src.Device)
+	device, err := connect.FindDevice(ctx, au, s, src.Device)
 	if err != nil {
 		return nil, err
 	}
@@ -235,54 +261,6 @@ func (a *app) spec(ctx context.Context, o *mountOptions, src *address.Source) (*
 		}
 	}
 	return spec, nil
-}
-
-// signedIn asks who we are, with a new token for the organization if the old one was revoked.
-func (a *app) signedIn(ctx context.Context, au *auth.Auth) (s *api.Server, user string, err error) {
-	var me struct {
-		Username string `json:"username"`
-	}
-	for {
-		if s, err = au.Server(ctx); err != nil {
-			return nil, "", err
-		}
-		err = s.Get(ctx, "/me", &me)
-		if api.Status(err) != 401 {
-			return s, me.Username, err
-		}
-		if !au.Refused() {
-			return nil, "", au.Why()
-		}
-	}
-}
-
-func findDevice(ctx context.Context, au *auth.Auth, s *api.Server, name string) (*api.Device, error) {
-	found, err := s.Devices(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	switch len(found) {
-	case 1:
-		return &found[0], nil
-	case 0:
-	default:
-		ids := []string{}
-		for _, d := range found {
-			ids = append(ids, d.ID)
-		}
-		return nil, fmt.Errorf("several devices are named %q. Use the id of one: %s", name, strings.Join(ids, ", "))
-	}
-	others, names := au.OtherOrgs(ctx)
-	for i, other := range others {
-		s, err := other.Server(ctx)
-		if err != nil {
-			continue
-		}
-		if found, err := s.Devices(ctx, name); err == nil && len(found) > 0 {
-			return nil, fmt.Errorf("%q is in your organization %q: add --org %q", name, names[i], names[i])
-		}
-	}
-	return nil, fmt.Errorf("there is no device %q", name)
 }
 
 // savedSignIn returns the id of the saved sign-in of an account, or 0: then the person is asked for the password.
@@ -584,4 +562,27 @@ func quote(s string) string {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// background is the program of one drive.
+func (a *app) background(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errUsage
+	}
+	o := drive.RunOptions{App: "procy-drive/" + Version, Attended: len(args) > 1 && args[1] == "attended"}
+	if st, err := os.Stdin.Stat(); err == nil && st.Mode()&os.ModeNamedPipe != 0 {
+		o.Secret = drive.ReadSecret(os.Stdin)
+	}
+	log, err := drive.OpenLog(args[0])
+	if err != nil {
+		return err
+	}
+	defer func() { _ = log.Close() }()
+	o.Log = log
+	o.Quick = os.Getenv("PROCY_TEST_QUICK") != ""
+	err = drive.Run(ctx, args[0], o)
+	if errors.Is(err, drive.ErrMounted) && !o.Attended {
+		return nil // else systemd would try until the person unmounts it, and mount it again then
+	}
+	return err
 }
