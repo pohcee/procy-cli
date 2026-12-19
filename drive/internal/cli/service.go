@@ -186,6 +186,10 @@ func (a *app) service(ctx context.Context, p *params) error {
 		return a.serviceLogs(ctx, s, paths, o)
 	case "install":
 		return a.serviceInstall(ctx, s, paths, o)
+	case "update":
+		return a.serviceUpdate(ctx, s, paths, o)
+	case "uninstall":
+		return a.serviceUninstall(ctx, s, paths, o)
 	}
 	return a.serviceUsage()
 }
