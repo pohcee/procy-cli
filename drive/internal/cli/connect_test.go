@@ -407,3 +407,18 @@ func TestConnectThroughProxy(t *testing.T) {
 	require.Equal(t, 1, status, errs)
 	require.Contains(t, errs, "PROCY_CA_FILE")
 }
+
+// As the ProxyCommand of procy ssh has it: options, then --, then the client id.
+func TestConnectByID(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.AddDevice("p9", "lab", "o2", true)
+	out, errs, status := procyIn(strings.NewReader("id"), "--org", "second", "connect", "--stdio", "--scheme", "scp", "--", "p9", strconv.Itoa(port))
+	require.Equal(t, 0, status, errs)
+	require.Equal(t, "id", out)
+	require.Equal(t, "scp", c.LastQuery().Get("scheme"))
+	out, errs, status = procyIn(nil, "connect", "--check", "--", "nope", "22")
+	require.Equal(t, 2, status)
+	require.Empty(t, out)
+	require.True(t, strings.HasPrefix(errs, "Error: "), errs)
+}
