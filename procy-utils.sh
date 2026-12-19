@@ -1021,3 +1021,83 @@ procy_go() {
     path="$(procy_go_program)" || exit 1
     exec "$path" "$@"
 }
+
+# --- Connections for SSH ---
+#
+# procy ssh, scp, rsync and sshfs reach the device through `procy-drive connect --stdio` as SSH's ProxyCommand: no port
+# is opened on the server. Only where that can't be (no program for this computer, or a server too old for it), they
+# use a tunnel for this computer's address, as before, and say so. A refused connection is never tried another way.
+
+# Whether connections must be encrypted to the device (PROCY_END_TO_END=1, the program's --end-to-end).
+procy_end_to_end() {
+    case "${PROCY_END_TO_END:-}" in
+        "" | 0 | false | no) return 1 ;;
+    esac
+    return 0
+}
+
+# A word quoted for the shell that runs a ProxyCommand ('...'), with % doubled, as ssh expands %h and the like.
+procy_proxy_quote() {
+    local s="'${1//\'/\'\\\'\'}'"
+    printf '%s' "${s//%/%%}"
+}
+
+# procy_proxy_command PROGRAM ORG SCHEME CLIENT_ID: the ProxyCommand for SSH to port 22 of a device. ORG is passed as
+# --org when not empty (a device found in another organization of the session).
+procy_proxy_command() {
+    local program="$1" org="$2" scheme="$3" id="$4" command
+    command="$(procy_proxy_quote "$program")"
+    [ -n "$org" ] && command+=" --org $(procy_proxy_quote "$org")"
+    command+=" connect --stdio --scheme ${scheme} -- $(procy_proxy_quote "$id") 22"
+    printf '%s' "$command"
+}
+
+# procy_ssh_via DEVICE SCHEME: how SSH reaches a device (SCHEME: ssh, scp, rsync or sshfs, for the activity). Prints
+# lines: "connect", the organization (or nothing), the SSH username, the host name for SSH, and the ProxyCommand;
+# or "tunnel" and the organization, when the caller is to use procy-tunnel as before. Fails with the reason when the
+# device can't be reached; run it in $(...).
+procy_ssh_via() {
+    local name="$1" scheme="$2" org="" program rc=0 why errors
+    procy_require_env
+    procy_resolve_client "$name"
+    # The device may be in another organization of the session: the program, and procy-tunnel, must look there too.
+    if [ "${PROCY_AUTH_SOURCE}" == session ] && [ -n "${PROCY_AUTH_ORG}" ] && [ "${PROCY_AUTH_ORG_EXPLICIT}" -eq 0 ] &&
+        [ "${PROCY_AUTH_ORG}" != "$(procy_session_get '.default_organization // .organization')" ]; then
+        org="${PROCY_AUTH_ORG}"
+    fi
+    errors="$(mktemp)"
+    # shellcheck disable=SC2064 # the file of now
+    trap "rm -f '${errors//\'/\'\\\'\'}'" EXIT
+
+    program="$(procy_go_program 2>"$errors")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        why="$(sed -n 's/^❌ Error: //p' "$errors" | tail -n1)"
+        [ -n "$why" ] || why="$(tail -n1 "$errors")"
+    elif [[ "$program" =~ [[:cntrl:]] ]]; then
+        fail "The path of procy-drive has a control character: $(procy_printable "$program")."
+    else
+        # the program's own messages (such as that it was downloaded) are passed on
+        grep -v '^$' "$errors" >&2 || true
+        "$program" ${org:+--org "$org"} connect --check -- "${PROCY_CLIENT_ID}" 22 >/dev/null 2>"$errors" || rc=$?
+        case "$rc" in
+            0)
+                local user
+                user="$(procy_get_client_ssh_username "${PROCY_CLIENT_ID}" "$name")" || exit 1
+                printf 'connect\n%s\n%s\n%s\n%s\n' "$org" "$user" "procy-${PROCY_CLIENT_ID//[^A-Za-z0-9._-]/-}" \
+                    "$(procy_proxy_command "$program" "$org" "$scheme" "${PROCY_CLIENT_ID}")"
+                return 0
+                ;;
+            3) why="This Procy server can't connect through a sign-in yet." ;;
+            *)
+                # refused (2), not encrypted under --end-to-end (4), or an error (1): never another way
+                why="$(sed -n 's/^\(❌ \)\{0,1\}Error: //p' "$errors" | tail -n1)"
+                grep -v -e '^$' -e 'Error: ' "$errors" >&2 || true
+                [ -n "$why" ] || why="Can't connect to ${name} (procy-drive exit ${rc})."
+                fail "$why"
+                ;;
+        esac
+    fi
+    procy_end_to_end && fail "${why} PROCY_END_TO_END is set, so no tunnel is used."
+    printf '%s; using a tunnel.\n' "${why%.}" >&2
+    printf 'tunnel\n%s\n' "$org"
+}

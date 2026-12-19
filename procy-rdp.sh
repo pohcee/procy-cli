@@ -118,6 +118,7 @@ main() {
                 shift 2
                 ;;
             --user=*) user="${1#--user=}" user_given=1; shift ;;
+            --) shift; break ;;
             -*) fail "Unknown option: $1" ;;
             *) break ;;
         esac

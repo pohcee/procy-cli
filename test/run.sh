@@ -326,7 +326,8 @@ assert_contains "procy-ssh connects to the tunnel_host" "$SSH_LOG" "ssh://admin@
 assert_contains "procy-ssh prints its connect line on stderr" "$ERR" "ssh: connecting to dev1 via ssh://admin@node2.example:20001"
 run "${OLD[@]}" "${ROOT}/rport-ssh.sh" dev1 uptime
 assert_contains "rport-ssh works with RPORT_* only" "$SSH_LOG" "ssh://admin@old.example:20001 uptime"
-assert_eq "rport-ssh stderr is just the connect line" "ssh: connecting to dev1 via ssh://admin@old.example:20001" "$ERR"
+assert_eq "rport-ssh stderr is the tunnel notice and the connect line" \
+    $'This Procy server can\'t connect through a sign-in yet; using a tunnel.\nssh: connecting to dev1 via ssh://admin@old.example:20001' "$ERR"
 run "${NEW[@]}" STUB_CLIENT_STATE=disconnected "${ROOT}/procy-ssh.sh" dev1 uptime
 assert_eq "procy-ssh fails when the tunnel fails" 1 "$RC"
 assert_contains "procy-ssh failure keeps its message" "$OUT" "Error: Failed to establish tunnel for client 'dev1'"
@@ -358,6 +359,100 @@ mkdir -p "${WORK}/mnt"
 run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "${ROOT}/procy-sshfs.sh" dev1:/home "${WORK}/mnt"
 assert_contains "procy-sshfs mounts via the tunnel_host" "$SSH_LOG" "sshfs -p 20001"
 assert_contains "procy-sshfs remote spec" "$SSH_LOG" "admin@node2.example:/home ${WORK}/mnt"
+
+echo "# ssh, scp, rsync and sshfs through procy connect"
+PC="ProxyCommand='${STUBS}/procy-drive' connect --stdio --scheme"
+HK="-o HostKeyAlias=procy-c1 -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o LogLevel=quiet"
+CONNECT=("${NEW[@]}" STUB_GO_EXIT=0 STUB_SSH_USERNAME=ubuntu)
+run "${CONNECT[@]}" "${ROOT}/procy-ssh.sh" dev1 uptime
+assert_eq "procy-ssh exits 0 through connect" 0 "$RC"
+assert_eq "procy-ssh runs ssh with connect as its ProxyCommand" "ssh -o ${PC} ssh -- 'c1' 22 ${HK} ubuntu@procy-c1 uptime" "$SSH_LOG"
+assert_contains "it checks first that the device can be reached" "$GO_LOG" "<connect><--check><--><c1><22>"
+assert_not_contains "it opens no tunnel" "$CURL_LOG" "/tunnels"
+assert_not_contains "nor asks for this computer's address" "$CURL_LOG" "/me/ip"
+assert_eq "and prints nothing of its own" "" "$ERR"
+run "${CONNECT[@]}" "${ROOT}/procy-scp.sh" dev1:/etc/hosts "${WORK}/x"
+assert_eq "procy-scp copies through connect" "0:scp -r -o ${PC} scp -- 'c1' 22 ${HK} ubuntu@procy-c1:/etc/hosts ${WORK}/x" "$RC:$SSH_LOG"
+assert_not_contains "procy-scp opens no tunnel" "$CURL_LOG" "/tunnels"
+run "${CONNECT[@]}" "${ROOT}/procy-rsync.sh" -d "${WORK}/x" dev1:/tmp/
+assert_eq "procy-rsync syncs through connect" \
+    "0:rsync -a --info=progress2 --delete -e ssh -o \"${PC} rsync -- 'c1' 22\" ${HK} ${WORK}/x ubuntu@procy-c1:/tmp/" "$RC:$SSH_LOG"
+assert_not_contains "procy-rsync opens no tunnel" "$CURL_LOG" "/tunnels"
+run "${CONNECT[@]}" "${ROOT}/procy-sshfs.sh" dev1:/home "${WORK}/mnt"
+assert_eq "procy-sshfs mounts through connect" \
+    "0:sshfs -o ${PC} sshfs -- 'c1' 22 ${HK} -o reconnect -o ServerAliveInterval=15 ubuntu@procy-c1:/home ${WORK}/mnt" "$RC:$SSH_LOG"
+assert_not_contains "procy-sshfs opens no tunnel" "$CURL_LOG" "/tunnels"
+run "${CONNECT[@]}" "${ROOT}/procy-ssh.sh" -v dev1 uptime
+assert_contains "procy-ssh -v prints the ProxyCommand" "$OUT" "[verbose] ProxyCommand: '${STUBS}/procy-drive' connect --stdio --scheme ssh -- 'c1' 22"
+
+for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "procy-rsync.sh ${WORK}/x dev1:/tmp/" "procy-sshfs.sh dev1:/home ${WORK}/mnt"; do
+    n="${c%%.sh*}"
+    # shellcheck disable=SC2086 # the command and its arguments
+    run "${NEW[@]}" STUB_GO_EXIT=2 "${ROOT}/"$c
+    assert_eq "${n}: a refused connection exits 1 and runs nothing" "1:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: a refused connection is never tried through a tunnel" "$CURL_LOG" "/tunnels"
+    assert_contains "${n}: the refusal is shown" "$OUT$ERR" "There is no such device, or you don't have access to it."
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=4 "${ROOT}/"$c
+    assert_eq "${n}: a connection that wouldn't be encrypted under --end-to-end exits 1" "1:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: and opens no tunnel" "$CURL_LOG" "/tunnels"
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=1 "${ROOT}/"$c
+    assert_eq "${n}: a network error exits 1" "1:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: and opens no tunnel" "$CURL_LOG" "/tunnels"
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=3 PROCY_END_TO_END=1 "${ROOT}/"$c
+    assert_eq "${n}: PROCY_END_TO_END=1 on an old server exits 1" "1:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: PROCY_END_TO_END=1 never uses a tunnel" "$CURL_LOG" "/tunnels"
+    assert_contains "${n}: and says why" "$OUT$ERR" "PROCY_END_TO_END is set, so no tunnel is used."
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=3 STUB_NO_TUNNELS=1 "${ROOT}/"$c
+    assert_eq "${n}: an old server uses a tunnel, as before" 0 "$RC"
+    assert_contains "${n}: the tunnel is for this computer's address" "$CURL_LOG" "acl=203.0.113.9"
+    assert_contains "${n}: it says so" "$ERR" "This Procy server can't connect through a sign-in yet; using a tunnel."
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" PROCY_DRIVE_PROGRAM="${WORK}/none" "${ROOT}/"$c
+    assert_eq "${n}: without the program it uses a tunnel" 0 "$RC"
+    assert_contains "${n}: and says why" "$ERR" "${WORK}/none is not a program; using a tunnel."
+done
+# -- ends the options, for a device whose name begins with "-" (the website shows procy ssh -- '-x').
+for c in "procy.sh ssh -- -x uptime" "procy.sh scp -- ${WORK}/x -x:/tmp/" "procy.sh rsync -d -- ${WORK}/x -x:/tmp/" \
+    "procy.sh sshfs -- -x:/home ${WORK}/mnt"; do
+    # shellcheck disable=SC2086 # the command and its arguments
+    run "${CONNECT[@]}" "${ROOT}/"$c
+    assert_contains "procy ${c#procy.sh } looks the device -x up" "$CURL_LOG" "filter%5Bname%5D=-x"
+    assert_not_contains "procy ${c#procy.sh } takes no option after --" "$ERR" "Usage"
+done
+for c in "procy.sh ssh -- dev1 uptime" "procy.sh scp -- ${WORK}/x dev1:/tmp/" "procy.sh rsync -- ${WORK}/x dev1:/tmp/" \
+    "procy.sh sshfs -- dev1:/home ${WORK}/mnt"; do
+    # shellcheck disable=SC2086 # the command and its arguments
+    run "${CONNECT[@]}" "${ROOT}/"$c
+    assert_eq "procy ${c#procy.sh } works" 0 "$RC"
+    assert_contains "procy ${c#procy.sh } connects" "$SSH_LOG" "ubuntu@procy-c1"
+done
+run "${NEW[@]}" PROCY_DRIVE_PROGRAM="${WORK}/none" PROCY_END_TO_END=1 "${ROOT}/procy-ssh.sh" dev1 uptime
+assert_eq "without the program and with PROCY_END_TO_END=1 nothing runs" "1:" "$RC:$SSH_LOG"
+assert_not_contains "and no tunnel is opened" "$CURL_LOG" "/tunnels"
+
+# The ProxyCommand runs the program with the device's id, through the shell, whatever the path of the program is.
+PCBIN="${WORK}/pcbin"
+mkdir -p "${PCBIN}" "${WORK}/my dir"
+cp "${STUBS}/procy-drive" "${WORK}/my dir/it's 100% procy"
+cat >"${PCBIN}/ssh" <<'EOF2'
+#!/bin/bash
+# runs the ProxyCommand as ssh does: %% is %, through sh -c
+while [ $# -gt 0 ]; do [[ "$1" == ProxyCommand=* ]] && pc="${1#ProxyCommand=}"; shift; done
+STUB_GO_EXIT=0 sh -c "${pc//%%/%}" </dev/null
+EOF2
+chmod +x "${PCBIN}/ssh"
+run "${CONNECT[@]}" PROCY_DRIVE_PROGRAM="${WORK}/my dir/it's 100% procy" PATH="${PCBIN}:${STUBS}:/usr/bin:/bin" "${ROOT}/procy-ssh.sh" dev1
+assert_eq "a program path with a space, a quote and a % works in the ProxyCommand" 0 "$RC"
+assert_contains "the ProxyCommand runs connect --stdio with the device's id" "$GO_LOG" "<connect><--stdio><--scheme><ssh><--><c1><22>"
+pq="$(bash -c 'source "$1"; procy_proxy_command "/opt/a b/procy" "o 2" ssh "c'"'"'1 %h"' _ "${ROOT}/procy-utils.sh")"
+assert_eq "ids and organizations are quoted for the shell and for ssh" \
+    "'/opt/a b/procy' --org 'o 2' connect --stdio --scheme ssh -- 'c'\\''1 %%h' 22" "$pq"
+run "${CONNECT[@]}" PROCY_DRIVE_PROGRAM="${WORK}/my dir/it's 100% procy" "${ROOT}/procy-rsync.sh" "${WORK}/x" dev1:/tmp/
+assert_contains "rsync gets the ProxyCommand in its own quotes" "$SSH_LOG" "-e ssh -o \"ProxyCommand='${WORK}/my dir/it'\\''s 100%% procy' connect"
 
 echo "# status / metadata"
 run "${NEW[@]}" "${ROOT}/procy-status.sh"
@@ -504,6 +599,10 @@ assert_not_contains "it never asks for a secret" "$CURL_LOG" "reveal"
 run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy.sh" rdp -u 'jo smith' dev1 3390
 assert_contains "procy rdp -u" "$SSH_LOG" "/u:jo smith"
 assert_contains "procy rdp with another port" "$CURL_LOG" "remote=127.0.0.1%3A3390"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy.sh" rdp -u jo -- -x
+assert_contains "procy rdp -- -x looks the device -x up" "$CURL_LOG" "filter%5Bname%5D=-x"
+run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy.sh" rdp -- dev1
+assert_eq "procy rdp -- dev1 works" 0 "$RC"
 run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1 3389 192.168.1.50
 assert_contains "another host behind the client" "$CURL_LOG" "remote=192.168.1.50%3A3389"
 assert_not_contains "the client's saved username isn't used for it" "$SSH_LOG" "/u:"
@@ -1090,7 +1189,12 @@ if command -v script >/dev/null 2>&1; then
     now="$(date +%s)"
     assert_eq "the cached search token keeps its short lifetime" yes "$([ "$exp" -le $((now + 600)) ] && [ "$exp" -gt $((now + 500)) ] && echo yes || echo no)"
     run_tty y "$P" ssh far2 uptime
-    assert_contains "procy ssh asks at a terminal (through procy-tunnel) and connects" "$SSH_LOG" "ssh://admin@srv.example:20001 uptime"
+    assert_contains "procy ssh asks at a terminal and connects" "$SSH_LOG" "ssh://admin@srv.example:20001 uptime"
+    assert_eq "it asks once" 1 "$(grep -c 'use the one in Beta' <<<"$OUT")"
+    : >"${WORK}/go.log"
+    run_tty y "${GO[@]}" STUB_GO_EXIT=0 STUB_SSH_USERNAME=ubuntu "$P" ssh far2 uptime
+    assert_contains "through connect, the program looks in that organization" "$(cat "${WORK}/go.log")" "<--org><o2><connect><--check><--><c1><22>"
+    assert_contains "and so does the ProxyCommand" "$SSH_LOG" "ProxyCommand='${STUBS}/procy-drive' --org 'o2' connect --stdio --scheme ssh -- 'c1' 22"
 else
     echo "skip interactive cross-organization tests (no script(1))"
 fi
