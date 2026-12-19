@@ -107,10 +107,14 @@ var errUsage = errors.New("")
 func Main(args []string, stdout, stderr io.Writer) int { return run(args, os.Stdin, stdout, stderr) }
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	prepareTerminal()
-	a := &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	return runContext(ctx, args, stdin, stdout, stderr)
+}
+
+func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	prepareTerminal()
+	a := &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
 	err := a.run(ctx, args)
 	switch {
 	case err == nil:
@@ -216,7 +220,7 @@ func usage() string {
 
 func (a *app) help(command string) error {
 	helps := map[string]string{
-		"": usage(), "login": usageLogin, "connect": usageConnect,
+		"": usage(), "login": usageLogin, "connect": usageConnect, "forward": usageForward,
 		"logout": "Usage: NAME logout\n\nEnds the session of this computer on the server, and deletes it here.\n",
 		"whoami": "Usage: NAME whoami\n\nShows the server, the user and the organization.\n",
 	}
@@ -283,7 +287,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 	}
 	commands := map[string]func(context.Context, *params) error{
 		"login": a.login, "logout": a.logout, "whoami": a.whoami,
-		"connect": a.connect,
+		"connect": a.connect, "forward": a.forward,
 	}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
