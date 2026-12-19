@@ -4,6 +4,8 @@
 // reads a person's session: as root it takes the server only from its command line or from procy.json.
 package devicesvc
 
+import "io/fs"
+
 // Exit codes of procy service.
 const (
 	ExitOK             = 0  // done; update --status: success
@@ -21,6 +23,9 @@ const (
 	Stopped = "stopped"
 	Missing = "missing"
 )
+
+// errNotExist is fs.ErrNotExist.
+var errNotExist = fs.ErrNotExist
 
 // DocsInstall is the page for systems without an installer.
 const DocsInstall = "https://procy.sh/docs/devices/install-and-run-a-client/"

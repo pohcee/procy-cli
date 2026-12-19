@@ -16,6 +16,8 @@ func (m systemd) Status(ctx context.Context) (string, error) {
 	return Stopped, nil
 }
 
-func (m systemd) Start(ctx context.Context) error   { return m.s.run(ctx, "systemctl", "start", "rport") }
-func (m systemd) Stop(ctx context.Context) error    { return m.s.run(ctx, "systemctl", "stop", "rport") }
-func (m systemd) Restart(ctx context.Context) error { return m.s.run(ctx, "systemctl", "restart", "rport") }
+func (m systemd) Start(ctx context.Context) error { return m.s.run(ctx, "systemctl", "start", "rport") }
+func (m systemd) Stop(ctx context.Context) error  { return m.s.run(ctx, "systemctl", "stop", "rport") }
+func (m systemd) Restart(ctx context.Context) error {
+	return m.s.run(ctx, "systemctl", "restart", "rport")
+}

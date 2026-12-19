@@ -19,7 +19,9 @@ type ProcyJSON struct {
 }
 
 // ReadProcyJSON is Host.ReadProcyJSON.
-func ReadProcyJSON(path string, asRoot bool) (ProcyJSON, error) { return Host.ReadProcyJSON(path, asRoot) }
+func ReadProcyJSON(path string, asRoot bool) (ProcyJSON, error) {
+	return Host.ReadProcyJSON(path, asRoot)
+}
 
 // ReadProcyJSON reads procy.json. asRoot: refuse a file that someone other than root (Windows: SYSTEM,
 // Administrators, TrustedInstaller) owns or can write, because root acts on what it says.

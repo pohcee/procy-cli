@@ -23,8 +23,12 @@ func (m launchd) Status(ctx context.Context) (string, error) {
 	return Stopped, nil
 }
 
-func (m launchd) Start(ctx context.Context) error { return m.s.run(ctx, "launchctl", "load", launchdPlist) }
-func (m launchd) Stop(ctx context.Context) error  { return m.s.run(ctx, "launchctl", "unload", launchdPlist) }
+func (m launchd) Start(ctx context.Context) error {
+	return m.s.run(ctx, "launchctl", "load", launchdPlist)
+}
+func (m launchd) Stop(ctx context.Context) error {
+	return m.s.run(ctx, "launchctl", "unload", launchdPlist)
+}
 
 func (m launchd) Restart(ctx context.Context) error {
 	if st, _ := m.Status(ctx); st == Running {
