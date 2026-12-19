@@ -334,16 +334,18 @@ func (a *app) serviceStatus(ctx context.Context, s devicesvc.System, paths devic
 	if version == "" {
 		version = "(version unknown)"
 	}
-	a.say("  Client        rport %s (%s)", version, paths.Client)
-	a.say("  Service       %s", info.Manager)
-	a.say("  Config        %s", paths.Config)
+	a.say("  %-21s%s", "Client", fmt.Sprintf("rport %s (%s)", version, paths.Client))
+	a.say("  %-21s%s", "Service", info.Manager)
+	a.say("  %-21s%s", "Config", paths.Config)
 	switch {
 	case paths.Stage == "":
 	case info.Update != nil:
-		a.say("  Last update   %s", info.Update)
+		a.say("  %-21s%s", "Last update", info.Update)
 	default:
-		a.say("  Last update   none recorded")
+		a.say("  %-21s%s", "Last update", "none recorded")
 	}
+	name, _ := hostname()
+	info.printSwitches(a, name)
 	return nil
 }
 
@@ -358,6 +360,12 @@ func (info *deviceInfo) serviceJSON() map[string]any {
 		j["last_update"] = info.UpdateRaw
 	} else {
 		j["last_update"] = nil
+	}
+	name, _ := hostname()
+	j["accept_connections"], j["be_managed"] = info.switchesJSON(name)
+	j["details"] = "full"
+	if info.Partial {
+		j["details"] = "partial"
 	}
 	return j
 }
