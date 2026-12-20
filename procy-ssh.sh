@@ -87,6 +87,8 @@ capture() {
     fi
     [ -n "$ROOT_CAUSE" ] && echo "$ROOT_CAUSE"
   fi
+  # 2: refused, by the server, the device or the organization's public ports; never to be tried another way
+  [ "$code" -eq 2 ] && exit 2
   exit 1
 }
 

@@ -19,6 +19,8 @@
 # lost+<one of these>: the server has created the tunnel, but the answer is that one.
 # STUB_VAULT_USER: the value of the ssh-user vault entry (default admin).
 # STUB_IP: the address the server sees the caller at, GET /me/ip (default 203.0.113.9).
+# STUB_TUNNEL_REFUSE: the tunnel request is refused as the organization's public ports or the device refuse it: off,
+# list_required, too_wide, unknown or device_refuses.
 FIXTURES="$(dirname "$(readlink -f "$0")")/../fixtures"
 LOG="${STUB_LOG_DIR}"
 printf '%s\n' "$*" >>"${LOG}/curl.argv"
@@ -114,7 +116,16 @@ case "${method} ${path}" in
         [ -n "${STUB_NO_TUNNELS:-}" ] && tunnels="[]"
         [ -e "${LOG}/tunnel.created" ] && tunnels="[{\"id\":\"t2\",\"lport\":\"20002\",\"rhost\":\"127.0.0.1\",\"rport\":\"22\",\"acl\":\"${STUB_IP-203.0.113.9}\"${th}}]"
         body="{\"data\":{\"id\":\"c1\",\"name\":\"dev1\",\"connection_state\":\"${STUB_CLIENT_STATE:-connected}\",\"tunnels\":${tunnels}}}" ;;
-    "PUT /clients/c1/tunnels?"*) body="{\"data\":{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"2222\"${th}}}" ;;
+    "PUT /clients/c1/tunnels?"*)
+        case "${STUB_TUNNEL_REFUSE:-}" in
+            off) err 403 ERR_CODE_PUBLIC_PORTS_OFF "Public ports are off in this organization. Connect with procy forward instead: procy forward DEVICE PORT." ;;
+            list_required) err 400 ERR_CODE_PUBLIC_PORTS_LIST_REQUIRED "This organization allows public ports only with an IP list. Add the addresses that may connect." ;;
+            too_wide) err 400 ERR_CODE_PUBLIC_PORTS_LIST_TOO_WIDE "203.0.0.0/7 is wider than this organization allows (at most /8 for IPv4, /32 for IPv6)." ;;
+            unknown) err 503 ERR_CODE_PUBLIC_PORTS_UNKNOWN "The server couldn't check this organization's public ports setting. Try again in a minute." ;;
+            device_refuses) err 409 ERR_CODE_DEVICE_REFUSES_SERVER "dev1 doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)." ;;
+            *) body="{\"data\":{\"id\":\"t2\",\"lport\":\"20002\",\"rport\":\"2222\"${th}}}" ;;
+        esac
+        ;;
     "GET /me/ip") body="$(jq -nc --arg ip "${STUB_IP-203.0.113.9}" '{data: {ip: $ip}}')" ;;
     "GET /vault?filter%5Bclient_id%5D=c1") body='{"data":[{"id":7,"key":"ssh-user"}]}' ;;
     "GET /vault/7") body="$(STUB_LOG_DIR='' jq -nc --arg v "${STUB_VAULT_USER-admin}" '{data: {value: $v}}')" ;;

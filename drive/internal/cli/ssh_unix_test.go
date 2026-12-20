@@ -25,11 +25,11 @@ const fakeSelf = `#!/bin/sh
 echo "$*" >>"$FAKE_DIR/self.log"
 case " $* " in
 *" --check "*)
-    [ "${FAKE_CHECK:-0}" = 0 ] || echo "Error: There is no such device, or you don't have access to it." >&2
+    [ "${FAKE_CHECK:-0}" = 0 ] || echo "Error: ${FAKE_CHECK_MSG:-There is no such device, or you don't have access to it.}" >&2
     exit "${FAKE_CHECK:-0}" ;;
 *" forward "*)
     echo $$ >"$FAKE_DIR/forward.pid"
-    if [ -n "$FAKE_FORWARD" ]; then echo "Error: refused" >&2; exit "$FAKE_FORWARD"; fi
+    if [ -n "$FAKE_FORWARD" ]; then echo "Error: ${FAKE_FORWARD_MSG:-refused}" >&2; exit "$FAKE_FORWARD"; fi
     echo "${FAKE_PORT:-50123}"
     exec sleep 30 ;;
 esac
@@ -116,13 +116,53 @@ func TestSCPThroughConnect(t *testing.T) {
 }
 
 func TestSSHRefusedIsNeverTriedAnotherWay(t *testing.T) {
-	for _, code := range []string{"1", "2", "4"} {
-		d := setupDevices(t, "x"+code)
-		t.Setenv("FAKE_CHECK", code)
-		fails(t, "There is no such device, or you don't have access to it", "ssh", "nas")
+	for _, code := range []int{1, 2, 4} {
+		d := setupDevices(t, "x"+strconv.Itoa(code))
+		t.Setenv("FAKE_CHECK", strconv.Itoa(code))
+		out, status := procy("ssh", "nas")
+		require.Equal(t, code, status, "the status of connect: 2 refused, 4 not encrypted to the device\n%s", out)
+		require.Contains(t, out, "There is no such device, or you don't have access to it")
 		require.Empty(t, d.read(t, "ssh.args"), "ssh doesn't run")
 		require.NotContains(t, d.read(t, "self.log"), "forward", "no other way")
 	}
+}
+
+func TestSSHDeviceRefuses(t *testing.T) {
+	const why = "nas doesn't accept connections from people's procy (its [connections] accept_people setting)."
+	d := setupDevices(t, "x")
+	t.Setenv("FAKE_CHECK", "2")
+	t.Setenv("FAKE_CHECK_MSG", why)
+	for _, args := range [][]string{{"ssh", "nas"}, {"scp", "nas:/x", "y"}} {
+		out, status := procy(args...)
+		require.Equal(t, 2, status, out)
+		require.Equal(t, "Error: "+strings.TrimSuffix(why, ".")+"\n", out, "the server's message, once")
+	}
+	require.Empty(t, d.read(t, "ssh.args"))
+	require.Empty(t, d.read(t, "scp.args"))
+	require.NotContains(t, d.read(t, "self.log"), "forward", "no tunnel")
+}
+
+// On a server that can't connect through a sign-in, a tunnel that public ports refuse ends procy ssh and rdp.
+func TestOldServerPortsOff(t *testing.T) {
+	const why = "This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator."
+	d := setupDevices(t, "x")
+	t.Setenv("FAKE_CHECK", "3")
+	t.Setenv("FAKE_FORWARD", "2")
+	t.Setenv("FAKE_FORWARD_MSG", why)
+	out, status := procy("ssh", "nas")
+	require.Equal(t, 2, status, out)
+	require.Contains(t, out, "This Procy server can't connect through a sign-in yet; using a tunnel.")
+	require.Equal(t, 1, strings.Count(out, strings.TrimSuffix(why, ".")), "said once: %s", out)
+	require.NotContains(t, out, "status 2")
+	require.Empty(t, d.read(t, "ssh.args"))
+
+	var opened bool
+	rdpProgram = func(context.Context, string) error { opened = true; return nil }
+	out, status = procy("rdp", "nas")
+	require.Equal(t, 2, status, out)
+	require.Equal(t, "Error: "+strings.TrimSuffix(why, ".")+"\n", out)
+	require.NotContains(t, strings.ToLower(out), "ssh")
+	require.False(t, opened)
 }
 
 func TestSSHOldServer(t *testing.T) {
@@ -200,7 +240,12 @@ func TestRDP(t *testing.T) {
 
 	address = ""
 	t.Setenv("FAKE_FORWARD", "2")
-	fails(t, "can't connect to c1", "rdp", "nas")
+	out, status := procy("rdp", "nas")
+	require.Equal(t, 2, status, out)
+	require.Equal(t, "Error: refused\n", out, "what the forward said, once")
 	require.Empty(t, address, "a refused forward opens no Remote Desktop")
+	t.Setenv("FAKE_FORWARD", "1")
+	out, status = procy("rdp", "nas")
+	require.Equal(t, 1, status, out)
 	fails(t, "isn't a port", "rdp", "nas", "x")
 }

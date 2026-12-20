@@ -376,3 +376,24 @@ func TestForwardOldServer(t *testing.T) {
 	require.Equal(t, 2, status, errs)
 	require.Contains(t, errs, "Tunnels are off in this organization.")
 }
+
+// On such a server, public ports that are off leave no way: forward says so, and names no other command.
+func TestForwardOldServerPortsOff(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.Change(func() { c.Old, c.PublicPorts = true, "off" })
+	t.Cleanup(c.CloseAll)
+	for _, target := range []string{strconv.Itoa(port), "3389", "22"} {
+		_, errs, status := procyIn(nil, "forward", "--local", "0", "pacs-gateway", target)
+		require.Equal(t, 2, status, errs)
+		require.Equal(t, "Error: This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator.\n", errs)
+		require.NotContains(t, strings.ToLower(errs), "ssh", "nothing about SSH: the device may be Windows")
+	}
+	_, _, tunnels := c.Counts()
+	require.Equal(t, 3, tunnels, "one request each, never again")
+
+	c.Change(func() { c.PublicPorts, c.RefusesServer = "", true })
+	_, errs, status := procyIn(nil, "forward", "--local", "0", "pacs-gateway", "8080")
+	require.Equal(t, 2, status, errs)
+	require.Equal(t, "Error: pacs-gateway doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).\n", errs)
+}

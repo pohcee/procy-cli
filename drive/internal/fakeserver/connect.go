@@ -206,8 +206,14 @@ type Connect struct {
 	Tunnels    int          // tunnel requests (an old server's way)
 	// RefuseTunnel refuses tunnel requests with this message (400).
 	RefuseTunnel string
-	open         map[*websocket.Conn]struct{}
-	listeners    []net.Listener
+	// PublicPorts is the organization's public ports, as the server checks a tunnel request: "" or "open" allows
+	// every one, "off" none, "list" those with an IP list of entries no wider than /8 (IPv4) or /32 (IPv6);
+	// "unknown" is a setting the server couldn't read.
+	PublicPorts string
+	// RefusesServer is a device that refuses connections made by the server ([connections] accept_from_server).
+	RefusesServer bool
+	open          map[*websocket.Conn]struct{}
+	listeners     []net.Listener
 }
 
 // Connect adds procy connect to the server, with the device pacs-gateway (p1) in o1, updated and online.
@@ -289,6 +295,7 @@ var messages = map[string]string{
 	"unreachable":        "The device can't reach the target.",
 	"limit":              "Too many connections.",
 	"signed_out":         "You signed out.",
+	"device_refuses":     "pacs-gateway doesn't accept connections from people's procy (its [connections] accept_people setting).",
 }
 
 // who checks the token and finds the device, as the server does for both routes.
@@ -370,6 +377,13 @@ func (c *Connect) tunnel(w http.ResponseWriter, r *http.Request) {
 		refuseJSON(w, 400, "ERR_CODE_TUNNELS_DISABLED", c.RefuseTunnel)
 		return
 	}
+	if c.refusePorts(w, q.Get("acl")) {
+		return
+	}
+	if c.RefusesServer {
+		refuseJSON(w, 409, "ERR_CODE_DEVICE_REFUSES_SERVER", d.Name+" doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).")
+		return
+	}
 	remote := q.Get("remote")
 	target := remote
 	if !strings.Contains(remote, ":") {
@@ -405,6 +419,49 @@ func (c *Connect) tunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Tunnels = append(d.Tunnels, t)
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": t})
+}
+
+// Messages of the public ports refusals, as the server words them.
+const (
+	MsgPortsOff          = "Public ports are off in this organization. Connect with procy forward instead: procy forward DEVICE PORT."
+	MsgPortsListRequired = "This organization allows public ports only with an IP list. Add the addresses that may connect."
+	MsgPortsListTooWide  = "%s is wider than this organization allows (at most /8 for IPv4, /32 for IPv6)."
+	MsgPortsUnknown      = "The server couldn't check this organization's public ports setting. Try again in a minute."
+)
+
+// refusePorts refuses a tunnel request with acl that PublicPorts doesn't allow, as the server does.
+func (c *Connect) refusePorts(w http.ResponseWriter, acl string) bool {
+	switch c.PublicPorts {
+	case "off":
+		refuseJSON(w, 403, "ERR_CODE_PUBLIC_PORTS_OFF", MsgPortsOff)
+	case "unknown":
+		refuseJSON(w, 503, "ERR_CODE_PUBLIC_PORTS_UNKNOWN", MsgPortsUnknown)
+	case "list":
+		if strings.TrimSpace(acl) == "" {
+			refuseJSON(w, 400, "ERR_CODE_PUBLIC_PORTS_LIST_REQUIRED", MsgPortsListRequired)
+			return true
+		}
+		for _, e := range strings.Split(acl, ",") {
+			e = strings.TrimSpace(e)
+			if !strings.Contains(e, "/") {
+				continue
+			}
+			_, n, err := net.ParseCIDR(e)
+			if err != nil {
+				refuseJSON(w, 400, "ERR_CODE_INVALID_ACL", "not an address: "+e)
+				return true
+			}
+			ones, bits := n.Mask.Size()
+			if bits == 32 && ones < 8 || bits == 128 && ones < 32 {
+				refuseJSON(w, 400, "ERR_CODE_PUBLIC_PORTS_LIST_TOO_WIDE", strings.Replace(MsgPortsListTooWide, "%s", e, 1))
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+	return true
 }
 
 func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {

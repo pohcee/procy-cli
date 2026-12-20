@@ -23,13 +23,13 @@ PROCY_TUNNEL="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/procy-tunnel.sh"
 # server too old for it through a tunnel, as before, with SSH_USER, SSH_HOST and SSH_PORT.
 procy_ssh_target() {
   local client="$1" output
-  output=$(procy_ssh_via "$client" "$2") || exit 1
+  output=$(procy_ssh_via "$client" "$2") || exit $?
   procy_read_via "$output"
   [ "${VIA[0]}" == connect ] && return 0
   [ -n "${VIA[1]:-}" ] && export PROCY_ORG="${VIA[1]}"
   # procy-tunnel <client_name> returns "user|host|port"
   local conn
-  conn=$("$PROCY_TUNNEL" "$client") || exit 1
+  conn=$("$PROCY_TUNNEL" "$client") || exit $?
   if [ -z "$conn" ]; then
     echo "Error: Failed to create tunnel for client '$client'." >&2
     exit 1
