@@ -223,7 +223,8 @@ func (s *Server) Devices(ctx context.Context, name string) ([]Device, error) {
 	switch {
 	case err == nil && one.ID != "":
 		return []Device{one}, nil
-	case err == nil, Status(err) == 404, Status(err) == 400:
+	case err == nil, Status(err) == 404, Status(err) == 400, Status(err) == 403:
+		// 403: a device of the organization that the person may not see, which is none to them
 		return nil, nil
 	}
 	return nil, err

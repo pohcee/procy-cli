@@ -62,21 +62,24 @@ shift
 SSH_OPTS=(-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no)
 if [ $VERBOSE -eq 1 ]; then SSH_OPTS+=(-o LogLevel=verbose); else SSH_OPTS+=(-o LogLevel=quiet); fi
 
-# capture COMMAND [ARGS]: runs it with its output in CAPTURED. Its stderr is kept apart: passed on when it succeeds
-# (e.g. the organization a client was found in), shown as the root cause when it fails, and then this script ends.
-# Its messages that it is trying again come at once, through file descriptor 3.
+# capture STEP COMMAND [ARGS]: runs it with its output in CAPTURED. Its stderr is kept apart: passed on when it
+# succeeds (e.g. the organization a client was found in), shown as the root cause when it fails, and then this script
+# ends. Its messages that it is trying again come at once, through file descriptor 3. STEP is via (how to reach the
+# device: no tunnel was tried, so only the reason is said, with the exit status of procy connect: 2 refused, 4 not
+# encrypted under PROCY_END_TO_END) or tunnel (stdout starts with the line release tooling matches, exit 1).
 CAPTURE_ERR=$(mktemp)
 trap 'rm -f "$CAPTURE_ERR"' EXIT
 exec 3>&2
 capture() {
-  local code=0 output
+  local step="$1" code=0 output
+  shift
   CAPTURED=$(PROCY_NOTICE_FD=3 "$@" 2>"$CAPTURE_ERR") || code=$?
   if [ "$code" -eq 0 ]; then
     [ -s "$CAPTURE_ERR" ] && cat "$CAPTURE_ERR" >&2
     return 0
   fi
   output="${CAPTURED}${CAPTURED:+$'\n'}$(cat "$CAPTURE_ERR")"
-  echo "Error: Failed to establish tunnel for client '$clientName'"
+  [ "$step" == tunnel ] && echo "Error: Failed to establish tunnel for client '$clientName'"
   if [ $VERBOSE -eq 1 ]; then
     echo "[verbose] $(basename "$1") exit code: $code"
     echo "[verbose] $(basename "$1") output: $output"
@@ -87,11 +90,12 @@ capture() {
     fi
     [ -n "$ROOT_CAUSE" ] && echo "$ROOT_CAUSE"
   fi
+  [ "$step" == via ] && exit "$code"
   exit 1
 }
 
 [ $VERBOSE -eq 1 ] && echo "[verbose] Connecting to client: $clientName"
-capture procy_ssh_via "$clientName" ssh
+capture via procy_ssh_via "$clientName" ssh
 procy_read_via "$CAPTURED"
 
 if [ "${VIA[0]}" == connect ]; then
@@ -104,7 +108,7 @@ fi
 # A server too old for connections through a sign-in: a tunnel for this computer's address, as before.
 [ -n "${VIA[1]:-}" ] && export PROCY_ORG="${VIA[1]}"
 [ $VERBOSE -eq 1 ] && echo "[verbose] Getting tunnel for client: $clientName"
-capture "$PROCY_TUNNEL" "$clientName"
+capture tunnel "$PROCY_TUNNEL" "$clientName"
 SSH_CONN="$CAPTURED"
 
 [ $VERBOSE -eq 1 ] && echo "[verbose] Tunnel established: $SSH_CONN"
