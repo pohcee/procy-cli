@@ -183,6 +183,8 @@ type Connect struct {
 	RefuseSocket string
 	RefuseBefore bool
 	HTTPStatus   int
+	// RefuseMessage is the message of Refuse and RefuseSocket, in place of the usual one.
+	RefuseMessage string
 	// ServerMode answers mode server even for a device that is encrypted (a server that lies, or an old node).
 	ServerMode bool
 	// LieKey names this device key in the answer instead of the device's.
@@ -482,7 +484,7 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if c.Refuse != "" {
-		refuseJSON(w, 403, c.Refuse, messages[c.Refuse])
+		refuseJSON(w, 403, c.Refuse, cmpStr(c.RefuseMessage, messages[c.Refuse]))
 		return
 	}
 	key := ""
@@ -519,11 +521,11 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	}
 	if c.RefuseBefore {
 		c.mu.Unlock()
-		refuseJSON(w, cmpInt(c.HTTPStatus, 403), c.RefuseSocket, messages[c.RefuseSocket])
+		refuseJSON(w, cmpInt(c.HTTPStatus, 403), c.RefuseSocket, cmpStr(c.RefuseMessage, messages[c.RefuseSocket]))
 		return
 	}
 	refuse, serverMode, lieKey, lieTarget, end := c.RefuseSocket, c.ServerMode, cmpStr(c.LieKey, c.NamedKey), c.LieTarget, c.End
-	lieText, lieID := c.LieText, c.LieID
+	lieText, lieID, refuseMessage := c.LieText, c.LieID, c.RefuseMessage
 	c.mu.Unlock()
 
 	ws, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"Procy-Connect": {"1"}})
@@ -560,7 +562,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		refuse = "device_old"
 	}
 	if refuse != "" {
-		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": messages[refuse] + lieText})
+		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": cmpStr(refuseMessage, messages[refuse]) + lieText})
 		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
 		return
 	}

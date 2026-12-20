@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -167,6 +168,16 @@ const (
 	CodeUpdate       = "update"
 )
 
+// Codes of a device that refuses connections made by the server ([connections] accept_from_server = false): a
+// drive can't be opened there until its settings change.
+const (
+	CodeDeviceRefuses       = "device_refuses"
+	CodeDeviceRefusesServer = "ERR_CODE_DEVICE_REFUSES_SERVER"
+)
+
+// refusedPrefix starts the device's own rejection of a channel it refuses; an older server passes it on as it is.
+const refusedPrefix = "procy-refused:"
+
 // ExitError is why the server ended a drive.
 type ExitError struct{ Reason string }
 
@@ -187,9 +198,12 @@ func (e *ExitError) Error() string {
 // judge fills in what to do after an error of the server.
 func judge(code, message string) *ConnectError {
 	e := &ConnectError{Code: code, Message: Plain(message)}
-	switch code {
+	if strings.HasPrefix(e.Message, refusedPrefix) {
+		e.Code, e.Message = CodeDeviceRefuses, "The device doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)."
+	}
+	switch e.Code {
 	case "sign_in_failed", "credential_not_found", "credential_wrong_address", "host_key_rejected", "insecure_server",
-		"bad_request", CodeSignIn:
+		"bad_request", CodeSignIn, CodeDeviceRefuses, CodeDeviceRefusesServer:
 		e.Stop = true
 	case "target_not_allowed", "share_not_found", "path_not_found", "drives_unavailable", AskVaultLocked:
 		e.Slow = true

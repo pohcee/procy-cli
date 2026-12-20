@@ -287,7 +287,11 @@ func (f *Forward) fatal(err error) bool {
 	if !errors.As(err, &e) || !connect.Fatal(e) {
 		return false
 	}
-	f.shut(&connect.Error{Exit: connect.ExitError, Code: e.Code, Message: e.Message})
+	exit := connect.ExitError
+	if e.Code == connect.CodeDeviceRefuses {
+		exit = connect.ExitRefused // as at the start: the device's settings, not a failure
+	}
+	f.shut(&connect.Error{Exit: exit, Code: e.Code, Message: e.Message})
 	return true
 }
 
