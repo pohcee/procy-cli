@@ -149,7 +149,11 @@ func TestCompletionInBash(t *testing.T) {
 		c() { COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _procy_complete; printf '%s|' "${COMPREPLY[@]}"; echo; }
 		c procy ssh de; c procy-ssh dev1; c procy ss; c procy service logs x
 		COMP_WORDS=(procy ssh de); COMP_CWORD=2; _procy_complete; eval "echo ${COMPREPLY[2]}"`)
-	require.Equal(t, "dev1|dev\\ 2|de\\$\\(touch\\ hacked\\)|de\\;x|\ndev1|\nssh|sshfs|\n|\nde$(touch hacked)\n", out)
+	commands := "ssh|sshfs|"
+	if runtime.GOOS == "windows" { // it has no sshfs
+		commands = "ssh|"
+	}
+	require.Equal(t, "dev1|dev\\ 2|de\\$\\(touch\\ hacked\\)|de\\;x|\ndev1|\n"+commands+"\n|\nde$(touch hacked)\n", out)
 	require.NoFileExists(t, filepath.Join(dir, "hacked"))
 }
 
