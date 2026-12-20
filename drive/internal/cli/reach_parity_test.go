@@ -86,7 +86,7 @@ func (p parity) run(t *testing.T, command, program string) parityResult {
 		write(filepath.Join(config, "session.json"), paritySession, 0o600)
 	}
 	if program == "" {
-		scripts, err := filepath.Glob(filepath.Join(root, "procy*.sh"))
+		scripts, err := filepath.Glob(filepath.Join(root, "test", "bash", "procy*.sh"))
 		require.NoError(t, err)
 		for _, s := range scripts {
 			require.NoError(t, os.Symlink(s, filepath.Join(commands, filepath.Base(s))))
