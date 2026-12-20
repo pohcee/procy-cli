@@ -22,8 +22,8 @@ const usageShells = `Usage: $0 bash|zsh|powershell
 
 Prints what completes procy's commands in a shell. To use it, put this in the file that your shell reads at its start:
 
-  bash        source <(procy completion bash)
-  zsh         source <(procy completion zsh)
+  bash        eval "$(procy completion bash)"
+  zsh         eval "$(procy completion zsh)"
   PowerShell  procy completion powershell | Out-String | Invoke-Expression
 `
 

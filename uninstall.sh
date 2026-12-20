@@ -27,6 +27,8 @@ main() {
     info "Starting procy-cli uninstallation..."
     echo
 
+    local drive_program="${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive"
+
     # 1. Remove symbolic links from BIN_DIR
     info "Removing script symlinks from '${BIN_DIR}'..."
     local script_path
@@ -80,7 +82,7 @@ main() {
     # 3. Remove cache file
     info "Removing client cache files..."
     local cache_file
-    for cache_file in "/tmp/procy-clients.cache" "/tmp/rport-clients.cache"; do
+    for cache_file in "/tmp/procy-clients.cache" "/tmp/rport-clients.cache" "${XDG_CACHE_HOME:-${HOME}/.cache}"/procy/clients-*; do
         if [ -f "$cache_file" ]; then
             rm -f "$cache_file"
             info "  - Removed '${cache_file}'"
@@ -88,13 +90,12 @@ main() {
     done
     echo
 
-    # 4. Remove the program for drives, unless it is in use or keeps files that aren't saved yet
-    local drive_program="${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive"
+    # 4. Remove the program, unless drives use it or have files that aren't saved yet
     local drives_left=""
     if [ -x "${drive_program}" ]; then
         if [ "$("${drive_program}" mounts --json 2>/dev/null)" == "[]" ]; then
             rm -f "${drive_program}"
-            info "Removed the program for drives."
+            info "Removed the program."
         else
             drives_left=1
         fi
@@ -112,8 +113,8 @@ main() {
     fi
     local config_dir="${XDG_CONFIG_HOME:-${HOME}/.config}/procy"
     if [ -f "${config_dir}/session.json" ]; then
-        echo "  - You are still signed in: ${config_dir}/session.json holds your session. To revoke it, run"
-        echo "    '${SRC_DIR}/procy.sh logout' (before deleting this directory), then remove ${config_dir}."
+        echo "  - You are still signed in: ${config_dir}/session.json holds your session. End it on Procy's website (or with"
+        echo "    'procy logout' if this computer has another procy), then remove ${config_dir}."
     elif [ -f "${config_dir}/credentials" ]; then
         echo "  - ${config_dir}/credentials holds your profiles' API tokens; remove it if you no longer need them."
     fi

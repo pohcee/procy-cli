@@ -1,8 +1,8 @@
 #!/bin/bash
 # Test harness for procy-cli. Plain bash, no server needed: curl, ssh, scp, rsync and sshfs are stubbed (test/stubs).
-# Usage: bash test/run.sh
-#        PROCY_TEST_PROGRAM=FILE bash test/run.sh    the same checks against the Go program, built with
-#                                                    cd drive && go build -tags procytest -o FILE ./cmd/procy-drive
+# Usage: bash test/run.sh                             tests the Go program, which it builds
+#        PROCY_TEST_PROGRAM=FILE bash test/run.sh     tests one built with "go build -tags procytest"
+#        PROCY_TEST_BASH=1 bash test/run.sh           runs the same checks against the Bash commands it replaced (test/bash)
 
 set -uo pipefail
 unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
@@ -12,18 +12,31 @@ STUBS="${ROOT}/test/stubs"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
-# The commands under test: the Bash files, or the Go program under their names.
-CMD="$ROOT"
-if [ -n "${PROCY_TEST_PROGRAM:-}" ]; then
+# The commands under test: the Go program under their names, or the Bash files.
+BASH_COMMANDS="${ROOT}/test/bash"
+CMD="$BASH_COMMANDS"
+if [ -z "${PROCY_TEST_BASH:-}" ]; then
     CMD="${WORK}/commands"
     mkdir -p "$CMD"
-    for f in "${ROOT}"/procy*.sh "${ROOT}"/rport-*.sh; do ln -s "$(readlink -f "$PROCY_TEST_PROGRAM")" "${CMD}/${f##*/}"; done
+    if [ -z "${PROCY_TEST_PROGRAM:-}" ]; then
+        # Its requests go through the curl of test/stubs.
+        PROCY_TEST_PROGRAM="${WORK}/procy-test"
+        (cd "${ROOT}/drive" && go build -tags procytest -o "$PROCY_TEST_PROGRAM" \
+            -ldflags "-X github.com/pohcee/procy-cli/drive/internal/cli.Version=$(jq -r .version ../package.json)" ./cmd/procy-drive) || exit 1
+    fi
+    PROCY_TEST_PROGRAM="$(readlink -f "$PROCY_TEST_PROGRAM")"
+    for f in "${ROOT}"/procy*.sh "${ROOT}"/rport-*.sh; do ln -s "$PROCY_TEST_PROGRAM" "${CMD}/${f##*/}"; done
 fi
 
-# bash_only WHAT: whether to run checks that are about the Bash files, not about what a command does.
+# bash_only WHAT, go_only WHAT: whether to run checks that are about the old Bash files, or about the files of today.
 bash_only() {
-    [ -z "${PROCY_TEST_PROGRAM:-}" ] && return 0
+    [ -n "${PROCY_TEST_BASH:-}" ] && return 0
     printf 'skip %s: only for the Bash files\n' "$1"
+    return 1
+}
+go_only() {
+    [ -z "${PROCY_TEST_BASH:-}" ] && return 0
+    printf 'skip %s: not for the Bash files\n' "$1"
     return 1
 }
 
@@ -400,7 +413,7 @@ assert_eq "rport-ssh failure stdout starts with the line release tooling matches
 # Scripts copied (not symlinked) into a bin dir without their .sh suffix still find each other.
 CBIN="${WORK}/copied-bin"
 mkdir -p "${CBIN}"
-for f in "${ROOT}"/procy-*.sh "${ROOT}"/rport-*.sh; do
+for f in "${BASH_COMMANDS}"/procy-*.sh "${BASH_COMMANDS}"/rport-*.sh; do
     b="$(basename "$f" .sh)"
     if [[ "$b" == *-utils ]]; then cp "$f" "${CBIN}/${b}.sh"; else install -m 755 "$f" "${CBIN}/${b}"; fi
 done
@@ -520,7 +533,7 @@ for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "pr
     assert_contains "${n}: and is used" "$SSH_LOG" "admin@procy-c1"
 done
 # What procy_ssh_via prints is taken only with as many lines as it prints.
-via() { bash -c 'source "$1"; procy_read_via "$2" && printf "%s|" "${VIA[@]}"' _ "${ROOT}/procy-utils.sh" "$1" 2>&1; }
+via() { bash -c 'source "$1"; procy_read_via "$2" && printf "%s|" "${VIA[@]}"' _ "${BASH_COMMANDS}/procy-utils.sh" "$1" 2>&1; }
 assert_eq "procy_read_via takes connect's 5 lines" "connect||u|procy-c1|pc|" "$(via $'connect\n\nu\nprocy-c1\npc')"
 assert_eq "and tunnel's" "tunnel|o2|" "$(via $'tunnel\no2')"
 assert_contains "and refuses a line more" "$(via $'connect\n\nu\nx\nprocy-c1\npc')" "Unexpected answer"
@@ -543,7 +556,7 @@ chmod +x "${PCBIN}/ssh"
 run "${CONNECT[@]}" PROCY_DRIVE_PROGRAM="${WORK}/my dir/it's 100% procy" PATH="${PCBIN}:${STUBS}:/usr/bin:/bin" "${CMD}/procy-ssh.sh" dev1
 assert_eq "a program path with a space, a quote and a % works in the ProxyCommand" 0 "$RC"
 assert_contains "the ProxyCommand runs connect --stdio with the device's id" "$GO_LOG" "<connect><--stdio><--scheme><ssh><--><c1><22>"
-pq="$(bash -c 'source "$1"; procy_proxy_command "/opt/a b/procy" "o 2" ssh "c'"'"'1 %h"' _ "${ROOT}/procy-utils.sh")"
+pq="$(bash -c 'source "$1"; procy_proxy_command "/opt/a b/procy" "o 2" ssh "c'"'"'1 %h"' _ "${BASH_COMMANDS}/procy-utils.sh")"
 assert_eq "ids and organizations are quoted for the shell and for ssh" \
     "'/opt/a b/procy' --org 'o 2' connect --stdio --scheme ssh -- 'c'\\''1 %%h' 22" "$pq"
 run "${CONNECT[@]}" PROCY_DRIVE_PROGRAM="${WORK}/my dir/it's 100% procy" "${CMD}/procy-rsync.sh" "${WORK}/x" dev1:/tmp/
@@ -624,9 +637,9 @@ assert_eq "procy-credentials exits 0" 0 "$RC"
 assert_eq "procy-credentials lists them, without control characters" "$CREDS_TABLE" "$OUT"
 assert_contains "procy-credentials looks the device up by name" "$CURL_LOG" "GET https://new.example/api/v1/clients/c1/credentials -u newuser:newpass"
 assert_not_contains "procy-credentials never asks for a secret" "$CURL_LOG" "reveal"
-run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "$ROOT/procy.sh" credentials dev1 --json
+run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "${CMD}/procy.sh" credentials dev1 --json
 assert_eq "procy credentials --json prints the list" "$(jq -c . <<<"$CREDS")" "$(jq -c . <<<"$OUT")"
-run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "$ROOT/procy.sh" credentials --json dev1
+run "${NEW[@]}" STUB_CREDENTIALS="$CREDS" "${CMD}/procy.sh" credentials --json dev1
 assert_eq "--json may come first" "$(jq -c . <<<"$CREDS")" "$(jq -c . <<<"$OUT")"
 run "${NEW[@]}" STUB_CREDENTIALS='[]' "${CMD}/procy-credentials.sh" dev1
 assert_eq "no credentials exits 0 and prints nothing on stdout" "0:" "$RC:$OUT"
@@ -888,6 +901,7 @@ assert_contains "procy help lists connect" "$OUT" "  connect --stdio DEVICE [HOS
 fi
 
 echo "# completion"
+if bash_only "completion (the Go tests have it)"; then
 comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     source "$1"
     _procy_get_clients() { printf "dev1\ndev2\nother\n"; }
@@ -916,7 +930,7 @@ comp_out="$(PATH="${STUBS}:/usr/bin:/bin" bash -c '
     for c in procy-sshfs rport-sshfs; do
         COMP_WORDS=("$c" "dev1:/x" "de"); COMP_CWORD=2; _procy_completion; echo "$c:${COMPREPLY[*]:-none}"
     done
-' _ "${ROOT}/completion.sh" "${WORK}")"
+' _ "${BASH_COMMANDS}/completion.sh" "${WORK}")"
 assert_not_contains "completion is registered for both names" "$comp_out" "missing:"
 
 assert_contains "procy-ssh completes client names" "$comp_out" "procy-ssh:dev1 dev2"
@@ -963,7 +977,7 @@ pcomp_out="$(HOME="${CHOME}" PATH="${STUBS}:/usr/bin:/bin" bash -c '
     c procy service re
     c procy service logs re
     c procy status --s
-' _ "${ROOT}/completion.sh" 2>&1)"
+' _ "${BASH_COMMANDS}/completion.sh" 2>&1)"
 assert_not_contains "completion is registered for procy" "$pcomp_out" "missing:procy"
 assert_contains "procy completes commands" "$pcomp_out" "procy ss=>ssh sshfs"
 assert_contains "procy ssh completes client names" "$pcomp_out" "procy --org Beta ssh de=>dev1 dev2"
@@ -985,6 +999,7 @@ assert_contains "procy completes service" "$pcomp_out" "procy serv=>service"
 assert_contains "procy service completes its commands" "$pcomp_out" "procy service re=>restart"
 assert_contains "and only once" "$pcomp_out" "procy service logs re=>none"
 assert_contains "procy status completes --switches" "$pcomp_out" "procy status --s=>--switches"
+fi
 
 echo "# procy dispatcher"
 P="${CMD}/procy.sh"
@@ -1022,7 +1037,7 @@ assert_contains "procy version takes no arguments" "$RC:$ERR" "procy version tak
 run "$P" help version
 assert_contains "procy help version shows its help" "$RC:$OUT" "0:Usage: procy version"
 mkdir "${WORK}/nopackage"
-cp "${ROOT}/procy.sh" "${ROOT}/procy-utils.sh" "${WORK}/nopackage"
+cp "${BASH_COMMANDS}/procy.sh" "${BASH_COMMANDS}/procy-utils.sh" "${WORK}/nopackage"
 run "${WORK}/nopackage/procy.sh" version
 assert_contains "procy version without package.json fails" "$RC:$ERR" "1:❌ Error: package.json is missing"
 run "$P" frobnicate
@@ -1409,82 +1424,181 @@ run STUB_NO_ORGS=1 "$P" tunnel far2
 assert_contains "no cross-organization match without organizations" "$ERR" "Unable to find exact match for client: far2"
 rm -f "${SESSION}"
 
-echo "# install / uninstall into a temp HOME"
-if bash_only "the installer"; then
-IHOME="${WORK}/ihome"
-mkdir -p "${IHOME}"
-: >"${IHOME}/.bashrc"
-inst_env=(env -i PATH="${STUBS}:/usr/bin:/bin" HOME="${IHOME}" SHELL=/bin/bash)
-"${inst_env[@]}" bash "${ROOT}/install.sh" >"${WORK}/install.out" 2>&1
-assert_eq "install.sh exits 0" 0 "$?"
-missing=""
-for x in clients ssh scp rsync sshfs tunnel status metadata; do
-    for p in procy rport; do
-        [ -x "${IHOME}/.local/bin/${p}-${x}" ] || missing+=" ${p}-${x}"
-    done
-done
-[ -x "${IHOME}/.local/bin/procy-credentials" ] || missing+=" procy-credentials"
-[ -x "${IHOME}/.local/bin/procy-rdp" ] || missing+=" procy-rdp"
-[ -x "${IHOME}/.local/bin/procy" ] || missing+=" procy"
-assert_eq "install.sh installs procy, procy-* and rport-* commands" "" "${missing}"
-utils_installed=no
-if [ -e "${IHOME}/.local/bin/procy-utils" ] || [ -e "${IHOME}/.local/bin/rport-utils" ]; then utils_installed=yes; fi
-assert_eq "install.sh does not install the utils library as a command" no "${utils_installed}"
-assert_contains "install.sh adds completion to .bashrc" "$(cat "${IHOME}/.bashrc")" "source '${ROOT}/completion.sh'"
-"${inst_env[@]}" bash "${ROOT}/install.sh" >/dev/null 2>&1
-assert_eq "install.sh is idempotent for the completion line" 1 "$(grep -c "completion.sh" "${IHOME}/.bashrc")"
-run "${OLD[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" rport-tunnel dev1
-assert_eq "installed rport-tunnel resolves and runs" "admin|old.example|20001" "$OUT"
-run "${NEW[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" procy-tunnel dev1
-assert_eq "installed procy-tunnel resolves and runs" "admin|new.example|20001" "$OUT"
-run "${NEW[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" rport-ssh dev1 true
-assert_contains "installed rport-ssh resolves and runs" "$SSH_LOG" "ssh://admin@new.example:20001 true"
-run "${NEW[@]}" PATH="${IHOME}/.local/bin:${STUBS}:/usr/bin:/bin" procy tunnel dev1
-assert_eq "installed procy runs its subcommands" "admin|new.example|20001" "$OUT"
-"${inst_env[@]}" bash "${ROOT}/uninstall.sh" >"${WORK}/uninstall.out" 2>&1
-assert_eq "uninstall.sh exits 0" 0 "$?"
-left="$(find "${IHOME}/.local/bin" -mindepth 1 2>/dev/null)"
-assert_eq "uninstall.sh removes both command sets" "" "$left"
-assert_not_contains "uninstall.sh removes the completion line" "$(cat "${IHOME}/.bashrc")" "completion.sh"
+echo "# the files of a clone"
+if go_only "the files of a clone"; then
+    CLONE="${WORK}/clone"
+    CREL="${WORK}/clone-release"
+    mkdir -p "${CLONE}" "${CREL}" "${WORK}/clone-bin"
+    cp "${ROOT}"/*.sh "${ROOT}/package.json" "$CLONE"
+    CVERSION="$(jq -r .version "${ROOT}/package.json")"
+    # A program that tells its name and arguments. Its last line says what it is: "SYSTEM VERSION". (A script wouldn't
+    # do: it can't see the name that it was started with.)
+    mkdir "${WORK}/teller"
+    cat >"${WORK}/teller/main.go" <<'EOF2'
+package main
 
-# A profile written by an old rport-scripts install is cleaned up too.
-printf '\n# rport-scripts shell completion\nsource %s\n' "'${ROOT}/completion.sh'" >"${IHOME}/.bashrc"
-"${inst_env[@]}" bash "${ROOT}/uninstall.sh" >/dev/null 2>&1
-assert_not_contains "uninstall.sh removes a legacy rport-scripts completion header" "$(cat "${IHOME}/.bashrc")" "rport-scripts"
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	self, _ := os.Executable()
+	data, _ := os.ReadFile(self)
+	var system, version string
+	fmt.Sscan(string(data[bytes.LastIndexByte(data, '\n')+1:]), &system, &version)
+	if len(os.Args) == 2 && os.Args[1] == "version" {
+		fmt.Println(version)
+		return
+	}
+	fmt.Println(system, filepath.Base(os.Args[0]))
+	for _, a := range os.Args[1:] {
+		fmt.Printf("<%s>", a)
+	}
+}
+EOF2
+    (cd "${WORK}/teller" && GO111MODULE=off CGO_ENABLED=0 go build -ldflags '-s -w' -o teller main.go)
+    for sys in linux-amd64 linux-arm64 linux-armv6 linux-armv7 linux-386 darwin-amd64 darwin-arm64 freebsd-amd64; do
+        { cat "${WORK}/teller/teller"; printf '\n%s %s' "$sys" "$CVERSION"; } >"${CREL}/procy-${sys}"
+    done
+    (cd "$CREL" && sha256sum procy-* >checksums.txt)
+    cat >"${WORK}/clone-bin/curl" <<'EOF2'
+#!/bin/bash
+echo "$*" >>"${STUB_LOG_DIR}/curl.log"
+while [ $# -gt 1 ]; do [ "$1" == -o ] && to="$2"; shift; done
+cp "${RELEASE}/${1##*/}" "$to" 2>/dev/null || exit 22
+EOF2
+    cat >"${WORK}/clone-bin/uname" <<'EOF2'
+#!/bin/bash
+if [ "$1" == -s ]; then echo "${SYSTEM:-Linux}"; else echo "${MACHINE:-x86_64}"; fi
+EOF2
+    chmod +x "${WORK}/clone-bin/"*
+    CDATA="${WORK}/clone-data"
+    clone() { run PATH="${WORK}/clone-bin:/usr/bin:/bin" RELEASE="$CREL" XDG_DATA_HOME="$CDATA" "$@"; }
+    fresh() { rm -rf "$CDATA"; clone "$@"; }
+    fresh "${CLONE}/procy.sh" --org Beta ssh -- '-x' "a b"
+    assert_eq "procy.sh runs the program with all arguments" "0:linux-amd64 procy.sh|<--org><Beta><ssh><--><-x><a b>" "$RC:$(paste -sd'|' <<<"$OUT")"
+    assert_contains "it downloads that of this version" "$CURL_LOG" "https://github.com/pohcee/procy-cli/releases/download/${CVERSION}/procy-linux-amd64"
+    assert_eq "with nothing left but the program" "${CDATA}/procy/bin/procy-drive" "$(find "$CDATA" -type f)"
+    clone "${CLONE}/procy-tunnel.sh" dev1
+    assert_eq "the second time it is there" "0::linux-amd64 procy-tunnel.sh|<dev1>" "$RC:$CURL_LOG:$(paste -sd'|' <<<"$OUT")"
+    ln -s "${CLONE}/procy-ssh.sh" "${WORK}/rport-ssh"
+    clone "${WORK}/rport-ssh" dev1
+    assert_contains "a link's name is the command" "$OUT" "linux-amd64 rport-ssh"
+    ln -s "${CLONE}/procy-ssh.sh" "${WORK}/pssh"
+    clone "${WORK}/pssh" dev1
+    assert_contains "unless it is none of ours" "$OUT" "linux-amd64 procy-ssh.sh"
+    printf '\nlinux-amd64 0.0.1' >>"${CDATA}/procy/bin/procy-drive"
+    clone "${CLONE}/procy.sh" mounts
+    assert_contains "a program of another version is replaced" "$RC:$CURL_LOG" "procy-linux-amd64"
+    for c in "Linux aarch64 linux-arm64" "Linux armv7l linux-armv7" "Linux armv6l linux-armv6" "Linux i686 linux-386" \
+        "Darwin arm64 darwin-arm64" "Darwin x86_64 darwin-amd64" "FreeBSD amd64 freebsd-amd64"; do
+        read -r system machine want <<<"$c"
+        fresh SYSTEM="$system" MACHINE="$machine" "${CLONE}/procy.sh" clients
+        assert_contains "${system} on ${machine} gets ${want}" "$RC:$OUT" "0:${want} "
+    done
+    fresh MACHINE=mips "${CLONE}/procy.sh" clients
+    assert_eq "an unknown processor is named" "1::❌ Error: There is no procy for this computer (mips)." "$RC:$OUT:$ERR"
+    fresh SYSTEM=MINGW64_NT-10.0 "${CLONE}/procy.sh" clients
+    assert_contains "Windows has another installer" "$RC:$ERR" "install.ps1"
+    sed -i 's/^[0-9a-f]*  procy-linux-arm64$/0000  procy-linux-arm64/' "${CREL}/checksums.txt"
+    fresh MACHINE=aarch64 "${CLONE}/procy.sh" clients
+    assert_contains "a wrong checksum is refused" "$RC:$ERR" "damaged"
+    assert_eq "and nothing is left of it" "" "$(find "$CDATA" -type f)"
+    run PROCY_DRIVE_PROGRAM=/bin/echo "${CLONE}/procy.sh" a b
+    assert_eq "PROCY_DRIVE_PROGRAM names another program" "a b" "$OUT"
+    run PROCY_DRIVE_PROGRAM="${WORK}/none" "${CLONE}/procy.sh" a
+    assert_eq "which has to be one" "1:❌ Error: ${WORK}/none is not a program." "$RC:$ERR"
+    rm "${CLONE}/package.json"
+    clone "${CLONE}/procy.sh" version
+    assert_contains "without package.json it says what is missing" "$RC:$ERR" "1:❌ Error: package.json is missing"
 fi
 
 echo "# the installer of a release"
-WHOME="${WORK}/whome"
-REL="${WORK}/release"
-mkdir -p "${WHOME}" "${REL}"
-sed 's/@VERSION@/1.2.3/' "${ROOT}/web-install.sh" >"${REL}/install.sh"
-(cd "$ROOT" && tar -czf "${REL}/procy-cli.tar.gz" ./*.sh package.json)
-(cd "$REL" && sha256sum procy-cli.tar.gz >checksums.txt)
-# The commands were installed from a clone before, which may be gone.
-printf 'alias a=b\n\n# procy-cli shell completion\nsource %s\n\nalias c=d\n' "'/gone/completion.sh'" >"${WHOME}/.bashrc"
-web_env=(env -i PATH="${STUBS}:/usr/bin:/bin" HOME="${WHOME}" SHELL=/bin/bash PROCY_INSTALL_FROM="${REL}" PROCY_INSTALL_PACKAGES=no)
-web_install() { "${web_env[@]}" bash <"${REL}/install.sh" >"${WORK}/web.out" 2>&1; }
-web_install
-assert_eq "the installer works through a pipe" 0 "$?"
-WDIR="${WHOME}/.local/share/procy"
-assert_eq "procy leads to the release's commands" "${WDIR}/cli/procy.sh" "$(readlink "${WHOME}/.local/bin/procy")"
-web_rc="$(cat "${WHOME}/.bashrc")"
-assert_contains "completion is that of the release" "$web_rc" "source '${WDIR}/cli/completion.sh'"
-assert_not_contains "completion of a clone before is gone" "$web_rc" "/gone/"
-assert_contains "the rest of .bashrc stays" "$web_rc" $'alias a=b\n\n\nalias c=d'
-assert_contains "the commands are on the PATH" "$web_rc" 'export PATH="$HOME/.local/bin:$PATH"'
-: >"${WDIR}/cli/old-file"
-web_install
-assert_eq "the installer updates" "0 no" "$? $([ -e "${WDIR}/cli/old-file" ] && echo yes || echo no)"
-assert_eq "an update adds nothing to .bashrc" "$web_rc" "$(cat "${WHOME}/.bashrc")"
-: >"${WDIR}/cli/old-file"
-echo x >>"${REL}/procy-cli.tar.gz"
-web_install
-assert_eq "a damaged download is refused" 1 "$?"
-assert_contains "and it says so" "$(cat "${WORK}/web.out")" "damaged"
-assert_eq "what was installed before stays, and nothing else" "cli old-file" "$(ls "$WDIR") $(ls "${WDIR}/cli" | grep old-file)"
-"${web_env[@]}" bash "${WDIR}/cli/uninstall.sh" >/dev/null 2>&1
-assert_eq "uninstall.sh takes its lines out of .bashrc" "" "$(grep -E 'procy|local/bin' "${WHOME}/.bashrc")"
+if go_only "the installer"; then
+    WHOME="${WORK}/whome"
+    REL="${WORK}/release"
+    WDIR="${WHOME}/.local/share/procy"
+    mkdir -p "${WHOME}" "${REL}"
+    sed 's/@VERSION@/1.2.3/' "${ROOT}/web-install.sh" >"${REL}/install.sh"
+    (cd "$ROOT" && tar -czf "${REL}/procy-cli.tar.gz" ./*.sh package.json)
+    # The program under test, as version 1.2.3.
+    for sys in linux-amd64 linux-arm64; do
+        printf '#!/bin/bash\nif [ "$*" == version ]; then echo 1.2.3; exit; fi\nexec -a "$0" %q "$@"\n' "$PROCY_TEST_PROGRAM" >"${REL}/procy-${sys}"
+    done
+    (cd "$REL" && sha256sum procy* >checksums.txt)
+    # The commands were installed from a clone before, which may be gone.
+    printf 'alias a=b\n\n# procy-cli shell completion\nsource %s\n\nalias c=d\n' "'/gone/completion.sh'" >"${WHOME}/.bashrc"
+    # Only what every system has: no jq, column or curl.
+    mkdir -p "${WORK}/few"
+    for c in bash sh cat cp tar gzip mktemp mkdir mv rm ln readlink dirname basename chmod awk grep sed uname id sha256sum find; do
+        ln -s "$(command -v "$c")" "${WORK}/few/${c}"
+    done
+    web_env=(env -i PATH="${WORK}/few" HOME="${WHOME}" SHELL=/bin/bash PROCY_INSTALL_FROM="${REL}")
+    web_install() { "${web_env[@]}" bash <"${REL}/install.sh" >"${WORK}/web.out" 2>&1; }
+    web_install
+    assert_eq "the installer works through a pipe, without jq, column and curl" 0 "$?"
+    missing=""
+    for x in procy procy-{clients,ssh,rdp,scp,rsync,sshfs,tunnel,mount,unmount,mounts,status,metadata,credentials} \
+        rport-{clients,ssh,scp,rsync,sshfs,tunnel,status,metadata}; do
+        [ "$(readlink "${WHOME}/.local/bin/${x}")" == "${WDIR}/bin/procy-drive" ] || missing+=" ${x}"
+    done
+    assert_eq "every command is the program" "" "$missing"
+    assert_eq "and nothing else is installed" 22 "$(find "${WHOME}/.local/bin" -mindepth 1 | wc -l)"
+    assert_contains "it tells which packages some commands need" "$(cat "${WORK}/web.out")" "openssh"
+    web_rc="$(cat "${WHOME}/.bashrc")"
+    assert_contains "completion is that of the release" "$web_rc" "source '${WDIR}/cli/completion.sh'"
+    assert_not_contains "completion of a clone before is gone" "$web_rc" "/gone/"
+    assert_contains "the rest of .bashrc stays" "$web_rc" $'alias a=b\n\n\nalias c=d'
+    assert_contains "the commands are on the PATH" "$web_rc" 'export PATH="$HOME/.local/bin:$PATH"'
+    assert_eq "completion works in a new shell" "complete -F _procy_complete procy-ssh" \
+        "$("${web_env[@]}" bash -c 'source "$HOME/.bashrc"; complete -p procy-ssh' 2>&1)"
+    IPATH="${WHOME}/.local/bin:${STUBS}:/usr/bin:/bin"
+    run "${OLD[@]}" PATH="$IPATH" rport-tunnel dev1
+    assert_eq "installed rport-tunnel runs" "admin|old.example|20001" "$OUT"
+    run "${NEW[@]}" PATH="$IPATH" procy tunnel dev1
+    assert_eq "installed procy runs its commands" "admin|new.example|20001" "$OUT"
+    run "${NEW[@]}" PATH="$IPATH" rport-ssh dev1 true
+    assert_contains "installed rport-ssh runs" "$SSH_LOG" "ssh://admin@new.example:20001 true"
+    # A device's procy of 1.9.0 hands some commands on to this file.
+    run "${NEW[@]}" PATH="$IPATH" PROCY_DRIVE_PROGRAM="${WDIR}/bin/procy-drive" PROCY_HANDOFF=1 bash "${WDIR}/cli/procy.sh" tunnel dev1
+    assert_eq "the file that an older procy hands commands on to works" "0:admin|new.example|20001" "$RC:$OUT"
+    : >"${WDIR}/cli/old-file"
+    web_install
+    assert_eq "the installer updates" "0 no" "$? $([ -e "${WDIR}/cli/old-file" ] && echo yes || echo no)"
+    assert_eq "an update adds nothing to .bashrc" "$web_rc" "$(cat "${WHOME}/.bashrc")"
+    # What 1.9.0 left: the Bash commands, and links to them.
+    rm "${WHOME}/.local/bin/"*
+    cp "${ROOT}"/test/bash/*.sh "${WDIR}/cli/"
+    for x in procy procy-ssh rport-ssh; do ln -s "${WDIR}/cli/${x}.sh" "${WHOME}/.local/bin/${x}"; done
+    web_install
+    assert_eq "an update from the Bash commands replaces their links and files" "${WDIR}/bin/procy-drive ${WDIR}/bin/procy-drive no" \
+        "$(readlink "${WHOME}/.local/bin/procy") $(readlink "${WHOME}/.local/bin/rport-ssh") $(grep -q jq "${WDIR}/cli/procy-clients.sh" && echo yes || echo no)"
+    mkdir "${WORK}/other-bin"
+    printf '#!/bin/bash\n' >"${WORK}/other-bin/procy"
+    chmod +x "${WORK}/other-bin/procy"
+    "${web_env[@]}" PATH="${WORK}/other-bin:${WORK}/few" bash <"${REL}/install.sh" >"${WORK}/web.out" 2>&1
+    assert_contains "another procy that comes first is named" "$(cat "${WORK}/web.out")" "another procy, ${WORK}/other-bin/procy"
+    for damaged in procy-cli.tar.gz "procy-linux-*"; do
+        : >"${WDIR}/cli/old-file"
+        for x in "${REL}"/$damaged; do cp "$x" "${x}.good"; echo x >>"$x"; done
+        web_install
+        assert_eq "a damaged download is refused (${damaged})" 1 "$?"
+        assert_contains "and it says so (${damaged})" "$(cat "${WORK}/web.out")" "damaged"
+        assert_eq "what was installed before stays, and nothing else (${damaged})" "bin cli old-file" "$(ls "$WDIR" | paste -sd' ') $(ls "${WDIR}/cli" | grep old-file)"
+        for x in "${REL}"/$damaged; do [ -e "${x}.good" ] && mv "${x}.good" "$x"; done
+    done
+    "${web_env[@]}" bash "${WDIR}/cli/uninstall.sh" >"${WORK}/web.out" 2>&1
+    assert_eq "uninstall.sh exits 0" 0 "$?"
+    assert_eq "uninstall.sh takes its lines out of .bashrc" "" "$(grep -E 'procy|local/bin' "${WHOME}/.bashrc")"
+    assert_eq "and removes all commands" "" "$(find "${WHOME}/.local/bin" -mindepth 1)"
+    # A profile written by an old rport-scripts install is cleaned up too.
+    printf '\n# rport-scripts shell completion\nsource %s\n' "'/x/completion.sh'" >"${WHOME}/.bashrc"
+    "${web_env[@]}" bash "${WDIR}/cli/uninstall.sh" >/dev/null 2>&1
+    assert_not_contains "uninstall.sh removes a legacy rport-scripts completion header" "$(cat "${WHOME}/.bashrc")" "rport-scripts"
+fi
 
 echo
 echo "passed: ${PASS}  failed: ${FAIL}"

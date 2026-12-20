@@ -62,6 +62,10 @@
             }
         } finally { $key.Dispose() }
         if (($env:Path -split ';') -notcontains $folder) { $env:Path += ";$folder" }
+        $first = (Get-Command procy.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+        if ($first -and $first -ne $program) {
+            Write-Host "This computer has another procy, $first, which Windows finds first. If it is that of the Procy client, it is updated with the client."
+        }
 
         # The driver. Versions before 2.2 have a known security hole (CVE-2026-7162).
         $installed = $null
