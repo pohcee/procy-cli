@@ -135,8 +135,17 @@ var errUsage = errors.New("")
 // Main runs a command and returns the exit status.
 func Main(args []string, stdout, stderr io.Writer) int { return run(args, os.Stdin, stdout, stderr) }
 
+// stopSignals are those that end a command. Ctrl-C isn't if it is ignored, as in a background job of a script: it has
+// to stay so also for the program that is run in the place of this one, such as ssh.
+func stopSignals() []os.Signal {
+	if signal.Ignored(os.Interrupt) {
+		return []os.Signal{syscall.SIGTERM}
+	}
+	return []os.Signal{os.Interrupt, syscall.SIGTERM}
+}
+
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
 	return runContext(ctx, args, stdin, stdout, stderr)
 }
@@ -153,7 +162,7 @@ func newApp(stdin io.Reader, stdout, stderr io.Writer) *app {
 
 // runApp is run for an app that is set up already.
 func runApp(a *app, args []string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
 	prepareTerminal()
 	return a.exitCode(ctx, a.run(ctx, args))

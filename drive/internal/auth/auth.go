@@ -47,6 +47,18 @@ type Auth struct {
 // Env returns a PROCY_ setting, or the older RPORT_ one.
 func Env(name string) string { return cmp.Or(os.Getenv("PROCY_"+name), os.Getenv("RPORT_"+name)) }
 
+// Credentials is PROCY_CREDENTIALS without line breaks at its end, which a file that it was read from may have had.
+func Credentials() string { return strings.TrimRight(Env("CREDENTIALS"), "\r\n") }
+
+// EnvToken is PROCY_TOKEN, as Credentials. One with other control characters can't be sent.
+func EnvToken() (string, error) {
+	token := strings.TrimRight(os.Getenv("PROCY_TOKEN"), "\r\n")
+	if strings.ContainsFunc(token, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "", errors.New("PROCY_TOKEN has a line break or another control character in it")
+	}
+	return token, nil
+}
+
 // ConfigDir is where the procy commands keep their files.
 func ConfigDir() (string, error) {
 	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
@@ -66,7 +78,11 @@ func Resolve(ctx context.Context, c Choice) (*Auth, error) {
 	host := cmp.Or(c.Host, os.Getenv("PROCY_HOST_ARG"))
 	envHost := Env("HOST")
 	var a *Auth
-	switch creds, token := Env("CREDENTIALS"), os.Getenv("PROCY_TOKEN"); {
+	token, err := EnvToken()
+	if err != nil {
+		return nil, err
+	}
+	switch creds := Credentials(); {
 	case creds != "":
 		a = &Auth{From: FromCredentials, Secret: creds, Host: cmp.Or(host, envHost)}
 	case token != "":

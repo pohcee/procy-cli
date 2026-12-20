@@ -93,6 +93,19 @@ NEW=(PROCY_HOST=new.example PROCY_CREDENTIALS=newuser:newpass "${GO[@]}")
 OLD=(RPORT_HOST=old.example RPORT_CREDENTIALS=olduser:oldpass "${GO[@]}")
 mkdir -p "${WORK}/home"
 
+echo "# the library that other scripts source"
+run "${NEW[@]}" bash -c 'source "$1"; procy_require_env; procy_get_client_id_by_name dev1; procy_api_raw GET /clients' _ "${ROOT}/procy-utils.sh"
+assert_eq "its functions are there" "0:c1" "$RC:$(head -n 1 <<<"$OUT")"
+assert_contains "and ask the server" "$CURL_LOG" "GET https://new.example/api/v1/clients -u newuser:newpass"
+
+echo "# secrets that end with a line break"
+if go_only "secrets that end with a line break"; then
+    run PROCY_HOST=new.example PROCY_TOKEN=$'tok\r\n' "${CMD}/procy-clients.sh" --json
+    assert_contains "PROCY_TOKEN is used without it" "$RC:$CURL_LOG" "-H Bearer tok"
+    run PROCY_HOST=new.example PROCY_TOKEN=$'t\nok' "${CMD}/procy-clients.sh" --json
+    assert_eq "one in the middle is an error" "1::❌ Error: PROCY_TOKEN has a line break or another control character in it." "$RC:$CURL_LOG:$ERR"
+fi
+
 echo "# clients --json"
 run "${NEW[@]}" "${CMD}/procy-clients.sh" --json
 assert_eq "procy-clients --json exits 0 with PROCY_*" 0 "$RC"
@@ -1330,6 +1343,14 @@ assert_not_contains "and then every organization was searched" "$ERR" "could not
 run STUB_FLAKY="$LOOKUP" STUB_FLAKY_SEQ=ok,e7 "$P" tunnel far2
 assert_contains "a lasting failure names every organization that wasn't searched" "$ERR" "(Beta (o2): no answer, curl error 7, Gamma (o3): no answer, curl error 7)"
 assert_eq "the second one is tried once only" 6 "$(grep -c 'filter%5Bname' <<<"$CURL_LOG")"
+if go_only "a token that is refused in another organization"; then
+    jq '.org_tokens = {o2: {token: "orgtok-o2-77", expires: 4070908800}, o3: {token: "orgtok-o3-77", expires: 4070908800}}' \
+        "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+    run STUB_FLAKY="$LOOKUP" STUB_FLAKY_SEQ=ok,401 "$P" tunnel far2
+    assert_contains "a token refused in the search is said to be that organization's" "$RC:$ERR" "(HTTP 401) in organization o2: its token was revoked"
+    assert_eq "only that token is forgotten" '["o3"]' "$(jq -c '.org_tokens | keys' "${SESSION}")"
+    jq '.org_tokens = {}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+fi
 run STUB_FLAKY="GET */me/organizations" STUB_FLAKY_SEQ=e6 "$P" tunnel far2
 assert_eq "without the list of organizations there is one error" 1 "$(grep -c "Error:" <<<"$ERR")"
 assert_contains "which says that the server can't be reached" "$ERR" "Cannot reach srv.example (curl error 6)"
@@ -1547,7 +1568,7 @@ if go_only "the installer"; then
     missing=""
     for x in procy procy-{clients,ssh,rdp,scp,rsync,sshfs,tunnel,mount,unmount,mounts,status,metadata,credentials} \
         rport-{clients,ssh,scp,rsync,sshfs,tunnel,status,metadata}; do
-        [ "$(readlink "${WHOME}/.local/bin/${x}")" == "${WDIR}/bin/procy-drive" ] || missing+=" ${x}"
+        [ "$(readlink "${WHOME}/.local/bin/${x}")" == "${WDIR}/bin/procy" ] || missing+=" ${x}"
     done
     assert_eq "every command is the program" "" "$missing"
     assert_eq "and nothing else is installed" 22 "$(find "${WHOME}/.local/bin" -mindepth 1 | wc -l)"
@@ -1569,6 +1590,29 @@ if go_only "the installer"; then
     # A device's procy of 1.9.0 hands some commands on to this file.
     run "${NEW[@]}" PATH="$IPATH" PROCY_DRIVE_PROGRAM="${WDIR}/bin/procy-drive" PROCY_HANDOFF=1 bash "${WDIR}/cli/procy.sh" tunnel dev1
     assert_eq "the file that an older procy hands commands on to works" "0:admin|new.example|20001" "$RC:$OUT"
+    assert_eq "the name that drives of 1.9.0 are started with is the same program" same \
+        "$(cmp -s "${WDIR}/bin/procy" "${WDIR}/bin/procy-drive" && echo same)"
+    # A clone of another version gets its program, and leaves that of the commands.
+    CLONE2="${WORK}/clone2"
+    mkdir "$CLONE2"
+    cp "${ROOT}"/*.sh "$CLONE2"
+    printf '{\n  "version": "4.5.6"\n}\n' >"${CLONE2}/package.json"
+    mkdir "${WORK}/rel2" "${WORK}/clone2-bin"
+    printf '#!/bin/bash\n[ "$*" == "mounts --json" ] && echo "[]" || echo 4.5.6\n' >"${WORK}/rel2/procy-linux-amd64"
+    cp "${WORK}/rel2/procy-linux-amd64" "${WORK}/rel2/procy-linux-arm64"
+    (cd "${WORK}/rel2" && sha256sum procy-linux-* >checksums.txt)
+    cat >"${WORK}/clone2-bin/curl" <<'EOF2'
+#!/bin/bash
+while [ $# -gt 1 ]; do [ "$1" == -o ] && to="$2"; shift; done
+cp "${RELEASE}/${1##*/}" "$to"
+EOF2
+    chmod +x "${WORK}/clone2-bin/curl"
+    clone2() { "${web_env[@]}" PATH="${WORK}/clone2-bin:/usr/bin:/bin" RELEASE="${WORK}/rel2" "$@" 2>/dev/null; }
+    assert_eq "a clone of another version runs its program" 4.5.6 "$(clone2 bash "${CLONE2}/procy.sh" version)"
+    assert_eq "and the installed commands stay as they are" 1.2.3 "$(clone2 "${WHOME}/.local/bin/procy" version)"
+    clone2 bash "${CLONE2}/uninstall.sh" >/dev/null
+    assert_eq "removing the clone leaves the installed commands" "1.2.3 22" \
+        "$(clone2 "${WHOME}/.local/bin/procy" version) $(find "${WHOME}/.local/bin" -mindepth 1 | wc -l)"
     : >"${WDIR}/cli/old-file"
     web_install
     assert_eq "the installer updates" "0 no" "$? $([ -e "${WDIR}/cli/old-file" ] && echo yes || echo no)"
@@ -1578,7 +1622,7 @@ if go_only "the installer"; then
     cp "${ROOT}"/test/bash/*.sh "${WDIR}/cli/"
     for x in procy procy-ssh rport-ssh; do ln -s "${WDIR}/cli/${x}.sh" "${WHOME}/.local/bin/${x}"; done
     web_install
-    assert_eq "an update from the Bash commands replaces their links and files" "${WDIR}/bin/procy-drive ${WDIR}/bin/procy-drive no" \
+    assert_eq "an update from the Bash commands replaces their links and files" "${WDIR}/bin/procy ${WDIR}/bin/procy no" \
         "$(readlink "${WHOME}/.local/bin/procy") $(readlink "${WHOME}/.local/bin/rport-ssh") $(grep -q jq "${WDIR}/cli/procy-clients.sh" && echo yes || echo no)"
     mkdir "${WORK}/other-bin"
     printf '#!/bin/bash\n' >"${WORK}/other-bin/procy"
@@ -1594,8 +1638,12 @@ if go_only "the installer"; then
         assert_eq "what was installed before stays, and nothing else (${damaged})" "bin cli old-file" "$(ls "$WDIR" | paste -sd' ') $(ls "${WDIR}/cli" | grep old-file)"
         for x in "${REL}"/$damaged; do [ -e "${x}.good" ] && mv "${x}.good" "$x"; done
     done
+    ln -sfn "${WORK}/other-bin/procy" "${WHOME}/.local/bin/procy-rdp"
     "${web_env[@]}" bash "${WDIR}/cli/uninstall.sh" >"${WORK}/web.out" 2>&1
     assert_eq "uninstall.sh exits 0" 0 "$?"
+    assert_eq "it leaves a link to something else" "${WORK}/other-bin/procy" "$(readlink "${WHOME}/.local/bin/procy-rdp")"
+    rm "${WHOME}/.local/bin/procy-rdp"
+    assert_eq "and removes the program under both names" "" "$(find "${WDIR}/bin" -type f)"
     assert_eq "uninstall.sh takes its lines out of .bashrc" "" "$(grep -E 'procy|local/bin' "${WHOME}/.bashrc")"
     assert_eq "and removes all commands" "" "$(find "${WHOME}/.local/bin" -mindepth 1)"
     # A profile written by an old rport-scripts install is cleaned up too.

@@ -1,6 +1,6 @@
 #!/bin/bash
-# For a clone of this repository: runs the procy program, as the command of this file's name (see procy-utils.sh).
+# For a clone of this repository: runs the procy program, as the command of this file's name (see procy-run.sh).
 set -euo pipefail
-# shellcheck source=procy-utils.sh
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/procy-utils.sh"
+# shellcheck source=procy-run.sh
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/procy-run.sh"
 procy_run "$@"

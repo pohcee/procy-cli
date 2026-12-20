@@ -145,8 +145,12 @@ main() {
         fail "Couldn't write ${dir}."
     fi
     # A drive that is mapped goes on with the program it was started with.
-    mv -f "${TEMP}/${program}" "${base}/bin/procy-drive" || fail "Couldn't write ${base}/bin/procy-drive."
-    PROCY_PROGRAM="${base}/bin/procy-drive" "${dir}/install.sh"
+    mv -f "${TEMP}/${program}" "${base}/bin/procy" || fail "Couldn't write ${base}/bin/procy."
+    # The name that it had until 1.9.0: drives that were mapped at sign-in are started with it, and clones use it.
+    rm -f "${base}/bin/procy-drive"
+    ln "${base}/bin/procy" "${base}/bin/procy-drive" 2>/dev/null || cp "${base}/bin/procy" "${base}/bin/procy-drive" ||
+        fail "Couldn't write ${base}/bin/procy-drive."
+    PROCY_PROGRAM="${base}/bin/procy" "${dir}/install.sh"
 }
 
 main "$@"

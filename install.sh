@@ -57,7 +57,7 @@ main() {
             local script_filename
             script_filename=$(basename "${script_path}")
             # Don't install utility scripts as commands
-            if [[ "${script_filename}" == "procy-utils.sh" || "${script_filename}" == "rport-utils.sh" ]]; then
+            if [[ "${script_filename}" == "procy-utils.sh" || "${script_filename}" == "procy-run.sh" ]]; then
                 continue
             fi
             local command_name="${script_filename%.sh}"

@@ -8,6 +8,7 @@
 set -euo pipefail
 
 VERSION="$1"
+unset GOFLAGS # those of the person would be in the programs
 mkdir -p "$2"
 OUT="$(cd "$2" && pwd)"
 cd "$(dirname "${BASH_SOURCE[0]}")"

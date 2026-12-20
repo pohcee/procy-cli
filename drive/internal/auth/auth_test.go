@@ -145,3 +145,30 @@ func TestEndOfSession(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A secret that was read from a file may end with its line break.
+func TestLineBreaksOfSecrets(t *testing.T) {
+	setup(t)
+	t.Setenv("PROCY_HOST", "two.example.com")
+	header := func() (string, error) {
+		a, err := auth.Resolve(t.Context(), auth.Choice{})
+		if err != nil {
+			return "", err
+		}
+		h, err := a.Header(t.Context())
+		return h.Get("Authorization"), err
+	}
+	t.Setenv("PROCY_TOKEN", "tok\r\n")
+	h, err := header()
+	require.NoError(t, err)
+	require.Equal(t, "Bearer tok", h)
+	t.Setenv("PROCY_TOKEN", "to\nk")
+	_, err = header()
+	require.ErrorContains(t, err, "PROCY_TOKEN has a line break")
+	require.NotContains(t, err.Error(), "to\nk")
+	t.Setenv("PROCY_TOKEN", "")
+	t.Setenv("PROCY_CREDENTIALS", "u:p=w\n")
+	h, err = header()
+	require.NoError(t, err)
+	require.Equal(t, "Basic dTpwPXc=", h)
+}

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 // The real network: test/run.sh uses a stub in its place.
 
 func clean(t *testing.T) {
-	for _, name := range []string{"PROCY_CA_FILE", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "PROCY_CURL_TRIES"} {
+	for _, name := range []string{"PROCY_CA_FILE", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy",
+		"NO_PROXY", "no_proxy", "CURL_CA_BUNDLE", "PROCY_CURL_TRIES"} {
 		t.Setenv(name, "")
 	}
 }
@@ -136,6 +138,24 @@ func TestProxyRefuses(t *testing.T) {
 	require.False(t, ne.Passing())
 	require.Equal(t, 1, n, "a proxy that refuses isn't asked again")
 	require.Contains(t, CantReach("procy.example.com", err).Error(), "refused the connection (407)")
+}
+
+// A setting of this computer that can't be used is said, and isn't tried again.
+func TestUnusableSettings(t *testing.T) {
+	clean(t)
+	for _, name := range []string{"HTTPS_PROXY", "ALL_PROXY"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "socks4://127.0.0.1:1")
+			var said strings.Builder
+			_, err := Request{Method: "GET", Host: "procy.example.com", Path: "/x", Notice: &said}.Do(context.Background())
+			var ne *NetError
+			require.ErrorAs(t, err, &ne)
+			require.False(t, ne.Passing())
+			require.Empty(t, said.String())
+			require.Equal(t, "Cannot reach procy.example.com ("+name+": procy can use http, https, socks5 and socks5h proxies, not socks4).",
+				CantReach("procy.example.com", err).Error())
+		})
+	}
 }
 
 func TestRequestGivesUpOnSilence(t *testing.T) {

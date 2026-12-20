@@ -56,7 +56,13 @@ type NetError struct {
 	Err  error
 }
 
-func (e *NetError) Error() string { return fmt.Sprintf("curl error %d", e.Code) }
+func (e *NetError) Error() string {
+	var setting *netcfg.SettingError
+	if errors.As(e.Err, &setting) {
+		return setting.Error() // this computer's, so the person can do something about it
+	}
+	return fmt.Sprintf("curl error %d", e.Code)
+}
 func (e *NetError) Unwrap() error { return e.Err }
 
 // Passing tells whether another try may help (not e.g. with 60, a certificate that isn't trusted).
@@ -227,6 +233,8 @@ func curlCode(err error, timedOut, reading bool) int {
 	var dns *net.DNSError
 	var cert *netcfg.CertError
 	var proxy *netcfg.ProxyError
+	var socks *netcfg.SocksError
+	var setting *netcfg.SettingError
 	var verify *tls.CertificateVerificationError
 	var unknown x509.UnknownAuthorityError
 	var record tls.RecordHeaderError
@@ -238,6 +246,13 @@ func curlCode(err error, timedOut, reading bool) int {
 		return 28
 	case errors.As(err, &cert), errors.As(err, &verify), errors.As(err, &unknown):
 		return 60
+	case errors.As(err, &setting):
+		return 97
+	case errors.As(err, &socks):
+		if socks.Reply == 2 { // not allowed
+			return 97
+		}
+		return 7
 	case errors.As(err, &proxy):
 		return 97 // a proxy that refuses won't change its mind
 	case errors.As(err, &record), errors.As(err, &alert):
@@ -349,10 +364,13 @@ func NoAnswer(message string, err error) error {
 	}
 	var cert *netcfg.CertError
 	var proxy *netcfg.ProxyError
+	var socks *netcfg.SocksError
 	if errors.As(err, &cert) {
 		message += "\n" + plain.Text(cert.Error())
 	} else if errors.As(err, &proxy) {
 		message += "\n" + plain.Text(proxy.Error())
+	} else if errors.As(err, &socks) {
+		message += "\n" + plain.Text(socks.Error())
 	}
 	return &Fail{Status: 1, Message: message}
 }

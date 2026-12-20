@@ -40,7 +40,11 @@ func Resolve(ctx context.Context, c auth.Choice, stderr io.Writer) (*Login, erro
 	profile := cmp.Or(c.Profile, os.Getenv("PROCY_PROFILE"))
 	host := auth.Env("HOST")
 	l := &Login{Notice: stderr}
-	creds, token := auth.Env("CREDENTIALS"), os.Getenv("PROCY_TOKEN")
+	creds := auth.Credentials()
+	token, err := auth.EnvToken()
+	if err != nil {
+		return nil, Failf("%v.", err)
+	}
 	if creds != "" || token != "" {
 		name := "PROCY_CREDENTIALS"
 		l.From, l.Kind, l.Secret = auth.FromCredentials, Basic, creds

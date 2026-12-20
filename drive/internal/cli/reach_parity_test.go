@@ -262,7 +262,8 @@ func TestParityTunnelElsewhere(t *testing.T) {
 	delete(calls, "answer ")
 	for i, flaky := range []string{
 		"GET */me/organizations|e6", "GET */me/organizations|500", "GET */me/organizations|403", "POST *|e7", "POST *|403,ok", "POST *|401",
-		"GET *filter*|ok,e7", "GET *filter*|ok,403,ok", "GET *filter*|ok,401", "GET *filter*|ok,ok,500",
+		"GET *filter*|ok,e7", "GET *filter*|ok,403,ok", "GET *filter*|ok,ok,500",
+		// not "ok,401": the Bash command blamed the session for the refused token of another organization (test/run.sh has it)
 	} {
 		glob, seq, _ := strings.Cut(flaky, "|")
 		for _, typed := range []string{"", "y"} {

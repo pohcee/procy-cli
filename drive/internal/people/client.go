@@ -100,7 +100,9 @@ func (l *Login) elsewhere(ctx context.Context, name, endpoint string) (string, e
 		if err != nil {
 			return "", err
 		}
-		if err := l.Fatal(a.Status); err != nil {
+		there := *l // what is wrong is in that organization: its token is forgotten, not that of this one
+		there.Org = o.ID
+		if err := there.Fatal(a.Status); err != nil {
 			return "", err
 		}
 		if !a.OK() {

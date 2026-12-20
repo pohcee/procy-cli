@@ -1,4 +1,4 @@
-// Package netcfg is how procy reaches the Procy server: through the proxy of HTTPS_PROXY, HTTP_PROXY and NO_PROXY
+// Package netcfg is how procy reaches the Procy server: through the proxy of HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and NO_PROXY
 // (or, on Windows, the static proxy of Internet Options), trusting the system's certificates and those of
 // PROCY_CA_FILE, as a proxy that inspects HTTPS needs.
 package netcfg
@@ -43,24 +43,38 @@ func network(ctx context.Context) string {
 	return "tcp"
 }
 
+// SettingError is a setting of this computer that can't be used. Trying again doesn't help.
+type SettingError struct{ Err error }
+
+func (e *SettingError) Error() string { return e.Err.Error() }
+func (e *SettingError) Unwrap() error { return e.Err }
+
+func badSetting(format string, args ...any) error { return &SettingError{fmt.Errorf(format, args...)} }
+
 // TLS returns the TLS settings for the Procy server: TLS 1.2 or later, the system's certificates, and those of the
-// PEM file PROCY_CA_FILE.
+// PEM file PROCY_CA_FILE, or else of CURL_CA_BUNDLE, which people set for the commands when those used curl.
 func TLS() (*tls.Config, error) {
 	c := &tls.Config{MinVersion: tls.VersionTLS12}
 	path := os.Getenv("PROCY_CA_FILE")
-	if path == "" {
-		return c, nil
+	ours := path != ""
+	if !ours {
+		if path = os.Getenv("CURL_CA_BUNDLE"); path == "" {
+			return c, nil
+		}
 	}
 	b, err := os.ReadFile(path) //nolint:gosec // G304: the person names it
-	if err != nil {
-		return nil, fmt.Errorf("PROCY_CA_FILE: %w", err)
+	if err != nil && ours {
+		return nil, badSetting("PROCY_CA_FILE: %w", err)
 	}
 	roots, err := x509.SystemCertPool()
 	if err != nil || roots == nil {
 		roots = x509.NewCertPool()
 	}
 	if !roots.AppendCertsFromPEM(b) {
-		return nil, fmt.Errorf("PROCY_CA_FILE: %s has no certificate (PEM)", path)
+		if !ours {
+			return c, nil // it is curl's setting: what it lacks is no reason to stop
+		}
+		return nil, badSetting("PROCY_CA_FILE: %s has no certificate (PEM)", path)
 	}
 	c.RootCAs = roots
 	return c, nil
@@ -95,7 +109,7 @@ func Proxy() func(*http.Request) (*url.URL, error) {
 }
 
 // ProxyFor returns the proxy for an address (http, https, ws or wss), or nil. The environment is read each time:
-// HTTPS_PROXY for https and wss, HTTP_PROXY for http and ws, either in upper or lower case, and NO_PROXY. Without
+// HTTPS_PROXY for https and wss, HTTP_PROXY for http and ws, else ALL_PROXY, in upper or lower case, and NO_PROXY. Without
 // them, on Windows, the static proxy of Internet Options. This computer itself is never reached through a proxy.
 func ProxyFor(u *url.URL) (*url.URL, error) {
 	secure := u.Scheme == "https" || u.Scheme == "wss"
@@ -107,6 +121,10 @@ func ProxyFor(u *url.URL) (*url.URL, error) {
 		name = "HTTPS_PROXY"
 	}
 	raw := env(name)
+	if raw == "" {
+		name = "ALL_PROXY"
+		raw = env(name)
+	}
 	if raw == "" {
 		if env("HTTPS_PROXY")+env("HTTP_PROXY") == "" {
 			return system().proxyFor(u), nil
@@ -132,16 +150,13 @@ func parseProxy(name, raw string) (*url.URL, error) {
 	}
 	p, err := url.Parse(raw)
 	if err != nil || p.Host == "" {
-		return nil, fmt.Errorf("%s isn't the address of a proxy, such as http://proxy.example:3128", name)
+		return nil, badSetting("%s isn't the address of a proxy, such as http://proxy.example:3128", name)
 	}
-	if p.Scheme != "http" && p.Scheme != "https" {
-		return nil, fmt.Errorf("%s: procy can use http and https proxies, not %s", name, p.Scheme)
+	port := map[string]string{"http": "80", "https": "443", "socks5": "1080", "socks5h": "1080", "socks": "1080"}[p.Scheme]
+	if port == "" {
+		return nil, badSetting("%s: procy can use http, https, socks5 and socks5h proxies, not %s", name, p.Scheme)
 	}
 	if p.Port() == "" {
-		port := "80"
-		if p.Scheme == "https" {
-			port = "443"
-		}
 		p.Host = net.JoinHostPort(p.Hostname(), port)
 	}
 	return p, nil
@@ -380,6 +395,14 @@ func connect(ctx context.Context, p *url.URL, addr string) (net.Conn, error) {
 		case <-done:
 		}
 	}()
+	if strings.HasPrefix(p.Scheme, "socks") {
+		if err := socks(ctx, c, p, addr); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		_ = c.SetDeadline(time.Time{})
+		return c, nil
+	}
 	req := "CONNECT " + addr + " HTTP/1.1\r\nHost: " + addr + "\r\nUser-Agent: procy-cli\r\n"
 	if p.User != nil {
 		pass, _ := p.User.Password()

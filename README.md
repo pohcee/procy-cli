@@ -31,7 +31,7 @@ procy login --host procy.yourcompany.com    # your own server
 ```
 
 This installs the newest release for you alone, without an administrator. On Linux, macOS and FreeBSD, every command in
-`~/.local/bin` is a link to the program `~/.local/share/procy/bin/procy-drive`, with completion for bash and zsh. The
+`~/.local/bin` is a link to the program `~/.local/share/procy/bin/procy`, with completion for bash and zsh. The
 installer needs `curl` and `tar`. Some commands use programs of the system: `ssh`, `scp`, `rsync`, `sshfs` and, for
 [drives](#procy-mount-procy-unmount-procy-mounts) (only on Linux and Windows), FUSE 3. The installer tells which are missing. With
 `PROCY_INSTALL_PACKAGES=yes` it installs them with the package manager of Debian, Ubuntu, Fedora, openSUSE, Arch and
