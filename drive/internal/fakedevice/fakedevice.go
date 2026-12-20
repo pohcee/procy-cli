@@ -62,11 +62,11 @@ func (e exitErr) ExitCode() int { return int(e) }
 func New(t *testing.T, goos string) *Device {
 	d := &Device{Root: t.TempDir(), Programs: map[string]bool{}, Owners: map[string]int{}, answers: map[string]Answer{}}
 	d.System = devicesvc.System{
-		GOOS: goos,
-		Root: d.Root,
-		Run:  d.run,
-		Has:  func(name string) bool { return d.Programs[name] },
-		SCM:  func() devicesvc.Manager { return scm{d} },
+		GOOS:    goos,
+		Root:    d.Root,
+		Run:     d.run,
+		Has:     func(name string) bool { return d.Programs[name] },
+		SCM:     func() devicesvc.Manager { return scm{d} },
 		IsAdmin: func() bool { return d.Admin },
 		Owner:   func(path string) int { return d.Owners[path] },
 	}

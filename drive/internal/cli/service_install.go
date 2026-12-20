@@ -144,4 +144,3 @@ func (a *app) installConfig(ctx context.Context, s devicesvc.System, paths devic
 	a.say("The Procy client is running.")
 	return nil
 }
-

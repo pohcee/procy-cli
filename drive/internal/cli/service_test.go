@@ -95,7 +95,7 @@ func TestServiceStatus(t *testing.T) {
 	require.NotContains(t, out, "SECRET")
 
 	var j struct {
-		Client struct{ Version, Path, Manager string }
+		Client          struct{ Version, Path, Manager string }
 		Service, Config string
 		LastUpdate      map[string]string `json:"last_update"`
 	}
