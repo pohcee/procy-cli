@@ -22,6 +22,7 @@ var Version = "dev"
 
 type app struct {
 	name     string // as it was called
+	called   string // the name of a command that the program was called by, such as /usr/bin/procy-ssh
 	in       io.Reader
 	out, err io.Writer
 	choice   auth.Choice
@@ -121,7 +122,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prepareTerminal()
-	a := &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
+	a := newApp(stdin, stdout, stderr)
+	return a.exitCode(ctx, a.run(ctx, args))
+}
+
+func newApp(stdin io.Reader, stdout, stderr io.Writer) *app {
+	return &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
+}
+
+// runApp is run for an app that is set up already.
+func runApp(a *app, args []string) int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	prepareTerminal()
 	return a.exitCode(ctx, a.run(ctx, args))
 }
 
@@ -137,6 +150,9 @@ func (a *app) exitCode(ctx context.Context, err error) int {
 		return 2
 	case ctx.Err() != nil:
 		return 130
+	}
+	if code, ok := a.peopleFail(err); ok {
+		return code
 	}
 	a.note("Error: %s", plain(err.Error())) // it may carry a text of the server
 	var ce *connect.Error
@@ -286,6 +302,13 @@ func (a *app) run(ctx context.Context, args []string) error {
 	command, rest := rest[0], rest[1:]
 	if hiddenCommand(command) {
 		return a.hidden(ctx, command, rest)
+	}
+	if do, ok := a.peopleCommands()[command]; ok { // people.go
+		return do(ctx, rest)
+	} else if len(rest) == 1 && command == "help" {
+		if do, ok := a.peopleCommands()[rest[0]]; ok {
+			return do(ctx, []string{"--help"})
+		}
 	}
 	if do, ok := a.deviceCommands()[command]; ok { // clients, ssh, scp and rdp: ssh.go
 		return do(ctx, rest)

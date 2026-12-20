@@ -148,7 +148,7 @@ func (a *Auth) Refused() bool {
 		return false
 	}
 	again := false
-	_ = change(func(s *Session) {
+	_ = Change(func(s *Session) {
 		if _, ok := s.Tokens[a.Org]; ok {
 			delete(s.Tokens, a.Org)
 			again = true
@@ -221,7 +221,7 @@ type Session struct {
 	ExpiresAt string           `json:"expires_at,omitempty"`
 	Default   string           `json:"default_organization"`
 	Orgs      []Org            `json:"organizations,omitempty"`
-	Tokens    map[string]token `json:"org_tokens"`
+	Tokens    map[string]Token `json:"org_tokens"`
 
 	rest map[string]json.RawMessage
 }
@@ -232,7 +232,8 @@ type Org struct {
 	Name string `json:"name"`
 }
 
-type token struct {
+// Token is one for an organization.
+type Token struct {
 	Token   string `json:"token"`
 	Expires int64  `json:"expires"`
 }
@@ -252,7 +253,15 @@ func SessionTime() time.Time {
 	return st.ModTime()
 }
 
-func load() (*Session, error) {
+// UnreadableError is for a session file that isn't one.
+type UnreadableError struct{ Path string }
+
+func (e *UnreadableError) Error() string {
+	return e.Path + " can't be read: run procy login again"
+}
+
+// Load returns the stored session, also if it is over.
+func Load() (*Session, error) {
 	path, err := sessionFile()
 	if err != nil {
 		return nil, err
@@ -266,7 +275,7 @@ func load() (*Session, error) {
 	}
 	s := &Session{}
 	if json.Unmarshal(b, s) != nil || s.Token == "" || s.Host == "" {
-		return nil, fmt.Errorf("%s can't be read: run procy login again", path)
+		return nil, &UnreadableError{Path: path}
 	}
 	_ = json.Unmarshal(b, &s.rest)
 	return s, nil
@@ -274,7 +283,7 @@ func load() (*Session, error) {
 
 // LastHost returns the server of the stored session, also if it is over.
 func LastHost() string {
-	s, err := load()
+	s, err := Load()
 	if err != nil {
 		return ""
 	}
@@ -283,7 +292,7 @@ func LastHost() string {
 
 // ReadSession returns the stored session if it isn't over.
 func ReadSession() (*Session, error) {
-	s, err := load()
+	s, err := Load()
 	if err == nil && s.Expires <= time.Now().Unix()+60 {
 		return nil, ErrSignedOut
 	}
@@ -326,10 +335,10 @@ func (s *Session) write() error {
 	return secret.Write(path, append(b, '\n'))
 }
 
-// change reads the session, changes and writes it, while no other command can.
-func change(do func(*Session)) error {
+// Change reads the session, changes and writes it, while no other command can.
+func Change(do func(*Session)) error {
 	return locked(func() error {
-		s, err := load()
+		s, err := Load()
 		if err != nil {
 			return err
 		}
@@ -341,7 +350,7 @@ func change(do func(*Session)) error {
 // SaveSession replaces the session, and returns the one that was there.
 func SaveSession(s *Session) (old *Session, _ error) {
 	return old, locked(func() error {
-		old, _ = load()
+		old, _ = Load()
 		return s.write()
 	})
 }
@@ -353,7 +362,7 @@ func DropSession() (old *Session, _ error) {
 		if err != nil {
 			return err
 		}
-		old, _ = load()
+		old, _ = Load()
 		if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -384,11 +393,11 @@ func (s *Session) tokenFor(ctx context.Context, org string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_ = change(func(s *Session) {
+	_ = Change(func(s *Session) {
 		if s.Tokens == nil {
-			s.Tokens = map[string]token{}
+			s.Tokens = map[string]Token{}
 		}
-		s.Tokens[org] = token{Token: t, Expires: now.Unix() + lifetime}
+		s.Tokens[org] = Token{Token: t, Expires: now.Unix() + lifetime}
 	})
 	return t, nil
 }
@@ -424,7 +433,7 @@ func (s *Session) FetchOrgs(ctx context.Context) ([]Org, error) {
 		return nil, err
 	}
 	s.Orgs = orgs
-	return orgs, change(func(s *Session) { s.Orgs = orgs })
+	return orgs, Change(func(s *Session) { s.Orgs = orgs })
 }
 
 func (s *Session) findOrg(ctx context.Context, name string) (string, error) {

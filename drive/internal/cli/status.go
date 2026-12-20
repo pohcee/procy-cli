@@ -16,9 +16,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/devicesvc"
+	"github.com/pohcee/procy-cli/drive/internal/people"
 	"github.com/pohcee/procy-server/share/switches"
 )
 
@@ -83,35 +83,23 @@ func (a *app) status(ctx context.Context, p *params) error {
 	return nil
 }
 
-// serverStatus prints .data of GET /status, as procy-status.sh does with jq.
+// serverStatus prints .data of GET /status.
 func (a *app) serverStatus(ctx context.Context) error {
-	au, err := auth.Resolve(ctx, a.choice)
+	l, err := a.signIn(ctx)
 	if err != nil {
 		return err
 	}
-	var raw json.RawMessage
-	for {
-		s, err := au.Server(ctx)
-		if err != nil {
-			return err
-		}
-		err = s.Get(ctx, "/status", &raw)
-		if api.Status(err) != 401 {
-			if err != nil {
-				return err
-			}
-			break
-		}
-		if !au.Refused() {
-			return au.Why()
-		}
-	}
-	out, err := likeJQ(raw)
+	answer, err := l.Get(ctx, "/status")
 	if err != nil {
 		return err
 	}
-	a.say("%s", out)
-	return nil
+	var v struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(answer.Body, &v); err != nil {
+		return people.Failf("Unexpected answer from %s for /status.", l.Host)
+	}
+	return a.printJQ(v.Data)
 }
 
 var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
