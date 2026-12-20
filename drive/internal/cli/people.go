@@ -15,7 +15,7 @@ import (
 // The commands for people that were Bash once (procy-*.sh). They take their arguments as they are, print what the Bash
 // ones printed, and fail with the errors of internal/people. Each file that has some adds its own list here.
 func (a *app) peopleCommands() map[string]func(context.Context, []string) error {
-	all := map[string]func(context.Context, []string) error{}
+	all := map[string]func(context.Context, []string) error{"completion": a.completion}
 	for _, some := range []map[string]func(context.Context, []string) error{a.accountCommands(), a.reachCommands()} {
 		maps.Copy(all, some)
 	}
