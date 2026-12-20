@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -30,24 +29,6 @@ func onDevice(t *testing.T, goos string) *fakedevice.Device {
 	t.Setenv("PROCY_NO_SUDO", "")
 	t.Cleanup(func() { deviceSystem, isTerminal, executable = old, oldTerm, oldExe })
 	return d
-}
-
-// syncBuffer is written by a command while the test reads it.
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
 }
 
 // command runs one of the commands that P8 registers in cli.go, as Main would, and returns all it printed and the

@@ -20,7 +20,7 @@ import (
 
 var update = flag.Bool("update", false, "write the golden files")
 
-func status(args ...string) (string, int) {
+func procyStatus(args ...string) (string, int) {
 	return command(context.Background(), func(a *app) func(context.Context, *params) error { return a.status }, args...)
 }
 
@@ -63,7 +63,7 @@ func TestStatusLaptopSignedIn(t *testing.T) {
 	d := onDevice(t, "linux")
 	onComputer(t, "jason-laptop")
 	signedInAs(t)
-	out, code := status("--switches")
+	out, code := procyStatus("--switches")
 	require.Equal(t, 0, code, out)
 	golden(t, "laptop", strings.ReplaceAll(out, hostOf(t), "procy.example"))
 	require.Empty(t, d.Calls(), "no device files, no service manager")
@@ -75,7 +75,7 @@ func TestStatusDevice(t *testing.T) {
 	onComputer(t, "pacs-gateway")
 	d.Install(t, "systemd", "0.30.3")
 	d.Write(t, "/var/lib/rport-update/status.json", lastUpdate, 0o644)
-	out, code := status("--switches")
+	out, code := procyStatus("--switches")
 	require.Equal(t, 0, code, out)
 	golden(t, "device", out)
 }
@@ -89,10 +89,10 @@ func TestStatusDeviceAsUser(t *testing.T) {
 	d.Install(t, "systemd", "0.30.3")
 	d.Write(t, "/var/lib/rport-update/status.json", lastUpdate, 0o644)
 	require.NoError(t, os.Chmod(d.System.Path("/etc/rport/rport.conf"), 0o000))
-	out, code := status("--switches")
+	out, code := procyStatus("--switches")
 	require.Equal(t, 0, code, out)
 	golden(t, "device-user", out)
-	out, code = status("--switches", "--json")
+	out, code = procyStatus("--switches", "--json")
 	require.Equal(t, 0, code, out)
 	var j map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &j))
@@ -106,7 +106,7 @@ func TestStatusBoth(t *testing.T) {
 	onComputer(t, "pacs-gateway")
 	signedInAs(t)
 	d.Install(t, "systemd", "0.30.3")
-	out, code := status("--switches")
+	out, code := procyStatus("--switches")
 	require.Equal(t, 0, code, out)
 	golden(t, "both", strings.ReplaceAll(out, hostOf(t), "procy.example"))
 }
@@ -118,7 +118,7 @@ func TestStatusNeverShowsSecret(t *testing.T) {
 	for _, conf := range []string{fakedevice.PairedConf, strings.Replace(fakedevice.PairedConf, `"ci_abc:SECRET-PASSWORD"`, `"ci_abc:SECRET-PASSWORD`, 1)} {
 		d.Write(t, "/etc/rport/rport.conf", conf, 0o640)
 		for _, args := range [][]string{{"--switches"}, {"--switches", "--json"}} {
-			out, _ := status(args...)
+			out, _ := procyStatus(args...)
 			require.NotContains(t, out, "SECRET", args)
 		}
 		for _, args := range [][]string{{"status"}, {"status", "--json"}} {
@@ -126,7 +126,7 @@ func TestStatusNeverShowsSecret(t *testing.T) {
 			require.NotContains(t, out, "SECRET", args)
 		}
 	}
-	out, _ := status("--switches")
+	out, _ := procyStatus("--switches")
 	require.Contains(t, out, "line 3", "a broken config says where")
 }
 
@@ -136,7 +136,7 @@ func TestStatusJSON(t *testing.T) {
 	onComputer(t, "pacs-gateway")
 	d.Install(t, "systemd", "0.30.3")
 	d.Write(t, "/var/lib/rport-update/status.json", lastUpdate, 0o644)
-	out, code := status("--switches", "--json")
+	out, code := procyStatus("--switches", "--json")
 	require.Equal(t, 0, code, out)
 	var j struct {
 		Computer   string `json:"computer"`
@@ -186,24 +186,24 @@ func TestStatusServer(t *testing.T) {
 	s, _ := setup(t)
 	signIn(t, s)
 	want := "{\n  \"capabilities\": {\n    \"drives\": true\n  }\n}\n"
-	out, code := status()
+	out, code := procyStatus()
 	require.Equal(t, 0, code, out)
 	require.Equal(t, want, out)
-	out, code = status("--server")
+	out, code = procyStatus("--server")
 	require.Equal(t, 0, code, out)
 	require.Equal(t, want, out)
-	_, code = status("--server", "--switches")
+	_, code = procyStatus("--server", "--switches")
 	require.Equal(t, 2, code)
 }
 
 func TestStatusNoServerCall(t *testing.T) {
 	onDevice(t, "linux")
 	onComputer(t, "x")
-	out, code := status("--switches")
+	out, code := procyStatus("--switches")
 	require.Equal(t, 0, code, out)
 	require.Contains(t, out, "Nobody is signed in to Procy here.")
 	signedInAs(t) // fails the test if the server is asked
-	_, code = status("--switches", "--json")
+	_, code = procyStatus("--switches", "--json")
 	require.Equal(t, 0, code)
 }
 
