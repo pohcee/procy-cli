@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,7 +111,7 @@ func TestOtherOrganization(t *testing.T) {
 }
 
 func TestEndOfSession(t *testing.T) {
-	s, api, dir := setup(t)
+	s, _, dir := setup(t)
 	signIn(t, s.URL)
 	// What another version wrote stays.
 	path := filepath.Join(dir, "session.json")
@@ -134,13 +133,7 @@ func TestEndOfSession(t *testing.T) {
 	require.NoError(t, err)
 	old, err := auth.DropSession()
 	require.NoError(t, err)
-	done, all := old.Revoke(t.Context())
-	require.Equal(t, 2, done)
-	require.Equal(t, 2, all)
-	api.Change(func() {
-		slices.Sort(api.Revoked)
-		require.Equal(t, []string{"minted-1", "session"}, api.Revoked)
-	})
+	require.Equal(t, []string{"session", "minted-1"}, old.AllTokens(), "what a logout revokes (TestLogoutRevokesAll)")
 	old, err = auth.DropSession()
 	require.NoError(t, err)
 	require.Nil(t, old)
@@ -151,4 +144,31 @@ func TestEndOfSession(t *testing.T) {
 	if !errors.Is(err, auth.ErrSignedOut) {
 		t.Error(err)
 	}
+}
+
+// A secret that was read from a file may end with its line break.
+func TestLineBreaksOfSecrets(t *testing.T) {
+	setup(t)
+	t.Setenv("PROCY_HOST", "two.example.com")
+	header := func() (string, error) {
+		a, err := auth.Resolve(t.Context(), auth.Choice{})
+		if err != nil {
+			return "", err
+		}
+		h, err := a.Header(t.Context())
+		return h.Get("Authorization"), err
+	}
+	t.Setenv("PROCY_TOKEN", "tok\r\n")
+	h, err := header()
+	require.NoError(t, err)
+	require.Equal(t, "Bearer tok", h)
+	t.Setenv("PROCY_TOKEN", "to\nk")
+	_, err = header()
+	require.ErrorContains(t, err, "PROCY_TOKEN has a line break")
+	require.NotContains(t, err.Error(), "to\nk")
+	t.Setenv("PROCY_TOKEN", "")
+	t.Setenv("PROCY_CREDENTIALS", "u:p=w\n")
+	h, err = header()
+	require.NoError(t, err)
+	require.Equal(t, "Basic dTpwPXc=", h)
 }

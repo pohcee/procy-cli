@@ -1,9 +1,9 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
+	"github.com/pohcee/procy-server/share/switches"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -21,7 +21,7 @@ import (
 var update = flag.Bool("update", false, "write the golden files")
 
 func procyStatus(args ...string) (string, int) {
-	return command(context.Background(), func(a *app) func(context.Context, *params) error { return a.status }, args...)
+	return procy(append([]string{"status"}, args...)...)
 }
 
 func golden(t *testing.T, name, got string) {
@@ -97,6 +97,40 @@ func TestStatusDeviceAsUser(t *testing.T) {
 	var j map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &j))
 	require.Equal(t, "partial", j["details"])
+	require.Nil(t, j["be_managed"].(map[string]any)["on"])
+}
+
+// A user who can't read rport.conf gets the switches the client wrote itself, of the installed version only.
+func TestStatusDeviceAsUserFromTheClientsReport(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	d := onDevice(t, "linux")
+	onComputer(t, "pacs-gateway")
+	d.Install(t, "systemd", "0.30.3")
+	require.NoError(t, os.Chmod(d.System.Path("/etc/rport/rport.conf"), 0o000))
+	report := func(version string) {
+		b, err := switches.NewReport(switches.Device{Paired: true, Server: "https://connect.procy.example", Commands: true}, version).JSON()
+		require.NoError(t, err)
+		d.Write(t, "/var/lib/rport/"+switches.ReportFile, string(b), 0o644)
+	}
+	status := func() map[string]any {
+		out, code := procyStatus("--switches", "--json")
+		require.Equal(t, 0, code, out)
+		var j map[string]any
+		require.NoError(t, json.Unmarshal([]byte(out), &j))
+		return j
+	}
+
+	report("0.30.3")
+	j := status()
+	require.NotEqual(t, "partial", j["details"], j)
+	require.Equal(t, true, j["be_managed"].(map[string]any)["on"], j)
+
+	// a report of another version is old: partial again
+	report("0.30.2")
+	j = status()
+	require.Equal(t, "partial", j["details"], j)
 	require.Nil(t, j["be_managed"].(map[string]any)["on"])
 }
 

@@ -30,7 +30,8 @@ import (
 
 // clean empties the proxy settings of the environment.
 func clean(t *testing.T) {
-	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "PROCY_CA_FILE"} {
+	for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy", "PROCY_CA_FILE",
+		"ALL_PROXY", "all_proxy", "CURL_CA_BUNDLE"} {
 		t.Setenv(name, "")
 	}
 	old := system
@@ -264,9 +265,11 @@ func TestProxyChoice(t *testing.T) {
 		}
 		require.Equal(t, want, got, target)
 	}
-	t.Setenv("HTTPS_PROXY", "socks5://x:1080")
+	t.Setenv("HTTPS_PROXY", "socks4://x:1080")
 	_, err := ProxyFor(&url.URL{Scheme: "https", Host: "procy.example"})
-	require.ErrorContains(t, err, "socks5")
+	require.ErrorContains(t, err, "HTTPS_PROXY: procy can use http, https, socks5 and socks5h proxies, not socks4")
+	var setting *SettingError
+	require.ErrorAs(t, err, &setting)
 	req := httptest.NewRequest(http.MethodGet, "http://procy.example/", nil)
 	got, err := Proxy()(req)
 	require.NoError(t, err)

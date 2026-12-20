@@ -1,11 +1,11 @@
 package cli
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/pohcee/procy-cli/drive/internal/devicesvc"
+	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
 // deviceAccounts are the accounts the device client runs as: rport, and the User= of its systemd unit (the
@@ -38,5 +38,5 @@ func notDeviceAccount() error {
 	} else if !slices.Contains(deviceAccounts(deviceSystem), name) {
 		return nil
 	}
-	return fmt.Errorf("procy login doesn't run as the device client's account (%s). Sign in as yourself", name)
+	return people.Failf("procy login doesn't run as the device client's account (%s). Sign in as yourself.", name)
 }

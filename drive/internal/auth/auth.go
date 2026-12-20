@@ -7,7 +7,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -48,6 +47,18 @@ type Auth struct {
 // Env returns a PROCY_ setting, or the older RPORT_ one.
 func Env(name string) string { return cmp.Or(os.Getenv("PROCY_"+name), os.Getenv("RPORT_"+name)) }
 
+// Credentials is PROCY_CREDENTIALS without line breaks at its end, which a file that it was read from may have had.
+func Credentials() string { return strings.TrimRight(Env("CREDENTIALS"), "\r\n") }
+
+// EnvToken is PROCY_TOKEN, as Credentials. One with other control characters can't be sent.
+func EnvToken() (string, error) {
+	token := strings.TrimRight(os.Getenv("PROCY_TOKEN"), "\r\n")
+	if strings.ContainsFunc(token, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+		return "", errors.New("PROCY_TOKEN has a line break or another control character in it")
+	}
+	return token, nil
+}
+
 // ConfigDir is where the procy commands keep their files.
 func ConfigDir() (string, error) {
 	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
@@ -67,7 +78,11 @@ func Resolve(ctx context.Context, c Choice) (*Auth, error) {
 	host := cmp.Or(c.Host, os.Getenv("PROCY_HOST_ARG"))
 	envHost := Env("HOST")
 	var a *Auth
-	switch creds, token := Env("CREDENTIALS"), os.Getenv("PROCY_TOKEN"); {
+	token, err := EnvToken()
+	if err != nil {
+		return nil, err
+	}
+	switch creds := Credentials(); {
 	case creds != "":
 		a = &Auth{From: FromCredentials, Secret: creds, Host: cmp.Or(host, envHost)}
 	case token != "":
@@ -148,7 +163,7 @@ func (a *Auth) Refused() bool {
 		return false
 	}
 	again := false
-	_ = change(func(s *Session) {
+	_ = Change(func(s *Session) {
 		if _, ok := s.Tokens[a.Org]; ok {
 			delete(s.Tokens, a.Org)
 			again = true
@@ -210,157 +225,6 @@ func readProfile(name string) (host, creds string, err error) {
 	return host, creds, nil
 }
 
-// Session is what procy login stored. The Bash commands use the same file.
-type Session struct {
-	Version   int              `json:"version"`
-	Host      string           `json:"host"`
-	Username  string           `json:"username"`
-	Token     string           `json:"token"`
-	Org       string           `json:"organization"`
-	Expires   int64            `json:"expires"`
-	ExpiresAt string           `json:"expires_at,omitempty"`
-	Default   string           `json:"default_organization"`
-	Orgs      []Org            `json:"organizations,omitempty"`
-	Tokens    map[string]token `json:"org_tokens"`
-
-	rest map[string]json.RawMessage
-}
-
-// Org is an organization of the user.
-type Org struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
-
-type token struct {
-	Token   string `json:"token"`
-	Expires int64  `json:"expires"`
-}
-
-func sessionFile() (string, error) {
-	dir, err := ConfigDir()
-	return filepath.Join(dir, "session.json"), err
-}
-
-// SessionTime returns when the session was last changed, to notice a new sign-in.
-func SessionTime() time.Time {
-	path, _ := sessionFile()
-	st, err := os.Stat(path)
-	if err != nil {
-		return time.Time{}
-	}
-	return st.ModTime()
-}
-
-func load() (*Session, error) {
-	path, err := sessionFile()
-	if err != nil {
-		return nil, err
-	}
-	b, err := secret.Read(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, errors.New("you aren't signed in: run procy login")
-	}
-	if err != nil {
-		return nil, err
-	}
-	s := &Session{}
-	if json.Unmarshal(b, s) != nil || s.Token == "" || s.Host == "" {
-		return nil, fmt.Errorf("%s can't be read: run procy login again", path)
-	}
-	_ = json.Unmarshal(b, &s.rest)
-	return s, nil
-}
-
-// LastHost returns the server of the stored session, also if it is over.
-func LastHost() string {
-	s, err := load()
-	if err != nil {
-		return ""
-	}
-	return s.Host
-}
-
-// ReadSession returns the stored session if it isn't over.
-func ReadSession() (*Session, error) {
-	s, err := load()
-	if err == nil && s.Expires <= time.Now().Unix()+60 {
-		return nil, ErrSignedOut
-	}
-	return s, err
-}
-
-func locked(do func() error) error {
-	dir, err := ConfigDir()
-	if err != nil {
-		return err
-	}
-	unlock, err := secret.Lock(filepath.Join(dir, ".session.lock"), true)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return do()
-}
-
-func (s *Session) write() error {
-	b, err := json.Marshal(s)
-	if err != nil {
-		return err
-	}
-	// What a newer version may have written stays.
-	all := map[string]json.RawMessage{}
-	for k, v := range s.rest {
-		all[k] = v
-	}
-	if err := json.Unmarshal(b, &all); err != nil {
-		return err
-	}
-	if b, err = json.Marshal(all); err != nil {
-		return err
-	}
-	path, err := sessionFile()
-	if err != nil {
-		return err
-	}
-	return secret.Write(path, append(b, '\n'))
-}
-
-// change reads the session, changes and writes it, while no other command can.
-func change(do func(*Session)) error {
-	return locked(func() error {
-		s, err := load()
-		if err != nil {
-			return err
-		}
-		do(s)
-		return s.write()
-	})
-}
-
-// SaveSession replaces the session, and returns the one that was there.
-func SaveSession(s *Session) (old *Session, _ error) {
-	return old, locked(func() error {
-		old, _ = load()
-		return s.write()
-	})
-}
-
-// DropSession deletes the session, and returns it.
-func DropSession() (old *Session, _ error) {
-	return old, locked(func() error {
-		path, err := sessionFile()
-		if err != nil {
-			return err
-		}
-		old, _ = load()
-		if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	})
-}
-
 func (s *Session) server(token string) *api.Server {
 	return &api.Server{Host: s.Host, Header: http.Header{"Authorization": {"Bearer " + token}}}
 }
@@ -384,11 +248,11 @@ func (s *Session) tokenFor(ctx context.Context, org string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_ = change(func(s *Session) {
+	_ = Change(func(s *Session) {
 		if s.Tokens == nil {
-			s.Tokens = map[string]token{}
+			s.Tokens = map[string]Token{}
 		}
-		s.Tokens[org] = token{Token: t, Expires: now.Unix() + lifetime}
+		s.Tokens[org] = Token{Token: t, Expires: now.Unix() + lifetime}
 	})
 	return t, nil
 }
@@ -424,7 +288,7 @@ func (s *Session) FetchOrgs(ctx context.Context) ([]Org, error) {
 		return nil, err
 	}
 	s.Orgs = orgs
-	return orgs, change(func(s *Session) { s.Orgs = orgs })
+	return orgs, Change(func(s *Session) { s.Orgs = orgs })
 }
 
 func (s *Session) findOrg(ctx context.Context, name string) (string, error) {
@@ -490,18 +354,4 @@ func (a *Auth) OtherOrgs(ctx context.Context) (others []*Auth, names []string) {
 		}
 	}
 	return others, names
-}
-
-// Revoke ends the tokens of a session on its server, and returns how many of how many that worked for.
-func (s *Session) Revoke(ctx context.Context) (done, all int) {
-	tokens := []string{s.Token}
-	for _, t := range s.Tokens {
-		tokens = append(tokens, t.Token)
-	}
-	for _, t := range tokens {
-		if s.server(t).Do(ctx, http.MethodDelete, "/logout", nil, nil) == nil {
-			done++
-		}
-	}
-	return done, len(tokens)
 }

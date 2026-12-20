@@ -431,7 +431,7 @@ Apache License
    limitations under the License.
 
 ================================================================================
-github.com/pohcee/procy-server/share/switches v0.1.0
+github.com/pohcee/procy-server/share/switches v0.2.0
 ================================================================================
 
 Apache License

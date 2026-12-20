@@ -1,48 +1,52 @@
 package cli
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/url"
 	"os"
-	"regexp"
+	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
-	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/devicesvc"
+	"github.com/pohcee/procy-cli/drive/internal/people"
 	"github.com/pohcee/procy-server/share/switches"
 )
 
-const usageStatus = `Usage: NAME status [--server]
-       NAME status --switches [--json] [--config FILE]
+// usageStatus is the usage of the Bash command, and then what only this program has.
+const usageStatus = `Usage: $0 [-h|--help]
+  Fetch and display Procy server status as JSON.
+  -h, --help  Show this help message.
 
-Without options, or with --server: the status of the Procy server, as JSON.
-
---switches shows the three switches of this computer:
-  Connect out          you are signed in to Procy here (procy login, or an API token)
-  Accept connections   this computer is a device: it was paired, and its client runs
-  Be managed           the device takes commands, scripts or files from the server
-
-Installing procy and signing in never make a computer a device; pairing does. As a user who can't read the
-client's config, the device's details need sudo.
+Usage: $0 --switches [--json] [--config FILE]
+  Show the three switches of this computer:
+    Connect out          you are signed in to Procy here (procy login, or an API token)
+    Accept connections   this computer is a device: it was paired, and its client runs
+    Be managed           the device takes commands, scripts or files from the server
+  Installing procy and signing in never make a computer a device; pairing does. As a user who can't read the
+  client's config, the details come from what a client 0.34.0 or newer writes itself (switches.json, without
+  credentials); with an older client they need sudo.
+  --json         Print them as JSON.
+  --config FILE  The config file of the device's client.
 `
 
 // hostname is the name of this computer, for tests.
 var hostname = os.Hostname
 
-// status is procy status: the server's status as today, or the switches of this computer.
-func (a *app) status(ctx context.Context, p *params) error {
+// status is procy status: the server's status, or with --switches the switches of this computer.
+func (a *app) status(ctx context.Context, args []string) error {
+	if !slices.Contains(args, "--switches") {
+		return a.serverStatusCommand(ctx, args)
+	}
 	var server, sw, asJSON bool
 	var config string
+	p := &params{args: args}
 	err := p.parse(false, func(name string) (ok bool, err error) {
 		switch name {
 		case "-h", "--help":
@@ -61,18 +65,14 @@ func (a *app) status(ctx context.Context, p *params) error {
 		return true, err
 	})
 	if errors.Is(err, errHelp) {
-		_, err = io.WriteString(a.out, strings.ReplaceAll(usageStatus, "NAME", a.name))
-		return err
+		return a.peopleUsage(a.out, "status", usageStatus, true)
 	}
 	if err != nil {
 		return err
 	}
-	if len(p.words) > 0 || server && sw || !sw && (asJSON || config != "") {
-		_, _ = io.WriteString(a.err, strings.ReplaceAll(usageStatus, "NAME", a.name))
+	if len(p.words) > 0 || server || !sw {
+		_ = a.peopleUsage(a.err, "status", usageStatus, false)
 		return errUsage
-	}
-	if !sw {
-		return a.serverStatus(ctx)
 	}
 	s := deviceSystem
 	r := a.switchReport(ctx, s, s.Paths().WithConfig(config))
@@ -83,77 +83,57 @@ func (a *app) status(ctx context.Context, p *params) error {
 	return nil
 }
 
-// serverStatus prints .data of GET /status, as procy-status.sh does with jq.
-func (a *app) serverStatus(ctx context.Context) error {
-	au, err := auth.Resolve(ctx, a.choice)
-	if err != nil {
-		return err
+// serverStatusCommand is procy status without --switches. It takes no arguments but --server and the global options.
+func (a *app) serverStatusCommand(ctx context.Context, args []string) error {
+	usage := func(asked bool) error { return a.peopleUsage(a.out, "status", usageStatus, asked) }
+	if len(args) > 0 && args[0] == "" {
+		args = nil
 	}
-	var raw json.RawMessage
-	for {
-		s, err := au.Server(ctx)
-		if err != nil {
-			return err
+	p := &params{args: args}
+	err := p.parse(false, func(name string) (bool, error) {
+		switch name {
+		case "-h", "--help":
+			return true, errHelp
+		case "--server":
+			return true, nil
 		}
-		err = s.Get(ctx, "/status", &raw)
-		if api.Status(err) != 401 {
-			if err != nil {
-				return err
-			}
-			break
-		}
-		if !au.Refused() {
-			return au.Why()
-		}
+		return a.global(p, name)
+	})
+	if errors.Is(err, errHelp) {
+		return usage(true)
 	}
-	out, err := likeJQ(raw)
-	if err != nil {
-		return err
+	if err != nil || len(p.words) > 0 {
+		return usage(false)
 	}
-	a.say("%s", out)
-	return nil
+	return a.serverStatus(ctx)
 }
 
-var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+// serverStatus prints .data of GET /status.
+func (a *app) serverStatus(ctx context.Context) error {
+	l, err := a.signIn(ctx)
+	if err != nil {
+		return err
+	}
+	answer, err := l.Get(ctx, "/status")
+	if err != nil {
+		return err
+	}
+	var v struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(answer.Body, &v); err != nil {
+		return l.Unexpected("/status")
+	}
+	return a.printJQ(v.Data)
+}
 
-// likeJQ writes JSON as jq does, which procy-status.sh uses: indented, and with the letters themselves where the
-// server wrote \u0026.
+// likeJQ writes JSON as jq does, which the Bash commands used.
 func likeJQ(raw json.RawMessage) ([]byte, error) {
 	if len(raw) == 0 {
 		return []byte("null"), nil
 	}
-	var out bytes.Buffer
-	if err := json.Indent(&out, raw, "", "  "); err != nil {
-		return nil, err
-	}
-	return jsonString.ReplaceAllFunc(out.Bytes(), func(lit []byte) []byte {
-		var text string
-		if json.Unmarshal(lit, &text) != nil {
-			return lit
-		}
-		b := []byte{'"'}
-		for _, r := range text {
-			switch {
-			case r == '"' || r == '\\':
-				b = append(b, '\\', byte(r))
-			case r == '\b':
-				b = append(b, `\b`...)
-			case r == '\f':
-				b = append(b, `\f`...)
-			case r == '\n':
-				b = append(b, `\n`...)
-			case r == '\r':
-				b = append(b, `\r`...)
-			case r == '\t':
-				b = append(b, `\t`...)
-			case r < 0x20 || r == 0x7f:
-				b = fmt.Appendf(b, `\u%04x`, r)
-			default:
-				b = utf8.AppendRune(b, r)
-			}
-		}
-		return append(b, '"')
-	}), nil
+	v, err := people.ParseJSON(raw)
+	return []byte(people.JSON(v)), err
 }
 
 // connectOut is the sign-in of this user, read without asking the server.

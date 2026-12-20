@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
 // The table is that of procy-clients.sh for the same answer (test/fixtures/clients.json; test/run.sh checks the Bash
@@ -46,13 +48,10 @@ func TestClientStatus(t *testing.T) {
 		`{"connection_state":"connected"}`: "online", `{"connection_state":"disconnected"}`: "offline",
 		`{"connected":false}`: "offline", `{"online":true}`: "online", `{"disconnected_at":null}`: "online",
 		`{"disconnected_at":"2026-01-01"}`: "offline", `{}`: "online", `{"state":"Active"}`: "online",
+		`{"connection_state":""}`: "offline", `{"connection_state":false,"state":null,"status":"up"}`: "online",
 	} {
-		require.Contains(t, clientsTableString(t, `{"data":[`+in+`]}`), want, in)
+		c, err := people.ParseJSON([]byte(in))
+		require.NoError(t, err)
+		require.Equal(t, want, status(c), in)
 	}
-}
-
-func clientsTableString(t *testing.T, body string) string {
-	var b strings.Builder
-	require.NoError(t, clientsTable(&b, []byte(body)))
-	return b.String()
 }

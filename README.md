@@ -1,6 +1,6 @@
 # procy-cli
 
-The Procy command line: bash helper scripts with integrated command line completion that target a [Procy](https://procy.sh/docs/) server. Sometimes it's just better to do things via the CLI.
+The Procy command line: one program, with completion, that targets a [Procy](https://procy.sh/docs/) server. Sometimes it's just better to do things via the CLI.
 
 It works the same with both kinds of server:
 
@@ -11,7 +11,7 @@ It works the same with both kinds of server:
 
 ## Installation
 
-**Linux** (run it again to update):
+**Linux, macOS and FreeBSD** (run it again to update):
 
 ```bash
 curl -fsSL https://procy.sh/install-cli | bash
@@ -30,16 +30,31 @@ procy login --host procy.sh                 # hosted Procy
 procy login --host procy.yourcompany.com    # your own server
 ```
 
-On Linux this installs the newest release for you alone: the `procy` and `procy-*` commands in `~/.local/bin`, with shell
-completion (bash). Missing packages (`jq`, the SSH client, `rsync`, `sshfs`, `fuse3`) are installed with the package
-manager of Debian, Ubuntu, Fedora, openSUSE, Arch and their relatives, for which `sudo` may ask for your password. Set
-`PROCY_INSTALL_PACKAGES=no` to only be told which are missing. On Windows, `procy.exe` signs in and maps
-[drives](#procy-mount-procy-unmount-procy-mounts); it doesn't have the other commands.
+This installs the newest release for you alone, without an administrator. On Linux, macOS and FreeBSD, every command in
+`~/.local/bin` is a link to the program `~/.local/share/procy/bin/procy`, with completion for bash and zsh. The
+installer needs `curl` and `tar`. Some commands use programs of the system: `ssh`, `scp`, `rsync`, `sshfs` and, for
+[drives](#procy-mount-procy-unmount-procy-mounts) (only on Linux and Windows), FUSE 3. The installer tells which are missing. With
+`PROCY_INSTALL_PACKAGES=yes` it installs them with the package manager of Debian, Ubuntu, Fedora, openSUSE, Arch and
+their relatives, for which `sudo` may ask for your password.
+
+On Windows, `procy.exe` has the same commands except `rsync` and `sshfs`. The installer also installs the driver for
+drives, for which Windows asks for an administrator.
 
 Both short addresses lead to the files `install.sh` and `install.ps1` of the
 [newest release](https://github.com/pohcee/procy-cli/releases/latest), in case you want to read them first.
 
-To install from a clone of this repository instead, run `./install.sh` in it.
+To install from a clone of this repository instead, run `./install.sh` in it. The commands of a clone download the program
+of its version the first time.
+
+### Completion
+
+The installer sets it up for bash and zsh. For PowerShell, add this line to your profile (`notepad $PROFILE`):
+
+```powershell
+procy completion powershell | Out-String | Invoke-Expression
+```
+
+`procy completion bash` and `procy completion zsh` print the same for other setups.
 
 ### Removing it
 
@@ -143,25 +158,24 @@ it must be the host you signed in to.
 
 `~/.config/procy/` (or `$XDG_CONFIG_HOME/procy/`, mode 0700):
 
-- `session.json` (0600, changes serialized with `flock` on `.session.lock` where flock(1) exists): the server, user, session token and its expiry, the default organization, the cached
+- `session.json` (0600, changes serialized with a lock on `.session.lock`): the server, user, session token and its expiry, the default organization, the cached
   list of your organizations and the per-organization tokens. Written by `procy login`, `procy org use` and when an
   organization token is made; deleted by `procy logout`.
 - `credentials` (yours to write, 0600): the profiles.
 
-Tokens are never printed and never put on a command line (where other users could see them in the process list):
-curl reads them from a config file on a file descriptor.
+Tokens are never printed and never put on a command line, where other users could see them in the process list.
 
 ## Renamed from rport-scripts
 
-These scripts used to be called `rport-*` (repository `rport-scripts`). The old names keep working:
+These commands used to be called `rport-*` (repository `rport-scripts`). The old names keep working:
 
 - `rport-clients`, `rport-ssh`, `rport-scp`, `rport-rsync`, `rport-sshfs`, `rport-tunnel`, `rport-status` and
-  `rport-metadata` are still installed, as deprecated wrappers that run the matching `procy-*` command with the same
+  `rport-metadata` are still installed, as deprecated names of the matching `procy-*` command with the same
   arguments and the same output. When run in a terminal they print a one-line deprecation notice on stderr; when
   stderr is not a terminal (scripts, CI) they print nothing extra.
 - `RPORT_HOST` and `RPORT_CREDENTIALS` are still read when `PROCY_HOST` / `PROCY_CREDENTIALS` are not set.
   `PROCY_*` wins when both are set.
-- The `rport-*` wrappers run the `procy-*` commands, so they also work with `procy login`, profiles and `PROCY_ORG`.
+- The `rport-*` names also work with `procy login`, profiles and `PROCY_ORG`.
 
 Please move scripts and profiles to the new names; the old ones will be removed in a future major release.
 
@@ -251,7 +265,7 @@ $ procy-rdp -u 'CORP\jo' client-01
 $ procy-rdp client-01 3389 192.168.1.50   # another host on the client's network
 ```
 
-It uses the first one it finds: Remote Desktop Connection (Windows, from Git Bash or WSL), FreeRDP, Remmina, KRDC,
+It uses the first one it finds: Remote Desktop Connection (Windows, also from WSL), FreeRDP, Remmina, KRDC,
 rdesktop, or the app for `.rdp` files on macOS (Windows App). Without any it says so and opens no tunnel. The username is
 the one of the client's default remote desktop credential, unless you give one with `-u`. The program asks for the
 password: saved passwords are not used.
@@ -359,14 +373,12 @@ of files that are only read are deleted when the drive is unmapped, and at `proc
 
 A drive keeps unsaved files for each account that it was signed in to the device with, and never saves them as another.
 
-`procy mount` needs FUSE 3 (the package `fuse3`) and a server with drives. The first time, it downloads the program
-`procy-drive` (8 MB, Linux on amd64 or arm64) from the release of this version to `~/.local/share/procy/bin` and checks
-it against the release's checksums. Its source is in [drive/](drive). Files not saved yet, and copies of others, are in
-`~/.local/share/procy/drives`, readable only by you. `~/.local/share/procy/bin/procy-drive licenses` shows the licenses
-of what it contains.
+Drives work on Linux (amd64 and arm64) and Windows, with a server that has drives. On Linux they need FUSE 3 (the package
+`fuse3`). Files not saved yet, and copies of others, are in
+`~/.local/share/procy/drives`, readable only by you. `procy licenses` shows the licenses of what the
+program contains.
 
-On Windows, `procy.exe` maps drives to letters, as in `procy mount web-01:/var/www P:`, and needs no Bash. It has the
-commands `mount`, `unmount`, `mounts`, `login`, `logout`, `whoami` and `licenses`. `drive/install.ps1` installs it with
+On Windows, `procy.exe` maps drives to letters, as in `procy mount web-01:/var/www P:`. The installer installs
 the driver [WinFsp](https://winfsp.dev) 2.2, for which Windows asks for an administrator. Map drives from a normal prompt:
 Windows shows those of an elevated one ("Run as administrator") only to elevated programs, not to Explorer. With
 `--at-login`, a console window may appear for a moment at the sign-in.
@@ -413,12 +425,15 @@ procy: no answer from procy.example.com (curl error 7); trying again (2 of 4)...
 npm test        # or: bash test/run.sh
 ```
 
-The tests stub `curl`, `ssh`, `sleep` and friends, so they need no server; they need `bash` and `jq`. They cover
-the sign-in flow, organizations, profiles and credential precedence against a stubbed API as well.
-With `python3` and `openssl`, some also run the real `curl` against a local server that drops connections and cuts
-answers short (`test/flaky-server.py`).
+The program is in [drive/](drive); the tests need Go, `bash` and `jq`.
 
-The program for drives has its own: `cd drive && go test ./...`. Those that map real drives need FUSE 3 or WinFsp.
+- `test/run.sh` runs every command against a stubbed `curl`, `ssh`, `sleep` and friends, so it needs no server. It builds
+  the program with the tag `procytest`, which makes it use those stubs; a release never has it.
+- `PROCY_TEST_BASH=1 bash test/run.sh` runs the same tests with the Bash commands of before, which are in
+  [test/bash](test/bash) to compare with. With `python3` and `openssl`, some also run the real `curl` against a local server
+  that drops connections and cuts answers short (`test/flaky-server.py`).
+- `cd drive && go test ./...` runs the program's own tests. Those that map real drives need FUSE 3 or WinFsp.
+
 Some save files in random orders: `PROCY_TEST_SEEDS=5000 go test -run TestRandom ./internal/vfs` tries more of them, and
 `PROCY_TEST_SEED=12` only the one that failed.
 

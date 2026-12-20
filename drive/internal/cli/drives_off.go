@@ -14,7 +14,18 @@ var errNoDrives = errors.New("Drives work on Linux (64-bit) and Windows. Use pro
 
 func (a *app) driveCommands() map[string]func(context.Context, *params) error {
 	none := func(context.Context, *params) error { return errNoDrives }
-	return map[string]func(context.Context, *params) error{"mount": none, "unmount": none, "umount": none, "mounts": none}
+	mounts := func(_ context.Context, p *params) error {
+		var asJSON bool
+		if err := a.options(p, map[string]*bool{"--json": &asJSON}); err != nil {
+			return err
+		}
+		if !asJSON || len(p.words) > 0 {
+			return errNoDrives
+		}
+		a.say("[]") // a script that asks on every computer gets the true answer
+		return nil
+	}
+	return map[string]func(context.Context, *params) error{"mount": none, "unmount": none, "umount": none, "mounts": mounts}
 }
 
 func hiddenCommand(string) bool { return false }

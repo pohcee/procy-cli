@@ -7,4 +7,4 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/cli"
 )
 
-func main() { os.Exit(cli.Main(os.Args[1:], os.Stdout, os.Stderr)) }
+func main() { os.Exit(cli.Program(os.Args)) }

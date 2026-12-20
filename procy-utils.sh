@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # This script is not meant to be executed directly.
-# It provides common utility functions for the other procy-* scripts.
+# It has the functions of the commands when they were in Bash (until 1.9.0), for scripts that source it. The commands
+# don't use it any more (see procy-run.sh), and it isn't changed any more.
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
