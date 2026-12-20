@@ -47,6 +47,13 @@ fail() {
     exit 1
 }
 
+# fail_with STATUS MESSAGE: fail, with the exit status of procy connect (2 refused, 4 not encrypted to the device
+# under PROCY_END_TO_END).
+fail_with() {
+    printf >&2 "❌ Error: %s\n" "$2"
+    exit "$1"
+}
+
 # --- Credentials ---
 #
 # procy_require_env resolves the credentials once per command, first match wins:
@@ -844,19 +851,28 @@ procy_get_client_ssh_username() {
     response=$(procy_api_raw "GET" "$endpoint") || exit 1
     http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
     body=$(sed '$ d' <<<"$response")
+    local username
     if [ "$http_code" -eq 403 ] || procy_route_missing "$http_code" "$body"; then
-        procy_get_client_vault_value_by_key "${client_id}" "ssh-user"
+        username="$(procy_get_client_vault_value_by_key "${client_id}" "ssh-user")" || exit 1
+        procy_check_ssh_username "$client_name" "$username"
+        echo "$username"
         return
     fi
     [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]] || procy_fail_response "$endpoint" "$http_code" "$body"
 
-    local username
     username=$(jq -r '.data.username // ""' <<<"$body" 2>/dev/null) || fail "Unexpected answer from ${PROCY_HOST} for ${endpoint}."
     [ -z "$username" ] && fail "No SSH username is saved for client ${client_name}. Add an SSH credential to it in Procy."
-    # it becomes part of "user|host|port" and of ssh and scp arguments
-    [[ "$username" == -* || "$username" == *"|"* || "$username" =~ [[:cntrl:]] ]] &&
-        fail "Client ${client_name}: the SSH username '$(procy_printable "$username")' can't be used."
+    procy_check_ssh_username "$client_name" "$username"
     echo "$username"
+}
+
+# procy_check_ssh_username CLIENT_NAME USERNAME: fails unless USERNAME can be used for SSH, wherever it came from. It
+# becomes a line of procy_ssh_via's output, part of "user|host|port", and an ssh or scp argument: so no leading -, no |
+# and no control character (a newline among them).
+procy_check_ssh_username() {
+    [[ -z "$2" || "$2" == -* || "$2" == *"|"* || "$2" =~ [[:cntrl:]] ]] &&
+        fail "Client ${1}: the SSH username '$(procy_printable "$2")' can't be used."
+    return 0
 }
 
 # Build a JSON object of all vault key/value pairs for a client.
@@ -910,25 +926,41 @@ procy_drive_path() {
     printf '%s' "${PROCY_DRIVE_PROGRAM:-${XDG_DATA_HOME:-${HOME}/.local/share}/procy/bin/procy-drive}"
 }
 
+# The name of this computer's build of the program ("linux-amd64"), for connections: Linux (64- and 32-bit) and
+# macOS. Fails where there is none.
+procy_go_system() {
+    local os arch
+    case "$(uname -s)" in
+        Linux) os=linux ;;
+        Darwin) os=darwin ;;
+        *) fail "On Windows, use procy.exe. Install it in PowerShell: irm ${PROCY_DRIVE_RELEASES}/latest/download/install.ps1 | iex" ;;
+    esac
+    case "$os:$(uname -m)" in
+        *:x86_64 | *:amd64) arch=amd64 ;;
+        *:aarch64 | *:arm64) arch=arm64 ;;
+        linux:armv6l | linux:armv7l | linux:armv8l | linux:arm) arch=arm ;;
+        linux:i386 | linux:i486 | linux:i586 | linux:i686 | linux:x86) arch=386 ;;
+        *) fail "There is no procy-drive for this computer ($(uname -m))." ;;
+    esac
+    printf '%s-%s' "$os" "$arch"
+}
+
+# The build for drives: Linux, 64-bit only.
 procy_drive_system() {
-    local arch
     case "$(uname -s)" in
         Linux) ;;
         Darwin) fail "Drives work on Linux and Windows, not on macOS yet. procy sshfs may do instead." ;;
         *) fail "On Windows, drives need procy.exe. Install it in PowerShell: irm ${PROCY_DRIVE_RELEASES}/latest/download/install.ps1 | iex" ;;
     esac
     case "$(uname -m)" in
-        x86_64 | amd64) arch=amd64 ;;
-        aarch64 | arm64) arch=arm64 ;;
-        *) fail "There is no procy-drive for this computer ($(uname -m))." ;;
+        x86_64 | amd64 | aarch64 | arm64) procy_go_system ;;
+        *) fail "There is no procy-drive for this computer ($(uname -m)). Drives need 64-bit Linux." ;;
     esac
-    printf 'linux-%s' "$arch"
 }
 
 # Downloads the program, and puts it in its place only if it has the checksum of the release.
 procy_drive_download() {
-    local path="$1" version="$2" system file url dir want got
-    system="$(procy_drive_system)" || exit 1
+    local path="$1" version="$2" system="$3" file url dir want got
     file="procy-drive-${system}"
     url="${PROCY_DRIVE_RELEASES}/download/${version}"
     command -v curl >/dev/null || fail "'curl' is required but not installed. Please install it."
@@ -973,8 +1005,138 @@ procy_drive() {
         version="$(procy_version)"
         if [ ! -x "$path" ] || { [ "$1" == mount ] && [ -n "$version" ] && [ "$("$path" version 2>/dev/null)" != "$version" ]; }; then
             [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version of procy-drive isn't known."
-            procy_drive_download "$path" "$version" || exit 1
+            local system
+            system="$(procy_drive_system)" || exit 1
+            procy_drive_download "$path" "$version" "$system" || exit 1
         fi
     fi
     exec "$path" "$@"
+}
+
+# procy_go_program: the path of the program for connections (procy forward, connect and the commands built on them),
+# downloaded from the release of this version if it isn't there or is another version. Fails where there is none.
+procy_go_program() {
+    local path version
+    path="$(procy_drive_path)"
+    if [ -z "${PROCY_DRIVE_PROGRAM:-}" ]; then
+        version="$(procy_version)"
+        [ -n "$version" ] || fail "package.json is missing next to procy-utils.sh, so the version of procy-drive isn't known."
+        if [ ! -x "$path" ] || [ "$("$path" version 2>/dev/null)" != "$version" ]; then
+            local system
+            system="$(procy_go_system)" || exit 1
+            procy_drive_download "$path" "$version" "$system" || exit 1
+        fi
+    fi
+    [ -x "$path" ] || fail "${path} is not a program."
+    printf '%s' "$path"
+}
+
+# Runs the program for connections.
+procy_go() {
+    local path
+    path="$(procy_go_program)" || exit 1
+    exec "$path" "$@"
+}
+
+# --- Connections for SSH ---
+#
+# procy ssh, scp, rsync and sshfs reach the device through `procy-drive connect --stdio` as SSH's ProxyCommand: no port
+# is opened on the server. Only where that can't be (no program for this computer, or a server too old for it), they
+# use a tunnel for this computer's address, as before, and say so. A refused connection is never tried another way.
+
+# Whether connections must be encrypted to the device (PROCY_END_TO_END=1, the program's --end-to-end). The legacy
+# name RPORT_END_TO_END counts when PROCY_END_TO_END is empty, as in the program (connect.EnvEndToEnd).
+procy_end_to_end() {
+    local v="${PROCY_END_TO_END:-${RPORT_END_TO_END:-}}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    v="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')"
+    case "$v" in
+        "" | 0 | false | no) return 1 ;;
+    esac
+    return 0
+}
+
+# A word quoted for the shell that runs a ProxyCommand ('...'), with % doubled, as ssh expands %h and the like.
+procy_proxy_quote() {
+    local s="'${1//\'/\'\\\'\'}'"
+    printf '%s' "${s//%/%%}"
+}
+
+# procy_proxy_command PROGRAM ORG SCHEME CLIENT_ID: the ProxyCommand for SSH to port 22 of a device. ORG is passed as
+# --org when not empty (a device found in another organization of the session).
+procy_proxy_command() {
+    local program="$1" org="$2" scheme="$3" id="$4" command
+    command="$(procy_proxy_quote "$program")"
+    [ -n "$org" ] && command+=" --org $(procy_proxy_quote "$org")"
+    command+=" connect --stdio --scheme ${scheme} -- $(procy_proxy_quote "$id") 22"
+    printf '%s' "$command"
+}
+
+# procy_ssh_via DEVICE SCHEME: how SSH reaches a device (SCHEME: ssh, scp, rsync or sshfs, for the activity). Prints
+# lines: "connect", the organization (or nothing), the SSH username, the host name for SSH, and the ProxyCommand;
+# or "tunnel" and the organization, when the caller is to use procy-tunnel as before. Fails with the reason when the
+# device can't be reached; run it in $(...).
+procy_ssh_via() {
+    local name="$1" scheme="$2" org="" program rc=0 why errors
+    procy_require_env
+    procy_resolve_client "$name"
+    # The device may be in another organization of the session: the program, and procy-tunnel, must look there too.
+    if [ "${PROCY_AUTH_SOURCE}" == session ] && [ -n "${PROCY_AUTH_ORG}" ] && [ "${PROCY_AUTH_ORG_EXPLICIT}" -eq 0 ] &&
+        [ "${PROCY_AUTH_ORG}" != "$(procy_session_get '.default_organization // .organization')" ]; then
+        org="${PROCY_AUTH_ORG}"
+    fi
+    errors="$(mktemp)"
+    # shellcheck disable=SC2064 # the file of now
+    trap "rm -f '${errors//\'/\'\\\'\'}'" EXIT
+
+    program="$(procy_go_program 2>"$errors")" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        why="$(sed -n 's/^❌ Error: //p' "$errors" | tail -n1)"
+        [ -n "$why" ] || why="$(tail -n1 "$errors")"
+    elif [[ "$program" =~ [[:cntrl:]] ]]; then
+        fail "The path of procy-drive has a control character: $(procy_printable "$program")."
+    else
+        # the program's own messages (such as that it was downloaded) are passed on
+        grep -v '^$' "$errors" >&2 || true
+        "$program" ${org:+--org "$org"} connect --check -- "${PROCY_CLIENT_ID}" 22 >/dev/null 2>"$errors" || rc=$?
+        case "$rc" in
+            0)
+                local user
+                user="$(procy_get_client_ssh_username "${PROCY_CLIENT_ID}" "$name")" || exit 1
+                # each value is one line of the output, whatever its source
+                procy_check_ssh_username "$name" "$user"
+                [[ "$org" =~ [[:cntrl:]] ]] && fail "The organization has a control character: $(procy_printable "$org")."
+                printf 'connect\n%s\n%s\n%s\n%s\n' "$org" "$user" "procy-${PROCY_CLIENT_ID//[^A-Za-z0-9._-]/-}" \
+                    "$(procy_proxy_command "$program" "$org" "$scheme" "${PROCY_CLIENT_ID}")"
+                return 0
+                ;;
+            3) why="This Procy server can't connect through a sign-in yet." ;;
+            *)
+                # refused (2), not encrypted under --end-to-end (4), or an error (1): never another way
+                why="$(sed -n 's/^\(❌ \)\{0,1\}Error: //p' "$errors" | tail -n1)"
+                grep -v -e '^$' -e 'Error: ' "$errors" >&2 || true
+                [ -n "$why" ] || why="Can't connect to ${name} (procy-drive exit ${rc})."
+                case "$rc" in
+                    2 | 4) fail_with "$rc" "$why" ;;
+                esac
+                fail "$why"
+                ;;
+        esac
+    fi
+    procy_end_to_end && fail_with 4 "${why} PROCY_END_TO_END is set, so no tunnel is used."
+    printf '%s; using a tunnel.\n' "${why%.}" >&2
+    printf 'tunnel\n%s\n' "$org"
+}
+
+# procy_read_via OUTPUT: sets VIA to the lines of procy_ssh_via's OUTPUT; fails unless they are as many as it prints
+# (5 for connect; 1 or 2 for tunnel), so that no value can add a line of its own.
+procy_read_via() {
+    local line
+    VIA=()
+    while IFS= read -r line; do VIA+=("$line"); done <<<"$1"
+    case "${VIA[0]:-}:${#VIA[@]}" in
+        connect:5 | tunnel:1 | tunnel:2) return 0 ;;
+    esac
+    fail "Unexpected answer about how to reach the device: $(procy_printable "$1")"
 }

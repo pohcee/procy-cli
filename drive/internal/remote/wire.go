@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
 // Types of binary frames. Each is a type, the id of a request and a payload.
@@ -199,15 +201,7 @@ func checkPath(p string) error {
 
 // Plain makes a text of the server fit for a terminal: without control characters, and not too long.
 func Plain(s string) string {
-	s = strings.Map(func(r rune) rune {
-		switch {
-		case r == '\n' || r == '\t':
-			return ' '
-		case r < 0x20, r >= 0x7f && r < 0xa0, r == 0x2028, r == 0x2029, r >= 0x202a && r <= 0x202e, r >= 0x2066 && r <= 0x2069:
-			return -1
-		}
-		return r
-	}, strings.ToValidUTF8(s, "?"))
+	s = plain.Text(s)
 	if r := []rune(s); len(r) > 1000 {
 		s = string(r[:1000]) + "…"
 	}

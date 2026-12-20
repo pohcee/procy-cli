@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pohcee/procy-cli/drive/internal/netcfg"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
 
@@ -127,14 +128,20 @@ func (s *Server) Do(ctx context.Context, method, path string, body, out any) err
 	}
 	client := s.Client
 	if client == nil {
-		// A redirect could lead our secrets elsewhere.
-		client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+		if client, err = netcfg.Client(); err != nil { // it follows no redirect, which could lead our secrets elsewhere
+			return err
+		}
 	}
 	res, err := client.Do(req)
 	if err != nil {
 		var u *url.Error
 		if errors.As(err, &u) {
 			err = u.Err // without the address, which may be long
+		}
+		var pe *netcfg.ProxyError
+		var ce *netcfg.CertError
+		if errors.As(err, &pe) || errors.As(err, &ce) {
+			return err // they say what it is
 		}
 		return fmt.Errorf("can't reach %s: %w", s.Host, err)
 	}
@@ -216,7 +223,8 @@ func (s *Server) Devices(ctx context.Context, name string) ([]Device, error) {
 	switch {
 	case err == nil && one.ID != "":
 		return []Device{one}, nil
-	case err == nil, Status(err) == 404, Status(err) == 400:
+	case err == nil, Status(err) == 404, Status(err) == 400, Status(err) == 403:
+		// 403: a device of the organization that the person may not see, which is none to them
 		return nil, nil
 	}
 	return nil, err

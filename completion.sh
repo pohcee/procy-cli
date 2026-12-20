@@ -75,6 +75,25 @@ _procy_completion() {
 
     case "$command" in
         mount|unmount|mounts) _procy_drive_completion "$command" "$cur"; return 0 ;;
+        forward|connect)
+            if [[ "$cur" == -* ]]; then
+                local opts="--end-to-end --local --print-port"
+                [ "$command" == connect ] && opts="--stdio --check --end-to-end --scheme --quiet"
+                # shellcheck disable=SC2207 # fixed words
+                COMPREPLY=($(compgen -W "$opts" -- "$cur"))
+                return 0
+            fi
+            case "${COMP_WORDS[COMP_CWORD - 1]}" in --local|--scheme) return 0 ;; esac
+            # the device is the first word that isn't an option
+            local i
+            for ((i = 1; i < COMP_CWORD; i++)); do
+                case "${COMP_WORDS[i]}" in
+                    --local|--scheme) i=$((i + 1)) ;;
+                    -*) ;;
+                    *) return 0 ;;
+                esac
+            done
+            ;;
     esac
 
     local opts
@@ -124,7 +143,7 @@ _procy_main_completion() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]:-}"
-    local commands="login logout whoami orgs org help version clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials"
+    local commands="login logout whoami orgs org help version clients ssh rdp scp rsync sshfs forward connect tunnel mount unmount mounts status metadata credentials"
 
     # Find the command word, skipping the global options and their values.
     i=1
@@ -172,7 +191,7 @@ _procy_main_completion() {
             ;;
         login) COMPREPLY=($(compgen -W "--host --lifetime --no-browser" -- "$cur")) ;;
         orgs) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
-        ssh|rdp|scp|rsync|sshfs|tunnel|mount|unmount|mounts|metadata|credentials)
+        ssh|rdp|scp|rsync|sshfs|forward|connect|tunnel|mount|unmount|mounts|metadata|credentials)
             # The procy-<cmd> completion, on the words from the command on.
             local COMP_WORDS=("procy-${cmd}" "${COMP_WORDS[@]:cmd_index + 1}")
             local COMP_CWORD=$pos

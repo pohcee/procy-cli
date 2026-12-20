@@ -1,8 +1,11 @@
+//go:build !windows
+
 package cli
 
 import (
 	"os"
 	"os/exec"
+	"runtime"
 
 	"golang.org/x/term"
 )
@@ -22,10 +25,16 @@ func openTerminal() (*os.File, func(), error) {
 func prepareTerminal() {}
 
 func openBrowser(page string) {
-	if os.Getenv("DISPLAY")+os.Getenv("WAYLAND_DISPLAY") != "" {
-		cmd := exec.Command("xdg-open", page) //nolint:gosec // G204: no shell
-		if cmd.Start() == nil {
-			go func() { _ = cmd.Wait() }()
-		}
+	var cmd *exec.Cmd
+	switch {
+	case runtime.GOOS == "darwin":
+		cmd = exec.Command("open", page) //nolint:gosec // G204: no shell
+	case os.Getenv("DISPLAY")+os.Getenv("WAYLAND_DISPLAY") != "":
+		cmd = exec.Command("xdg-open", page) //nolint:gosec // G204: no shell
+	default:
+		return
+	}
+	if cmd.Start() == nil {
+		go func() { _ = cmd.Wait() }()
 	}
 }

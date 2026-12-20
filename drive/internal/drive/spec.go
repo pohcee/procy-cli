@@ -1,3 +1,5 @@
+//go:build linux || windows
+
 // Package drive runs a mounted drive: a program in the background for each one, and the way in which the commands talk to
 // it.
 package drive

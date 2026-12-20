@@ -1,0 +1,125 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+
+	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
+)
+
+const usageConnect = `Usage: NAME connect --stdio [options] [--] DEVICE [HOST:]PORT
+       NAME connect --check [--end-to-end] [--] DEVICE [HOST:]PORT
+
+Connects standard input and output to a port of a device, or of a computer it reaches, through the Procy server,
+signed in as you. For an SSH client:
+
+  ssh -o ProxyCommand="NAME connect --stdio --scheme ssh -- web-01 22" user@web-01
+
+DEVICE is a name or an id in Procy; HOST is 127.0.0.1 unless you give one.
+
+Options:
+  --stdio         Use standard input and output.
+  --check         Only ask the server whether you may connect, and print its answer as JSON.
+  --end-to-end    Only connect if it is encrypted from this computer to the device (also PROCY_END_TO_END=1).
+  --scheme S      What the connection is for, as Tunnel Activity shows it: ssh, rdp, scp, rsync, sshfs or forward.
+  --quiet         Say nothing about the connection, unless it isn't encrypted to the device.
+
+Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
+`
+
+// connectArgs reads DEVICE [HOST:]PORT.
+func connectArgs(words []string, o *connect.Options) error {
+	if len(words) != 2 {
+		return errUsage
+	}
+	o.Device = words[0]
+	var err error
+	o.Host, o.Port, err = connect.ParseTarget(words[1])
+	return err
+}
+
+func (a *app) connect(ctx context.Context, p *params) error {
+	var stdio, check bool
+	o := connect.Options{}
+	err := p.parse(false, func(name string) (ok bool, err error) {
+		switch name {
+		case "-h", "--help":
+			return true, errHelp
+		case "--stdio":
+			stdio = true
+		case "--check":
+			check = true
+		case "--end-to-end":
+			o.EndToEnd = true
+		case "--quiet":
+			o.Quiet = true
+		case "--scheme":
+			o.Scheme, err = p.value(name)
+		default:
+			return a.global(p, name)
+		}
+		return true, err
+	})
+	if err != nil {
+		return err
+	}
+	if err := connectArgs(p.words, &o); err != nil || stdio == check {
+		if err != nil && !errors.Is(err, errUsage) {
+			return err
+		}
+		_ = a.help("connect")
+		return errUsage
+	}
+	if o.Scheme == "" {
+		o.Scheme = map[int]string{22: "ssh", 3389: "rdp"}[o.Port]
+	}
+	au, err := auth.Resolve(ctx, a.choice)
+	if err != nil {
+		return err
+	}
+	if check {
+		info, err := connect.Check(ctx, au, o)
+		if info.ClientID != "" {
+			b, _ := json.Marshal(info)
+			a.say("%s", b)
+		}
+		return err
+	}
+	o.Out = a.err
+	d, err := connect.Prepare(ctx, au, o)
+	if err != nil {
+		return err
+	}
+	s, err := d.Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = s.Close() }()
+	return pipe(ctx, s, a.in, a.out)
+}
+
+// pipe copies in to s and s to out, until s ends: an end of in only ends this computer's direction.
+func pipe(ctx context.Context, s interface {
+	io.ReadWriteCloser
+	CloseWrite() error
+}, in io.Reader, out io.Writer) error {
+	go func() {
+		_, _ = io.Copy(s, in)
+		_ = s.CloseWrite()
+	}()
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(out, s)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		_ = s.Close()
+		return ctx.Err()
+	}
+}
