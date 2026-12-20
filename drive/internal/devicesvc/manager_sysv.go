@@ -19,6 +19,10 @@ func (m sysv) Status(ctx context.Context) (string, error) {
 	if _, err := m.s.Output(ctx, "pidof", "rport"); err == nil {
 		return Running, nil
 	}
+	// where rport --service install puts it: init.d, or a job of upstart
+	if !m.s.Exists("/etc/init.d/rport") && !m.s.Exists("/etc/init/rport.conf") {
+		return Missing, nil
+	}
 	return Stopped, nil
 }
 

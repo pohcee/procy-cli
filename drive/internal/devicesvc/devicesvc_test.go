@@ -112,7 +112,7 @@ func TestSystemdMissingUnit(t *testing.T) {
 	d := fakedevice.New(t, "linux")
 	m := d.System.Detect(d.Install(t, "systemd", "0.30.3"))
 	d.Stop("systemd")
-	d.Answer("systemctl show -p LoadState --value rport", fakedevice.Answer{Out: "not-found\n"})
+	d.Answer("systemctl show -p LoadState rport", fakedevice.Answer{Out: "LoadState=not-found\n"})
 	st, err := m.Status(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, devicesvc.Missing, st)
@@ -162,4 +162,16 @@ func TestProcyJSONOwnership(t *testing.T) {
 		_, err = d.System.ReadProcyJSON(path, true)
 		require.ErrorContains(t, err, "pairing_url", bad)
 	}
+}
+
+// A client and a config without a service, as set up by hand.
+func TestSysvMissing(t *testing.T) {
+	d := fakedevice.New(t, "linux")
+	p := d.System.Paths()
+	d.Write(t, p.Client, "#!/bin/sh\n", 0o755)
+	d.Write(t, p.Config, fakedevice.PairedConf, 0o640)
+	d.Answer("pidof rport", fakedevice.Answer{Code: 1})
+	st, err := d.System.Detect(p).Status(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, devicesvc.Missing, st)
 }

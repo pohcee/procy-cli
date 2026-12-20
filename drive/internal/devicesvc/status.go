@@ -30,6 +30,20 @@ func (p Paths) StatusFile() string {
 	return p.Stage + "/status.json"
 }
 
+// SupervisorSince tells whether the update script started the supervisor after a time: it writes the supervisor's
+// script anew each time, just before it starts it.
+func (s System) SupervisorSince(p Paths, t time.Time) bool {
+	if p.Stage == "" {
+		return false
+	}
+	file := p.Stage + "/supervise.sh"
+	if p.goos == "windows" {
+		file = p.Stage + `\supervise.ps1`
+	}
+	st, err := s.Stat(file)
+	return err == nil && !st.ModTime().Before(t)
+}
+
 // ReadUpdateStatus reads the result of the last update, and the file as it is. A missing file is an error that
 // wraps fs.ErrNotExist.
 func (s System) ReadUpdateStatus(p Paths) (UpdateStatus, []byte, error) {
@@ -96,6 +110,9 @@ func (u UpdateStatus) String() string {
 func (s System) ClientVersion(ctx context.Context, p Paths) string {
 	if !s.Exists(p.Client) {
 		return ""
+	}
+	if s.GOOS == "windows" && s.IsAdmin != nil && s.IsAdmin() && s.CheckProgram(p.Client) != nil {
+		return "" // --config names another folder: an administrator doesn't run what somebody else put there
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

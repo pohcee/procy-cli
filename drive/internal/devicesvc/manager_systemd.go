@@ -10,7 +10,8 @@ func (m systemd) Status(ctx context.Context) (string, error) {
 	if _, err := m.s.Output(ctx, "systemctl", "is-active", "--quiet", "rport"); err == nil {
 		return Running, nil
 	}
-	if out, _ := m.s.Output(ctx, "systemctl", "show", "-p", "LoadState", "--value", "rport"); out == "not-found" {
+	// without --value: systemd 219 (CentOS 7) doesn't have it
+	if out, _ := m.s.Output(ctx, "systemctl", "show", "-p", "LoadState", "rport"); out == "LoadState=not-found" {
 		return Missing, nil
 	}
 	return Stopped, nil

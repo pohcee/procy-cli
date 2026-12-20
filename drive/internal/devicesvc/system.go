@@ -17,6 +17,7 @@ import (
 type Cmd struct {
 	Name   string
 	Args   []string
+	Env    []string // added to the environment of this process
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
@@ -55,6 +56,11 @@ type System struct {
 	Owner func(path string) int
 	// IsAdmin tells whether this process runs as root, or elevated on Windows.
 	IsAdmin func() bool
+	// Origin tells how the person (or script) reached this computer; nil: not over the client.
+	Origin func() Origin
+	// Detachers are the ways to start a program that goes on without this one, its terminal and its connection, in
+	// the order to try them.
+	Detachers []func(ctx context.Context, exe string, args ...string) error
 }
 
 // Host is this computer.
@@ -63,14 +69,19 @@ var Host = System{
 	Run: func(ctx context.Context, c Cmd) error {
 		cmd := exec.CommandContext(ctx, c.Name, c.Args...) //nolint:gosec // G204: no shell, the names are ours
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = c.Stdin, c.Stdout, c.Stderr
+		if len(c.Env) > 0 {
+			cmd.Env = append(os.Environ(), c.Env...)
+		}
 		return cmd.Run()
 	},
 	Has: func(name string) bool {
 		_, err := exec.LookPath(name)
 		return err == nil
 	},
-	SCM:     hostSCM,
-	IsAdmin: isAdmin,
+	SCM:       hostSCM,
+	IsAdmin:   isAdmin,
+	Origin:    hostOrigin,
+	Detachers: hostDetachers,
 }
 
 // Path is where a path of the computer is in this System.

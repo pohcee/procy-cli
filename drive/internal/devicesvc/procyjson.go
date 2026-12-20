@@ -6,6 +6,8 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strings"
 )
 
 // ProcyJSON is the device's procy.json, written by the pairing installer and the update script. It has no
@@ -66,6 +68,11 @@ func (s System) trusted(path string) error {
 	if !st.Mode().IsRegular() {
 		return fmt.Errorf("%s isn't a regular file; not used", path)
 	}
+	return s.onlyAdmins(path, st)
+}
+
+// onlyAdmins refuses a file or folder that others than root (Windows: the administrators) own or can change.
+func (s System) onlyAdmins(path string, st fs.FileInfo) error {
 	if s.GOOS == "windows" {
 		if s.Root == "" {
 			return windowsACLTrusted(path)
@@ -79,6 +86,46 @@ func (s System) trusted(path string) error {
 		return fmt.Errorf("%s isn't owned by root (owner %d); not used", path, uid)
 	}
 	return nil
+}
+
+// CheckProgram refuses a program that others than root (Windows: the administrators) can change, itself or through
+// its folder, before it becomes the program of a service.
+func (s System) CheckProgram(path string) error {
+	if err := s.trusted(path); err != nil {
+		return err
+	}
+	if s.GOOS != "windows" {
+		return nil
+	}
+	dir := path[:strings.LastIndexAny(path, `\/`)]
+	st, err := os.Lstat(s.Path(dir))
+	if err != nil {
+		return err
+	}
+	return s.onlyAdmins(dir, st)
+}
+
+// RootOwned refuses a file unless it and every folder above it are root's, and nobody else can change them.
+// path is absolute and without links.
+func (s System) RootOwned(path string) error {
+	if err := s.trusted(path); err != nil {
+		return err
+	}
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		st, err := os.Lstat(s.Path(dir))
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("%s isn't a folder; not used", dir)
+		}
+		if err := s.onlyAdmins(dir, st); err != nil {
+			return err
+		}
+		if dir == filepath.Dir(dir) {
+			return nil
+		}
+	}
 }
 
 func (s System) owner(path string, st fs.FileInfo) int {

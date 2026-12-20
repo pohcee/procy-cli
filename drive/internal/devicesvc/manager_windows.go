@@ -75,7 +75,9 @@ func (scm) Start(context.Context) error {
 	return nil
 }
 
-func (scm) Stop(ctx context.Context) error {
+func (m scm) Stop(ctx context.Context) error { return m.stop(ctx, 30*time.Second) }
+
+func (scm) stop(ctx context.Context, most time.Duration) error {
 	m, s, err := open()
 	if err != nil {
 		return err
@@ -89,10 +91,10 @@ func (scm) Stop(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	until := time.Now().Add(30 * time.Second)
+	until := time.Now().Add(most)
 	for st.State != svc.Stopped {
 		if time.Now().After(until) {
-			return fmt.Errorf("the service rport didn't stop within 30 seconds")
+			return fmt.Errorf("the service rport didn't stop within %s", most)
 		}
 		select {
 		case <-ctx.Done():
@@ -106,9 +108,14 @@ func (scm) Stop(ctx context.Context) error {
 	return nil
 }
 
+// Restart starts the service whatever happens to the stop: once Windows was asked to stop it, it may stop later.
 func (m scm) Restart(ctx context.Context) error {
-	if err := m.Stop(ctx); err != nil {
-		return err
+	stopErr := m.stop(ctx, restartStop)
+	if err := m.Start(ctx); err != nil {
+		return errors.Join(stopErr, err)
 	}
-	return m.Start(ctx)
+	return stopErr
 }
+
+// restartStop is how long a restart waits for the service to stop.
+const restartStop = 5 * time.Minute

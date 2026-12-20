@@ -171,10 +171,11 @@ func (d *Device) Install(t *testing.T, manager, version string) devicesvc.Paths 
 		d.Write(t, "/etc/init.d/rport", "#!/sbin/openrc-run\n", 0o755)
 		d.Answer("pidof rport", Answer{Out: "123\n"})
 	case "service":
+		d.Write(t, "/etc/init/rport.conf", "exec /usr/local/bin/rport\n", 0o644)
 		d.Answer("pidof rport", Answer{Out: "123\n"})
 	case "launchd":
 		d.Write(t, "/Library/LaunchDaemons/rport.plist", "<plist/>", 0o644)
-		d.Answer("launchctl list rport", Answer{Out: "{\n\t\"PID\" = 123;\n};\n"})
+		d.Answer("launchctl print system/rport", Answer{Out: "system/rport = {\n\tstate = running\n\tpid = 123\n}\n"})
 	case "rc.d":
 		d.Write(t, "/usr/local/etc/rc.d/rport", "#!/bin/sh\n", 0o755)
 		d.Answer("service rport status", Answer{Out: "rport is running as pid 123.\n"})
@@ -192,7 +193,7 @@ func (d *Device) Stop(manager string) {
 	case "init.d", "service":
 		d.Answer("pidof rport", Answer{Code: 1})
 	case "launchd":
-		d.Answer("launchctl list rport", Answer{Code: 113})
+		d.Answer("launchctl print system/rport", Answer{Out: "system/rport = {\n\tstate = not running\n}\n"})
 	case "rc.d":
 		d.Answer("service rport status", Answer{Code: 1})
 	case "scm":
