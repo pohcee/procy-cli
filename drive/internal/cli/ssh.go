@@ -237,7 +237,16 @@ func (a *app) reach(ctx context.Context, d *device, scheme string) (*way, error)
 		}
 		return &way{port: f.port, stop: f.stop}, nil
 	}
-	return nil, childError(status, said)
+	return nil, statusError(status, childError(status, said))
+}
+
+// statusError keeps the exit status of connect or forward that says what the caller may do: 2 refused, 4 not
+// encrypted to the device with end to end. Others are 1.
+func statusError(status int, err error) error {
+	if status != connect.ExitRefused && status != connect.ExitNotE2E {
+		return err
+	}
+	return &connect.Error{Exit: status, Code: "child", Message: err.Error()}
 }
 
 // sshOptions are the options of ssh and scp for a way. Host keys aren't checked, as by the Bash commands
@@ -376,13 +385,15 @@ func (a *app) startForward(ctx context.Context, scheme, id, target string) (*for
 	}
 	args := append(a.globals(), "forward", "--local", "0", "--print-port", "--scheme", scheme, "--", id, target)
 	cmd := exec.Command(self, args...)
-	// The forward writes while this program does: one at a time.
+	// The forward writes while this program does: one at a time. Until it listens, what it says is held: if it
+	// fails, its reason is the error of this command, said once.
 	sw := &syncWriter{w: a.err}
 	if a.out == a.err {
 		a.out = sw
 	}
 	a.err = sw
-	cmd.Stderr = sw
+	held := &heldWriter{w: sw}
+	cmd.Stderr = held
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -398,12 +409,19 @@ func (a *app) startForward(ctx context.Context, scheme, id, target string) (*for
 	port, err := strconv.Atoi(strings.TrimSpace(line))
 	if err != nil || port <= 0 || port > 65535 {
 		err := cmd.Wait()
+		said := held.release(false)
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			return nil, fmt.Errorf("can't connect to %s (status %d)", id, ee.ExitCode())
+			if strings.Contains(said, "Error: ") {
+				return nil, statusError(ee.ExitCode(), childError(ee.ExitCode(), said))
+			}
+			_, _ = io.WriteString(sw, said)
+			return nil, statusError(ee.ExitCode(), fmt.Errorf("can't connect to %s (status %d)", id, ee.ExitCode()))
 		}
+		_, _ = io.WriteString(sw, said)
 		return nil, fmt.Errorf("the forward to %s gave no port", id)
 	}
+	held.release(true)
 	go func() { _, _ = io.Copy(io.Discard, out) }()
 	go func() {
 		<-ctx.Done()
@@ -474,6 +492,36 @@ func windowsQuote(s string) string {
 	b.WriteString(strings.Repeat(`\`, slashes))
 	b.WriteByte('"')
 	return b.String()
+}
+
+// heldWriter keeps what is written until release; then it passes it on, or not, and writes through.
+type heldWriter struct {
+	mu   sync.Mutex
+	w    io.Writer
+	held strings.Builder
+	open bool
+}
+
+func (h *heldWriter) Write(b []byte) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.open {
+		return h.w.Write(b)
+	}
+	return h.held.Write(b)
+}
+
+// release returns what was held, writes it first if pass, and lets everything after it through.
+func (h *heldWriter) release(pass bool) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	said := h.held.String()
+	h.held.Reset()
+	if pass {
+		_, _ = io.WriteString(h.w, said)
+	}
+	h.open = true
+	return said
 }
 
 // syncWriter lets one write at a time.

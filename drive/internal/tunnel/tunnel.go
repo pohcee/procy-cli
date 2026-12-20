@@ -29,8 +29,32 @@ type Tunnel struct {
 // Addr is host:port of the tunnel.
 func (t *Tunnel) Addr() string { return net.JoinHostPort(t.Host, strconv.Itoa(t.Port)) }
 
-// Error is a refusal of the server, which isn't to be tried another way.
-type Error struct{ Message string }
+// Error is a refusal of the server, which isn't to be tried another way. Code is the server's, if it gave one.
+type Error struct{ Code, Message string }
+
+// Codes of the server for a tunnel that the organization's public ports or the device refuse.
+const (
+	CodePortsOff          = "ERR_CODE_PUBLIC_PORTS_OFF"
+	codePortsListRequired = "ERR_CODE_PUBLIC_PORTS_LIST_REQUIRED"
+	codePortsListTooWide  = "ERR_CODE_PUBLIC_PORTS_LIST_TOO_WIDE"
+	codePortsUnknown      = "ERR_CODE_PUBLIC_PORTS_UNKNOWN"
+	codeRefusesServer     = "ERR_CODE_DEVICE_REFUSES_SERVER"
+)
+
+// MsgPortsOffFallback is said when public ports are off: a tunnel is only used where the server can't connect
+// through a sign-in, so procy forward can't help either.
+const MsgPortsOffFallback = "This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator."
+
+// refused is the Error for a tunnel that public ports or the device refuse, or nil for any other answer.
+func refused(e *api.Error) *Error {
+	switch e.Code {
+	case CodePortsOff:
+		return &Error{Code: e.Code, Message: MsgPortsOffFallback}
+	case codePortsListRequired, codePortsListTooWide, codePortsUnknown, codeRefusesServer:
+		return &Error{Code: e.Code, Message: e.Message}
+	}
+	return nil
+}
 
 func (e *Error) Error() string { return e.Message }
 
@@ -178,6 +202,8 @@ func Open(ctx context.Context, s, s4 *api.Server, clientID, deviceName, host str
 		switch {
 		case err == nil:
 			t = &made
+		case errors.As(err, &e) && refused(e) != nil:
+			return nil, refused(e)
 		case errors.As(err, &e) && (e.Status == 400 && e.Code == "ERR_CODE_TUNNEL_TO_PORT_EXIST" || e.Status >= 502 && e.Status <= 504):
 			// It exists, or may have been made all the same: look.
 			if e.Status != 400 {

@@ -29,7 +29,7 @@ procy_ssh_target() {
   [ -n "${VIA[1]:-}" ] && export PROCY_ORG="${VIA[1]}"
   # procy-tunnel <client_name> returns "user|host|port"
   local conn
-  conn=$("$PROCY_TUNNEL" "$client") || exit 1
+  conn=$("$PROCY_TUNNEL" "$client") || exit $?
   if [ -z "$conn" ]; then
     echo "Error: Failed to create tunnel for client '$client'." >&2
     exit 1

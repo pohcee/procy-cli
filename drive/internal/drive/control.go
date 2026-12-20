@@ -45,6 +45,7 @@ type request struct {
 type message struct {
 	Type string `json:"type"`
 	Text string `json:"text,omitempty"`
+	Code string `json:"code,omitempty"` // of a failure that the server refused
 
 	SignIn  *remote.SignIn  `json:"sign_in,omitempty"`
 	Prompt  *remote.Prompt  `json:"prompt,omitempty"`
@@ -150,7 +151,7 @@ func Attach(ctx context.Context, key string, asker remote.Asker) error {
 		case typeDone:
 			return nil
 		case typeFailed:
-			return errors.New(m.Text)
+			return m.failure()
 		case typeAsk:
 			a, err := answer(ctx, asker, &m)
 			if err != nil {
@@ -162,6 +163,24 @@ func Attach(ctx context.Context, key string, asker remote.Asker) error {
 			}
 		}
 	}
+}
+
+// failed is the message for a failure: with the code of the server's refusal, for the command to tell.
+func failed(err error) message {
+	m := message{Type: typeFailed, Text: err.Error()}
+	var refused *remote.ConnectError
+	if errors.As(err, &refused) {
+		m.Code = refused.Code
+	}
+	return m
+}
+
+// failure is the error of a failed message.
+func (m *message) failure() error {
+	if m.Code != "" {
+		return &remote.ConnectError{Code: m.Code, Message: m.Text}
+	}
+	return errors.New(m.Text)
 }
 
 func answer(ctx context.Context, asker remote.Asker, m *message) (*message, error) {
@@ -209,7 +228,7 @@ func Unmount(ctx context.Context, key string, now bool, tell func(*Status)) erro
 		case typeDone:
 			return nil
 		case typeFailed:
-			return errors.New(m.Text)
+			return m.failure()
 		}
 	}
 }

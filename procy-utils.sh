@@ -676,6 +676,42 @@ procy_fail_response() {
     fail "API request failed for ${endpoint}: HTTP ${http_code} - $(procy_printable "$(procy_error_text "$body")")"
 }
 
+# procy_ports_refusal BODY DEVICE PORT [HOST]: for the answer to a tunnel request to HOST:PORT behind DEVICE that the
+# organization's public ports or the device refuse, says why and what to do instead, and ends with status 2. Returns 1
+# for any other answer. With PROCY_TUNNEL_FALLBACK=1 the tunnel was the way of procy ssh, rdp and the like on a server
+# that can't connect through a sign-in: then procy forward can't help either.
+procy_ports_refusal() {
+    local body="$1" device port="$3" host="${4:-}" target
+    device="$(printf '%q' "$(procy_printable "$2")")"
+    case "$(procy_error_code "$body")" in
+        ERR_CODE_PUBLIC_PORTS_OFF)
+            if [ -n "${PROCY_TUNNEL_FALLBACK:-}" ]; then
+                fail_with 2 "This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator."
+            fi
+            target="$port"
+            if [ -n "$host" ]; then
+                host="$(procy_printable "$host")"
+                target="${host}:${port}"
+                [[ "$host" == *:* ]] && target="[${host}]:${port}"
+                [[ "$target" =~ ^[][A-Za-z0-9.:_-]+$ ]] || target="$(printf '%q' "$target")"
+                host=" ${port} $(printf '%q' "$host")"
+            fi
+            printf >&2 '❌ Error: Public ports are off in your organization. Use procy forward %s %s instead.\n' "$device" "$target"
+            # A terminal and a remote desktop need no port. Not SSH for another port or host: it may be Windows.
+            if [ "$port" == 22 ] && [ -z "$host" ]; then
+                printf >&2 '(procy ssh %s connects without a port.)\n' "$device"
+            elif [ "$port" == 3389 ]; then
+                printf >&2 '(procy rdp %s%s connects without a port.)\n' "$device" "$host"
+            fi
+            exit 2
+            ;;
+        ERR_CODE_PUBLIC_PORTS_LIST_REQUIRED | ERR_CODE_PUBLIC_PORTS_LIST_TOO_WIDE | ERR_CODE_DEVICE_REFUSES_SERVER)
+            fail_with 2 "$(procy_printable "$(procy_error_text "$body")")"
+            ;;
+    esac
+    return 1
+}
+
 # Resolve an exact client name to its id in PROCY_CLIENT_ID. Call it in the script's own shell, not in $(...):
 # with a session and no organization asked for, a client not found in the default organization is looked for in
 # the login's other organizations. One match is used only when confirmed at a terminal (else the command stops and
@@ -1136,7 +1172,12 @@ procy_read_via() {
     VIA=()
     while IFS= read -r line; do VIA+=("$line"); done <<<"$1"
     case "${VIA[0]:-}:${#VIA[@]}" in
-        connect:5 | tunnel:1 | tunnel:2) return 0 ;;
+        connect:5) return 0 ;;
+        tunnel:1 | tunnel:2)
+            # for procy-tunnel: if public ports refuse its tunnel, there is no other way
+            export PROCY_TUNNEL_FALLBACK=1
+            return 0
+            ;;
     esac
     fail "Unexpected answer about how to reach the device: $(procy_printable "$1")"
 }

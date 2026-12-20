@@ -154,11 +154,14 @@ start_forward() {
         wait "$FORWARD_PID" || rc=$?
         FORWARD_PID=""
         # refused (2), not encrypted under --end-to-end (4), an error (1): the forward has said why
+        [ "$rc" -eq 2 ] && fail_with 2 "Can't connect to the remote desktop of the client."
         [ "$rc" -eq 3 ] || fail "Can't connect to the remote desktop of the client."
         why="This Procy server can't connect through a sign-in yet."
     fi
     procy_end_to_end && fail "${why} PROCY_END_TO_END is set, so no tunnel is used."
     printf '%s; using a tunnel.\n' "${why%.}" >&2
+    # for procy-tunnel: if public ports refuse its tunnel, there is no other way
+    export PROCY_TUNNEL_FALLBACK=1
 }
 
 # --- Main Script ---

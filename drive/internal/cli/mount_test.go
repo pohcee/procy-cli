@@ -313,6 +313,20 @@ func TestRealEnds(t *testing.T) {
 		return errors.New("over")
 	}
 	fails(t, "There is no folder /data.", "mount", source, c.at)
+
+	// A device that refuses connections made by the server: its message, exit 2, and sshfs but on Windows.
+	const why = "nas doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)."
+	c.s.SignIn = func(s *fakeserver.Conn, _ fakeserver.Open) error {
+		_ = s.JSON(map[string]string{"type": "error", "code": "ERR_CODE_DEVICE_REFUSES_SERVER", "message": why})
+		return errors.New("over")
+	}
+	out, status := procy("mount", source, c.at)
+	require.Equal(t, 2, status, out)
+	want := "Error: " + why + " Use procy sshfs nas instead.\n"
+	if runtime.GOOS == "windows" {
+		want = "Error: " + why + "\n"
+	}
+	require.True(t, strings.HasSuffix(out, want), out)
 }
 
 func TestRealManyFiles(t *testing.T) {

@@ -53,6 +53,21 @@ var said = map[string]string{
 	"access_lost":        "You don't have access to the device any more.",
 	"device_gone":        "The device is gone.",
 	"server_stopping":    "The Procy server is stopping.",
+	CodeDeviceRefuses:    "The device doesn't accept this connection (its [connections] settings).",
+}
+
+// CodeDeviceRefuses is a device that refuses the connection by its [connections] settings: people's procy
+// (accept_people), or connections that the server makes itself (accept_from_server) where the server can't encrypt
+// to the device. It is final, as every refusal: nothing else is tried, and no port tunnel.
+const CodeDeviceRefuses = "device_refuses"
+
+// refusedPrefix starts the device's own rejection of a channel it refuses; an older server passes it on as it is.
+const refusedPrefix = "procy-refused:"
+
+// deviceSaid is what the device's own rejections mean.
+var deviceSaid = map[string]string{
+	"people": "The device doesn't accept connections from people's procy (its [connections] accept_people setting).",
+	"server": "The device doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).",
 }
 
 // What to do next, after the server's message.
@@ -73,6 +88,9 @@ func hint(code, message string) string {
 // refusal is an Error for a code of the server, or of the device.
 func refusal(code, message string, endToEnd bool) *Error {
 	message = plain.Text(message) // the server's, or the device's
+	if what, ok := strings.CutPrefix(message, refusedPrefix); ok {
+		code, message = CodeDeviceRefuses, deviceSaid[strings.TrimSpace(what)]
+	}
 	if message == "" {
 		message = said[code]
 	}
@@ -99,7 +117,7 @@ func endError(code, message string) *Error {
 func Fatal(err *Error) bool {
 	switch err.Code {
 	case "unauthorized", "forbidden", "transfer_limit", "no_access", "restricted_tunnels", "signed_out",
-		"access_lost", "device_gone", "device_paused", CodeOldServer:
+		"access_lost", "device_gone", "device_paused", CodeDeviceRefuses, CodeOldServer:
 		return true
 	}
 	return false
