@@ -133,7 +133,7 @@ func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	case ctx.Err() != nil:
 		return 130
 	}
-	a.note("Error: %s", err)
+	a.note("Error: %s", plain(err.Error())) // it may carry a text of the server
 	var ce *connect.Error
 	if errors.As(err, &ce) {
 		return ce.Exit

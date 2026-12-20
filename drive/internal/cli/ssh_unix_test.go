@@ -56,6 +56,7 @@ func setupDevices(t *testing.T, dirName string) *devices {
 	require.NoError(t, os.MkdirAll(dir, 0o755))
 	t.Setenv("FAKE_DIR", dir)
 	t.Setenv("PROCY_END_TO_END", "")
+	t.Setenv("RPORT_END_TO_END", "")
 	write := func(name, text string) string {
 		p := filepath.Join(dir, name)
 		require.NoError(t, os.WriteFile(p, []byte(text), 0o755)) //nolint:gosec // fake programs
@@ -138,6 +139,15 @@ func TestSSHOldServer(t *testing.T) {
 	d = setupDevices(t, "y")
 	t.Setenv("FAKE_CHECK", "3")
 	t.Setenv("PROCY_END_TO_END", "1")
+	fails(t, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
+	require.NotContains(t, d.read(t, "self.log"), "forward")
+	require.Empty(t, d.read(t, "ssh.args"))
+
+	// the legacy name counts as everywhere else (auth.Env): it never leads to a tunnel
+	d = setupDevices(t, "z")
+	t.Setenv("FAKE_CHECK", "3")
+	t.Setenv("PROCY_END_TO_END", "")
+	t.Setenv("RPORT_END_TO_END", "1")
 	fails(t, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
 	require.NotContains(t, d.read(t, "self.log"), "forward")
 	require.Empty(t, d.read(t, "ssh.args"))

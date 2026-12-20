@@ -193,6 +193,10 @@ type Connect struct {
 	LieTarget string
 	// End sends an end frame with this code once a connection is open.
 	End string
+	// LieText is added to the device's name, the user and the messages, as a server that hides terminal commands in them.
+	LieText string
+	// LieID answers the websocket for this device id instead of the one asked for; PreflightID the preflight.
+	LieID, PreflightID string
 
 	Devices    map[string]*ConnectDevice // by id
 	Preflights int
@@ -429,7 +433,7 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 		key = cmpStr(c.NamedKey, d.Key)
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
-		"version": 1, "client_id": d.ID, "client_name": d.Name, "user": "user", "encrypted": d.Encrypted,
+		"version": 1, "client_id": cmpStr(c.PreflightID, d.ID), "client_name": d.Name + c.LieText, "user": "user" + c.LieText, "encrypted": d.Encrypted,
 		"device_key": key, "online": d.Online,
 	}})
 }
@@ -462,6 +466,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refuse, serverMode, lieKey, lieTarget, end := c.RefuseSocket, c.ServerMode, cmpStr(c.LieKey, c.NamedKey), c.LieTarget, c.End
+	lieText, lieID := c.LieText, c.LieID
 	c.mu.Unlock()
 
 	ws, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"Procy-Connect": {"1"}})
@@ -498,7 +503,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		refuse = "device_old"
 	}
 	if refuse != "" {
-		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": messages[refuse]})
+		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": messages[refuse] + lieText})
 		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
 		return
 	}
@@ -507,8 +512,8 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	var toDevice io.WriteCloser
 	var fromDevice io.Reader
 	var closeDevice func()
-	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "client_id": d.ID, "client_name": d.Name,
-		"user": "user", "connection_id": "conn-" + strconv.Itoa(connNumber)}
+	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "client_id": cmpStr(lieID, d.ID), "client_name": d.Name + lieText,
+		"user": "user" + lieText, "connection_id": "conn-" + strconv.Itoa(connNumber)}
 	if device {
 		answer["mode"], answer["device_key"] = "device", cmpStr(lieKey, d.Key)
 		person, deviceEnd := pipePair()
@@ -570,7 +575,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	if end != "" {
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			_ = sendJSON(map[string]any{"type": "end", "code": end, "message": messages[end]})
+			_ = sendJSON(map[string]any{"type": "end", "code": end, "message": messages[end] + lieText})
 			_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
 			_ = ws.NetConn().Close()
 		}()

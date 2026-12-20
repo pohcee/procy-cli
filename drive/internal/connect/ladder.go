@@ -3,6 +3,8 @@ package connect
 import (
 	"fmt"
 	"net/http"
+
+	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
 // Exit statuses of procy connect and forward.
@@ -60,11 +62,12 @@ var hints = map[string]string{
 
 // refusal is an Error for a code of the server, or of the device.
 func refusal(code, message string, endToEnd bool) *Error {
+	message = plain.Text(message) // the server's, or the device's
 	if message == "" {
 		message = said[code]
 	}
 	if message == "" {
-		message = fmt.Sprintf("The connection was refused (%s).", code)
+		message = fmt.Sprintf("The connection was refused (%s).", plain.Text(code))
 	}
 	if h := hints[code]; h != "" {
 		message += " " + h
@@ -109,18 +112,19 @@ func foreign(host string, status int) *Error {
 		host, status, http.StatusText(status))}
 }
 
-// Sentence says how the bytes of a connection travel. It is one of the sentences that may be said about this.
+// Sentence says how the bytes of a connection travel. It is one of the sentences that may be said about this. The
+// server's names are said without control characters, so that none can rewrite the line.
 func Sentence(i Info) string {
 	switch {
 	case i.Encrypted:
-		return "Encrypted from this computer to " + i.ClientName + "."
+		return "Encrypted from this computer to " + plain.Text(i.ClientName) + "."
 	case i.Plain:
 		return "Not encrypted between this computer and Procy."
 	}
-	return "Encrypted to Procy, and from Procy to " + i.ClientName + "."
+	return "Encrypted to Procy, and from Procy to " + plain.Text(i.ClientName) + "."
 }
 
 // Connected is the first line about a connection: who reached what, and how.
 func Connected(i Info) string {
-	return fmt.Sprintf("Connected to %s as %s. %s", i.ClientName, i.User, Sentence(i))
+	return fmt.Sprintf("Connected to %s as %s. %s", plain.Text(i.ClientName), plain.Text(i.User), Sentence(i))
 }

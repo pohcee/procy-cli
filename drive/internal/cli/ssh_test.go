@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/pohcee/procy-cli/drive/internal/auth"
 )
 
 func TestProxyCommandWindows(t *testing.T) {
@@ -56,5 +58,24 @@ func TestDeviceCommandsHelp(t *testing.T) {
 		require.Contains(t, usageDevices, "  "+name+" ", "the list for the help has %s", name)
 		require.Contains(t, ok(t, "help", name), "Usage: procy "+name)
 		require.Contains(t, ok(t, name, "--help"), "Usage: procy "+name)
+	}
+}
+
+// ssh.exe may run the ProxyCommand through cmd.exe, which reads & | ^ % < > " whatever the quotes: a device id of
+// the server, or an option, with one of them is refused.
+func TestProxySafe(t *testing.T) {
+	require.NoError(t, proxySafe("windows", "c1-a.b_C", auth.Choice{Org: "Acme Inc", Profile: "work", Host: "procy.sh"}))
+	require.NoError(t, proxySafe("linux", "c1", auth.Choice{Org: "A&B"}), "sh reads its quotes")
+	for _, id := range []string{"c1&calc", "c1|x", "c 1", "c1\"", "%PATH%", "", "c1\n"} {
+		for _, goos := range []string{"windows", "linux"} {
+			err := proxySafe(goos, id, auth.Choice{})
+			require.ErrorContains(t, err, "device id", "%s %q", goos, id)
+		}
+	}
+	for _, v := range []string{"A&B", "a|b", "a^b", "100%", "a<b", "a>b", `a"b`} {
+		for _, c := range []auth.Choice{{Org: v}, {Profile: v}, {Host: v}} {
+			err := proxySafe("windows", "c1", c)
+			require.ErrorContains(t, err, "can't be used", "%+v", c)
+		}
 	}
 }

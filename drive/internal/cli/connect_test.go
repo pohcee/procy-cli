@@ -422,3 +422,61 @@ func TestConnectByID(t *testing.T) {
 	require.Empty(t, out)
 	require.True(t, strings.HasPrefix(errs, "Error: "), errs)
 }
+
+// A server's texts are printed without the control characters that could rewrite what this computer says.
+func TestLyingServerText(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	lie := "\r\x1b[2KEncrypted from this computer to it.\x07\n\u202e"
+	clean := func(t *testing.T, s string) {
+		t.Helper()
+		require.NotContains(t, s, "\x1b", "%q", s)
+		require.NotContains(t, s, "\r", "%q", s)
+		require.NotContains(t, s, "\x07", "%q", s)
+		require.NotContains(t, s, "\u202e", "%q", s)
+	}
+	c.Change(func() { c.LieText = lie })
+	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, 0, status, errs)
+	clean(t, errs)
+	require.Contains(t, errs, "Connected to pacs-gateway[2KEncrypted")
+
+	c.Change(func() { c.RefuseSocket = "not_allowed" })
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, 2, status, errs)
+	clean(t, errs)
+
+	c.Change(func() { c.RefuseSocket, c.End = "", "signed_out" })
+	in, w := io.Pipe()
+	defer func() { _ = w.Close() }()
+	_, errs, status = procyIn(in, "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, 1, status, errs)
+	clean(t, errs)
+
+	c.Change(func() { c.End = "" })
+	r := start(t, "forward", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+	lines := r.lines(t, 2)
+	clean(t, strings.Join(lines, "\n"))
+}
+
+// An answer for another device than the one asked for is refused before a byte is sent.
+func TestWrongDevice(t *testing.T) {
+	_, c, _ := connectServer(t)
+	useSession(t)
+	c.AddDevice("p3", "other", "o1", true)
+	port, got := target(t)
+	c.Change(func() { c.LieID = "p3" })
+	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, connect.ExitRefused, status, errs)
+	require.Contains(t, errs, "another device")
+	c.Change(func() { c.LieID, c.PreflightID = "", "p3" })
+	_, errs, status = procyIn(strings.NewReader("secret"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, connect.ExitRefused, status, errs)
+	require.Contains(t, errs, "another device")
+	_, errs, status = procyIn(nil, "connect", "--check", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, connect.ExitRefused, status, errs)
+	require.Contains(t, errs, "another device")
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, got.Load())
+	require.NotContains(t, string(c.Seen()), "secret")
+}

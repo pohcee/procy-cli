@@ -844,19 +844,28 @@ procy_get_client_ssh_username() {
     response=$(procy_api_raw "GET" "$endpoint") || exit 1
     http_code=$(procy_uint "$(tail -n1 <<<"$response")" 0)
     body=$(sed '$ d' <<<"$response")
+    local username
     if [ "$http_code" -eq 403 ] || procy_route_missing "$http_code" "$body"; then
-        procy_get_client_vault_value_by_key "${client_id}" "ssh-user"
+        username="$(procy_get_client_vault_value_by_key "${client_id}" "ssh-user")" || exit 1
+        procy_check_ssh_username "$client_name" "$username"
+        echo "$username"
         return
     fi
     [[ "$http_code" -ge 200 && "$http_code" -lt 300 ]] || procy_fail_response "$endpoint" "$http_code" "$body"
 
-    local username
     username=$(jq -r '.data.username // ""' <<<"$body" 2>/dev/null) || fail "Unexpected answer from ${PROCY_HOST} for ${endpoint}."
     [ -z "$username" ] && fail "No SSH username is saved for client ${client_name}. Add an SSH credential to it in Procy."
-    # it becomes part of "user|host|port" and of ssh and scp arguments
-    [[ "$username" == -* || "$username" == *"|"* || "$username" =~ [[:cntrl:]] ]] &&
-        fail "Client ${client_name}: the SSH username '$(procy_printable "$username")' can't be used."
+    procy_check_ssh_username "$client_name" "$username"
     echo "$username"
+}
+
+# procy_check_ssh_username CLIENT_NAME USERNAME: fails unless USERNAME can be used for SSH, wherever it came from. It
+# becomes a line of procy_ssh_via's output, part of "user|host|port", and an ssh or scp argument: so no leading -, no |
+# and no control character (a newline among them).
+procy_check_ssh_username() {
+    [[ -z "$2" || "$2" == -* || "$2" == *"|"* || "$2" =~ [[:cntrl:]] ]] &&
+        fail "Client ${1}: the SSH username '$(procy_printable "$2")' can't be used."
+    return 0
 }
 
 # Build a JSON object of all vault key/value pairs for a client.
@@ -1028,9 +1037,14 @@ procy_go() {
 # is opened on the server. Only where that can't be (no program for this computer, or a server too old for it), they
 # use a tunnel for this computer's address, as before, and say so. A refused connection is never tried another way.
 
-# Whether connections must be encrypted to the device (PROCY_END_TO_END=1, the program's --end-to-end).
+# Whether connections must be encrypted to the device (PROCY_END_TO_END=1, the program's --end-to-end). The legacy
+# name RPORT_END_TO_END counts when PROCY_END_TO_END is empty, as in the program (connect.EnvEndToEnd).
 procy_end_to_end() {
-    case "${PROCY_END_TO_END:-}" in
+    local v="${PROCY_END_TO_END:-${RPORT_END_TO_END:-}}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    v="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')"
+    case "$v" in
         "" | 0 | false | no) return 1 ;;
     esac
     return 0
@@ -1083,6 +1097,9 @@ procy_ssh_via() {
             0)
                 local user
                 user="$(procy_get_client_ssh_username "${PROCY_CLIENT_ID}" "$name")" || exit 1
+                # each value is one line of the output, whatever its source
+                procy_check_ssh_username "$name" "$user"
+                [[ "$org" =~ [[:cntrl:]] ]] && fail "The organization has a control character: $(procy_printable "$org")."
                 printf 'connect\n%s\n%s\n%s\n%s\n' "$org" "$user" "procy-${PROCY_CLIENT_ID//[^A-Za-z0-9._-]/-}" \
                     "$(procy_proxy_command "$program" "$org" "$scheme" "${PROCY_CLIENT_ID}")"
                 return 0
@@ -1100,4 +1117,16 @@ procy_ssh_via() {
     procy_end_to_end && fail "${why} PROCY_END_TO_END is set, so no tunnel is used."
     printf '%s; using a tunnel.\n' "${why%.}" >&2
     printf 'tunnel\n%s\n' "$org"
+}
+
+# procy_read_via OUTPUT: sets VIA to the lines of procy_ssh_via's OUTPUT; fails unless they are as many as it prints
+# (5 for connect; 1 or 2 for tunnel), so that no value can add a line of its own.
+procy_read_via() {
+    local line
+    VIA=()
+    while IFS= read -r line; do VIA+=("$line"); done <<<"$1"
+    case "${VIA[0]:-}:${#VIA[@]}" in
+        connect:5 | tunnel:1 | tunnel:2) return 0 ;;
+    esac
+    fail "Unexpected answer about how to reach the device: $(procy_printable "$1")"
 }

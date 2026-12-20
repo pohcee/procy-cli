@@ -406,6 +406,10 @@ for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "pr
     assert_not_contains "${n}: PROCY_END_TO_END=1 never uses a tunnel" "$CURL_LOG" "/tunnels"
     assert_contains "${n}: and says why" "$OUT$ERR" "PROCY_END_TO_END is set, so no tunnel is used."
     # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=3 RPORT_END_TO_END=1 "${ROOT}/"$c
+    assert_eq "${n}: the legacy RPORT_END_TO_END=1 counts too" "1:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: and never uses a tunnel" "$CURL_LOG" "/tunnels"
+    # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=3 STUB_NO_TUNNELS=1 "${ROOT}/"$c
     assert_eq "${n}: an old server uses a tunnel, as before" 0 "$RC"
     assert_contains "${n}: the tunnel is for this computer's address" "$CURL_LOG" "acl=203.0.113.9"
@@ -430,6 +434,29 @@ for c in "procy.sh ssh -- dev1 uptime" "procy.sh scp -- ${WORK}/x dev1:/tmp/" "p
     assert_eq "procy ${c#procy.sh } works" 0 "$RC"
     assert_contains "procy ${c#procy.sh } connects" "$SSH_LOG" "ubuntu@procy-c1"
 done
+# The username from the ssh-user vault entry (a user who may not ask the server) is checked as the server's is: a
+# newline would add lines to what procy_ssh_via prints (the ProxyCommand among them), a leading - would be an option.
+for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "procy-rsync.sh ${WORK}/x dev1:/tmp/" "procy-sshfs.sh dev1:/home ${WORK}/mnt"; do
+    n="${c%%.sh*}"
+    for bad in $'admin\nprocy-c1\ntouch '"${WORK}/pwned" '-oProxyCommand=touch' 'a|b' $'a\rb'; do
+        rm -f "${WORK}/pwned"
+        # shellcheck disable=SC2086 # the command and its arguments
+        run "${NEW[@]}" STUB_GO_EXIT=0 STUB_ROUTE_ERR=forbidden STUB_VAULT_USER="$bad" "${ROOT}/"$c
+        assert_eq "${n}: the vault username $(printf %q "$bad") is refused and nothing runs" "1:" "$RC:$SSH_LOG"
+        assert_contains "${n}: and it says why" "$OUT$ERR" "can't be used"
+        [ -e "${WORK}/pwned" ] && not_ok "${n}: the vault username ran a command"
+    done
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=0 STUB_ROUTE_ERR=forbidden "${ROOT}/"$c
+    assert_eq "${n}: a plain vault username works" 0 "$RC"
+    assert_contains "${n}: and is used" "$SSH_LOG" "admin@procy-c1"
+done
+# What procy_ssh_via prints is taken only with as many lines as it prints.
+via() { bash -c 'source "$1"; procy_read_via "$2" && printf "%s|" "${VIA[@]}"' _ "${ROOT}/procy-utils.sh" "$1" 2>&1; }
+assert_eq "procy_read_via takes connect's 5 lines" "connect||u|procy-c1|pc|" "$(via $'connect\n\nu\nprocy-c1\npc')"
+assert_eq "and tunnel's" "tunnel|o2|" "$(via $'tunnel\no2')"
+assert_contains "and refuses a line more" "$(via $'connect\n\nu\nx\nprocy-c1\npc')" "Unexpected answer"
+assert_contains "or less" "$(via $'connect\n\nu\nprocy-c1')" "Unexpected answer"
 run "${NEW[@]}" PROCY_DRIVE_PROGRAM="${WORK}/none" PROCY_END_TO_END=1 "${ROOT}/procy-ssh.sh" dev1 uptime
 assert_eq "without the program and with PROCY_END_TO_END=1 nothing runs" "1:" "$RC:$SSH_LOG"
 assert_not_contains "and no tunnel is opened" "$CURL_LOG" "/tunnels"
@@ -647,6 +674,8 @@ done
 run "${RDP[@]}" PROCY_END_TO_END=1 PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
 assert_eq "procy-rdp: PROCY_END_TO_END=1 on an old server exits 1" "1:" "$RC:$SSH_LOG"
 assert_not_contains "procy-rdp: and opens no tunnel" "$CURL_LOG" "/tunnels"
+run "${RDP[@]}" RPORT_END_TO_END=1 PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "procy-rdp: the legacy RPORT_END_TO_END=1 counts too" "1:" "$RC:$SSH_LOG"
 run "${RDP[@]}" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
 assert_contains "procy-rdp on an old server says it uses a tunnel" "$ERR" "This Procy server can't connect through a sign-in yet; using a tunnel."
 run "${RDP[@]}" PATH="$(rdp_bin none)" "${ROOT}/procy-rdp.sh" dev1

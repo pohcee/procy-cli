@@ -22,10 +22,9 @@ PROCY_TUNNEL="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/procy-tunnel.sh"
 # procy_ssh_target DEVICE SCHEME: sets VIA to how SSH reaches the device (procy_ssh_via): through connect, else on a
 # server too old for it through a tunnel, as before, with SSH_USER, SSH_HOST and SSH_PORT.
 procy_ssh_target() {
-  local client="$1" output line
+  local client="$1" output
   output=$(procy_ssh_via "$client" "$2") || exit 1
-  VIA=()
-  while IFS= read -r line; do VIA+=("$line"); done <<<"$output"
+  procy_read_via "$output"
   [ "${VIA[0]}" == connect ] && return 0
   [ -n "${VIA[1]:-}" ] && export PROCY_ORG="${VIA[1]}"
   # procy-tunnel <client_name> returns "user|host|port"
