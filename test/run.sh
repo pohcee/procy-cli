@@ -1021,10 +1021,12 @@ run "$P" version extra
 assert_contains "procy version takes no arguments" "$RC:$ERR" "procy version takes no arguments"
 run "$P" help version
 assert_contains "procy help version shows its help" "$RC:$OUT" "0:Usage: procy version"
+if bash_only "a missing package.json"; then
 mkdir "${WORK}/nopackage"
 cp "${ROOT}/procy.sh" "${ROOT}/procy-utils.sh" "${WORK}/nopackage"
 run "${WORK}/nopackage/procy.sh" version
 assert_contains "procy version without package.json fails" "$RC:$ERR" "1:❌ Error: package.json is missing"
+fi
 run "$P" frobnicate
 assert_eq "procy with an unknown command exits 1" 1 "$RC"
 assert_contains "procy names the unknown command" "$ERR" "Unknown command: frobnicate"
