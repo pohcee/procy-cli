@@ -143,7 +143,7 @@ _procy_main_completion() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD - 1]:-}"
-    local commands="login logout whoami orgs org help version clients ssh rdp scp rsync sshfs forward connect tunnel mount unmount mounts status metadata credentials"
+    local commands="login logout whoami orgs org help version clients ssh rdp scp rsync sshfs forward connect service tunnel mount unmount mounts status metadata credentials"
 
     # Find the command word, skipping the global options and their values.
     i=1
@@ -191,6 +191,8 @@ _procy_main_completion() {
             ;;
         login) COMPREPLY=($(compgen -W "--host --lifetime --no-browser" -- "$cur")) ;;
         orgs) COMPREPLY=($(compgen -W "--json" -- "$cur")) ;;
+        status) COMPREPLY=($(compgen -W "--switches" -- "$cur")) ;;
+        service) [ "$pos" -eq 1 ] && COMPREPLY=($(compgen -W "status start stop restart logs install update uninstall" -- "$cur")) ;;
         ssh|rdp|scp|rsync|sshfs|forward|connect|tunnel|mount|unmount|mounts|metadata|credentials)
             # The procy-<cmd> completion, on the words from the command on.
             local COMP_WORDS=("procy-${cmd}" "${COMP_WORDS[@]:cmd_index + 1}")

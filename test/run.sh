@@ -773,6 +773,14 @@ assert_eq "procy forward passes the options and what procy resolved on" \
     "0:linux-amd64 org=Beta profile=ops host=h.example|<forward><--local><9000><--><-x><127.0.0.1:80>" "$RC:$(paste -sd'|' <<<"$OUT")"
 gorun 3 "${ROOT}/procy.sh" connect --stdio web-01 22
 assert_eq "procy connect runs the program's connect" "0:<connect><--stdio><web-01><22>" "$RC:$(tail -n1 <<<"$OUT")"
+gorun 11 "${ROOT}/procy.sh" service restart --yes
+assert_eq "procy service runs the program's service" "0:<service><restart><--yes>" "$RC:$(tail -n1 <<<"$OUT")"
+gorun 12 "${ROOT}/procy.sh" status --switches --json
+assert_eq "procy status --switches runs the program's status" "0:<status><--switches><--json>" "$RC:$(tail -n1 <<<"$OUT")"
+gorun 13 "${ROOT}/procy.sh" status --json --switches
+assert_eq "in any order" "0:<status><--json><--switches>" "$RC:$(tail -n1 <<<"$OUT")"
+gorun 14 "${ROOT}/procy.sh" help service
+assert_eq "procy help service is the program's" "0:<service><--help>" "$RC:$(tail -n1 <<<"$OUT")"
 gorun 4 MACHINE=armv7l "${ROOT}/procy.sh" forward web-01 8080
 assert_contains "32-bit ARM gets procy-drive-linux-arm" "$RC:$OUT" "0:linux-arm "
 gorun 5 MACHINE=i686 "${ROOT}/procy.sh" forward web-01 8080
@@ -867,6 +875,10 @@ pcomp_out="$(HOME="${CHOME}" PATH="${STUBS}:/usr/bin:/bin" bash -c '
     c procy con
     c procy forward de
     c procy connect --stdio de
+    c procy serv
+    c procy service re
+    c procy service logs re
+    c procy status --s
 ' _ "${ROOT}/completion.sh" 2>&1)"
 assert_not_contains "completion is registered for procy" "$pcomp_out" "missing:procy"
 assert_contains "procy completes commands" "$pcomp_out" "procy ss=>ssh sshfs"
@@ -885,6 +897,10 @@ assert_contains "procy completes forward" "$pcomp_out" "procy forw=>forward"
 assert_contains "procy completes connect" "$pcomp_out" "procy con=>connect"
 assert_contains "procy forward completes client names" "$pcomp_out" "procy forward de=>dev1 dev2"
 assert_contains "procy connect completes client names after options" "$pcomp_out" "procy connect --stdio de=>dev1 dev2"
+assert_contains "procy completes service" "$pcomp_out" "procy serv=>service"
+assert_contains "procy service completes its commands" "$pcomp_out" "procy service re=>restart"
+assert_contains "and only once" "$pcomp_out" "procy service logs re=>none"
+assert_contains "procy status completes --switches" "$pcomp_out" "procy status --s=>--switches"
 
 echo "# procy dispatcher"
 P="${ROOT}/procy.sh"
@@ -894,6 +910,12 @@ assert_eq "procy clients --json prints what procy-clients prints" "$NEW_JSON_OUT
 assert_contains "procy clients uses PROCY_CREDENTIALS" "$CURL_LOG" "-u newuser:newpass"
 run "${NEW[@]}" "$P" status
 assert_eq "procy status prints .data" '{"version":"0.16.1"}' "$(jq -c . <<<"$OUT")"
+DISPATCHED="$RC:$OUT:$ERR"
+run "${NEW[@]}" "${ROOT}/procy-status.sh"
+assert_eq "procy status prints what procy-status prints" "$RC:$OUT:$ERR" "$DISPATCHED"
+run "${NEW[@]}" "$P" status --json
+assert_eq "procy status still refuses other options" 1 "$RC"
+assert_eq "and doesn't run the program" "" "$GO_LOG"
 run "${NEW[@]}" STUB_TUNNEL_HOST=node2.example "$P" ssh dev1 uptime
 assert_contains "procy ssh connects through the tunnel" "$SSH_LOG" "ssh://admin@node2.example:20001 uptime"
 run "$P" help

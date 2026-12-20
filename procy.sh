@@ -16,7 +16,7 @@ fi
 source "$UTILS_FILE"
 
 # The commands of the Go program (procy-drive), which procy runs with the resolved options in the environment.
-PROCY_GO_COMMANDS=(forward connect)
+PROCY_GO_COMMANDS=(forward connect service)
 
 # The procy-* commands procy runs as subcommands.
 PROCY_SUBCOMMANDS=(clients ssh rdp scp rsync sshfs tunnel mount unmount mounts status metadata credentials)
@@ -56,6 +56,9 @@ Commands (the procy-* commands, same arguments):
   unmount FOLDER     Unmap it, when all is saved.
   mounts             List the mapped drives, and what isn't saved yet.
   status             Server status.
+  status --switches  The switches of this computer: connect out, accept connections, be managed.
+  service status     The Procy client of this device. Also start, stop, restart, logs, install, update and
+                     uninstall: see procy help service.
   metadata CLIENT    A client's metadata.
   credentials CLIENT [--json]
                      A client's saved credentials, without their secrets.
@@ -501,6 +504,12 @@ main() {
         *)
             if is_go_command "$cmd"; then
                 procy_go "$cmd" "$@"
+            fi
+            if [ "$cmd" == status ]; then
+                local arg
+                for arg in "$@"; do
+                    if [ "$arg" == --switches ]; then procy_go status "$@"; fi
+                done
             fi
             is_subcommand "$cmd" || fail "Unknown command: ${cmd} (see procy help)"
             local target
