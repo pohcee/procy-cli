@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -350,6 +351,10 @@ type Stream struct {
 	Info Info
 	ws   *wsConn
 	conn session.Conn // the session in mode device, else ws
+	// plain: mode server, where the server ignores procy's eof (a plain stream can't be half-closed), so CloseWrite
+	// ends the connection both ways, as a port tunnel does.
+	plain bool
+	ended atomic.Bool // CloseWrite ended a plain stream: reads end as at an end
 }
 
 // Open opens one connection to the device: one websocket, with TLS to the device inside it when the server offers
@@ -431,7 +436,7 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 				"encrypted to " + info.ClientName + ", and you asked for end to end. Nothing was sent."}
 		}
 		c.start()
-		s := &Stream{Info: info, ws: c, conn: c}
+		s := &Stream{Info: info, ws: c, conn: c, plain: true}
 		d.tell(info)
 		return s, nil
 	case "device":
@@ -490,6 +495,9 @@ func (d *Device) tell(i Info) {
 
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.conn.Read(p)
+	if err != nil && s.ended.Load() && s.ws.endErr() == nil {
+		return n, io.EOF
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		if e := s.ws.endErr(); e != nil {
 			return n, e
@@ -508,8 +516,16 @@ func (s *Stream) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// CloseWrite tells the other end that no more bytes come from here.
-func (s *Stream) CloseWrite() error { return s.conn.CloseWrite() }
+// CloseWrite tells the other end that no more bytes come from here. A plain stream (mode server) can't pass that on:
+// the server ignores the eof, and the device would never learn of it. It is closed instead, both ways, and its reads
+// end as at an end.
+func (s *Stream) CloseWrite() error {
+	if s.plain {
+		s.ended.Store(true)
+		return s.Close()
+	}
+	return s.conn.CloseWrite()
+}
 
 // Close ends the connection.
 func (s *Stream) Close() error {

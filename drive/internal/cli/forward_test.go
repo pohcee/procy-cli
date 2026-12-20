@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -102,11 +103,30 @@ func freePort(t *testing.T) int {
 // talk sends a line through a local port and reads it back.
 func talk(t *testing.T, addr, what string) {
 	t.Helper()
+	talkHalf(t, addr, what, true)
+}
+
+// talkPlain does so without ending its writing first, as a plain connection (mode server) can't be half-closed.
+func talkPlain(t *testing.T, addr, what string) {
+	t.Helper()
+	talkHalf(t, addr, what, false)
+}
+
+func talkHalf(t *testing.T, addr, what string, half bool) {
+	t.Helper()
 	c, err := net.Dial("tcp", addr)
 	require.NoError(t, err)
 	defer func() { _ = c.Close() }()
 	_, err = c.Write([]byte(what))
 	require.NoError(t, err)
+	if !half {
+		b := make([]byte, len(what))
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		_, err = io.ReadFull(c, b)
+		require.NoError(t, err)
+		require.Equal(t, what, string(b))
+		return
+	}
 	require.NoError(t, c.(*net.TCPConn).CloseWrite())
 	b, err := io.ReadAll(c)
 	require.NoError(t, err)
@@ -305,8 +325,8 @@ func TestForwardModeChanges(t *testing.T) {
 	r.lines(t, 2)
 	talk(t, "127.0.0.1:"+strconv.Itoa(local), "a")
 	c.Change(func() { c.ServerMode = true })
-	talk(t, "127.0.0.1:"+strconv.Itoa(local), "b")
-	talk(t, "127.0.0.1:"+strconv.Itoa(local), "c")
+	talkPlain(t, "127.0.0.1:"+strconv.Itoa(local), "b")
+	talkPlain(t, "127.0.0.1:"+strconv.Itoa(local), "c")
 	require.Equal(t, "Encrypted to Procy, and from Procy to pacs-gateway.\n", r.err.String())
 
 	// With --end-to-end, those connections are refused, and the forward goes on.
@@ -375,4 +395,57 @@ func TestForwardOldServer(t *testing.T) {
 	_, errs, status = procyIn(nil, "forward", "--local", "0", "pacs-gateway", "8080")
 	require.Equal(t, 2, status, errs)
 	require.Contains(t, errs, "Tunnels are off in this organization.")
+}
+
+// A plain connection (an old device) can't be half-closed: the server ignores procy's eof. When the local side ends
+// its writing, the connection is ended both ways, as a port tunnel does, and nothing stays open after the local
+// connection has closed.
+func TestForwardPlainHalfClose(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.AddDevice("p2", "old-box", "o1", false)
+	local := freePort(t)
+	r := start(t, "forward", "--local", strconv.Itoa(local), "old-box", strconv.Itoa(port))
+	r.lines(t, 2)
+	before := runtime.NumGoroutine()
+
+	lc, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
+	require.NoError(t, err)
+	_, err = lc.Write([]byte("hi"))
+	require.NoError(t, err)
+	got := make([]byte, 2)
+	_ = lc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err = io.ReadFull(lc, got)
+	require.NoError(t, err)
+	require.Equal(t, "hi", string(got))
+	require.Equal(t, 1, c.OpenSockets())
+
+	require.NoError(t, lc.(*net.TCPConn).CloseWrite())
+	_, err = io.ReadAll(lc)
+	require.NoError(t, err, "the local connection was ended")
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the websocket was closed")
+	require.NoError(t, lc.Close())
+	settled(t, before)
+
+	// A local connection that closes at once without a byte ends it as well.
+	lc, err = net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
+	require.NoError(t, err)
+	waitSockets(t, c, 2)
+	require.NoError(t, lc.Close())
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+	settled(t, before)
+}
+
+// settled waits until no more goroutines run than before.
+func settled(t *testing.T, before int) {
+	t.Helper()
+	for range 500 {
+		if runtime.NumGoroutine() <= before {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	buf := make([]byte, 1<<20)
+	t.Fatalf("goroutines were left: %d, before %d\n%s", runtime.NumGoroutine(), before, buf[:runtime.Stack(buf, true)])
 }

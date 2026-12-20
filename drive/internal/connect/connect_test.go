@@ -90,3 +90,35 @@ func TestSentencesPlain(t *testing.T) {
 	i.Encrypted = false
 	require.Equal(t, "Encrypted to Procy, and from Procy to a[2Kb.", connect.Sentence(i))
 }
+
+// A plain stream (mode server) can't be half-closed: the server ignores the eof. CloseWrite ends it both ways, and
+// what is read then ends as at an end.
+func TestPlainCloseWrite(t *testing.T) {
+	for _, name := range []string{"PROCY_CREDENTIALS", "RPORT_CREDENTIALS", "PROCY_TOKEN", "PROCY_PROFILE", "PROCY_ORG", "PROCY_END_TO_END"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if !fakeserver.SessionBuilt() {
+		t.Cleanup(connect.SetSession(fakeserver.FakeKey, fakeserver.FakeDial))
+	}
+	s := fakeserver.New(t)
+	c := s.Connect(s.API())
+	c.AddDevice("p2", "old-box", "o1", false)
+	port := fakeserver.EchoServer(t)
+	a := &auth.Auth{Host: s.URL, From: auth.FromToken, Secret: "session"}
+	conn, info, err := connect.Open(t.Context(), a, connect.Options{Device: "old-box", Port: port})
+	require.NoError(t, err)
+	require.False(t, info.Encrypted)
+	_, err = conn.Write([]byte("ping"))
+	require.NoError(t, err)
+	got := make([]byte, 4)
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, 1, c.OpenSockets())
+	require.NoError(t, conn.(*connect.Stream).CloseWrite())
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+	_, err = conn.Read(got)
+	require.ErrorIs(t, err, io.EOF)
+	require.Nil(t, conn.(*connect.Stream).Ended())
+	require.NoError(t, conn.Close())
+}

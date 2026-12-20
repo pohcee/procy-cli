@@ -102,16 +102,46 @@ func TestConnectStdioServerMode(t *testing.T) {
 	_, c, port := tlsServer(t)
 	useSession(t)
 	c.AddDevice("p2", "old-box", "o1", false)
-	out, errs, status := procyIn(strings.NewReader("hello "+marker), "connect", "--stdio", "old-box", strconv.Itoa(port))
+	// A plain connection can't be half-closed: the answer comes while the input is still open.
+	what := "hello " + marker
+	answering := fakeserver.TargetServer(t, func(tc *net.TCPConn) {
+		b := make([]byte, len(what))
+		if _, err := io.ReadFull(tc, b); err == nil {
+			_, _ = tc.Write(b)
+		}
+		_ = tc.Close()
+	})
+	in := &openInput{data: []byte(what), end: make(chan struct{})}
+	defer close(in.end)
+	out, errs, status := procyIn(in, "connect", "--stdio", "old-box", strconv.Itoa(answering))
 	require.Equal(t, 0, status, errs)
-	require.Equal(t, "hello "+marker, out)
+	require.Equal(t, what, out)
 	require.Equal(t, "Connected to old-box as user. Encrypted to Procy, and from Procy to old-box.", firstLine(errs))
 	require.Contains(t, string(c.Seen()), marker) // as it is: readable on the server
 
-	// --quiet never drops it.
+	// --quiet never drops it. The end of the input ends the connection both ways, at once.
+	began := time.Now()
 	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "--quiet", "old-box", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, "Encrypted to Procy, and from Procy to old-box.\n", errs)
+	require.Less(t, time.Since(began), 3*time.Second)
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// openInput gives data, then nothing until end is closed.
+type openInput struct {
+	data []byte
+	end  chan struct{}
+}
+
+func (r *openInput) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	<-r.end
+	return 0, io.EOF
 }
 
 // A server for tests on this computer, with http://, isn't encrypted to Procy either.

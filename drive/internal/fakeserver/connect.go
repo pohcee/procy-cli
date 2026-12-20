@@ -259,6 +259,13 @@ func (c *Connect) AddDevice(id, name, org string, encrypted bool) *ConnectDevice
 	return d
 }
 
+// OpenSockets returns the websockets that are open now.
+func (c *Connect) OpenSockets() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.open)
+}
+
 // CloseAll ends every websocket.
 func (c *Connect) CloseAll() {
 	c.mu.Lock()
@@ -614,8 +621,10 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
+			// The server passes on procy's eof only to a device session: a plain stream can't be half-closed, and the
+			// eof is ignored, as the real server does.
 			var m struct{ Type string }
-			if json.Unmarshal(b, &m) == nil && m.Type == "eof" {
+			if json.Unmarshal(b, &m) == nil && m.Type == "eof" && device {
 				_ = toDevice.Close()
 			}
 		}
