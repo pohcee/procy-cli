@@ -1,11 +1,11 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -24,10 +24,28 @@ func onDevice(t *testing.T, goos string) *fakedevice.Device {
 	d := fakedevice.New(t, goos)
 	old, oldTerm, oldExe := deviceSystem, isTerminal, executable
 	deviceSystem = d.System
+	// The worker is this process, as root.
+	deviceSystem.Detachers = []func(context.Context, string, ...string) error{func(_ context.Context, exe string, args ...string) error {
+		go func() {
+			out := &syncBuffer{}
+			a := &app{name: exe, out: out, err: out, terminal: openTerminal}
+			if err := a.run(context.Background(), args); err != nil {
+				t.Errorf("the worker: %s %s", err, out)
+			}
+		}()
+		return nil
+	}}
+	oldTiming, oldEvery, oldSignals, oldRoot := devicesvc.Timing, workerEvery, ignoreSignals, runsAsRoot
+	devicesvc.Timing.Every, devicesvc.Timing.Stable, devicesvc.Timing.AfterError = time.Millisecond, 5*time.Millisecond, 50*time.Millisecond
+	devicesvc.Timing.Start, devicesvc.Timing.Restart, devicesvc.Timing.StartsAgain = 100*time.Millisecond, 200*time.Millisecond, 10*time.Millisecond
+	workerEvery, ignoreSignals, runsAsRoot = time.Millisecond, func() {}, func() bool { return false }
 	isTerminal = func() bool { return false }
 	executable = func() (string, error) { return "/opt/procy/procy", nil }
 	t.Setenv("PROCY_NO_SUDO", "")
-	t.Cleanup(func() { deviceSystem, isTerminal, executable = old, oldTerm, oldExe })
+	t.Cleanup(func() {
+		deviceSystem, isTerminal, executable = old, oldTerm, oldExe
+		devicesvc.Timing, workerEvery, ignoreSignals, runsAsRoot = oldTiming, oldEvery, oldSignals, oldRoot
+	})
 	return d
 }
 
@@ -151,9 +169,9 @@ func TestElevateWindows(t *testing.T) {
 	executable = func() (string, error) { return `C:\Program Files\rport\procy.exe`, nil }
 	var asked []string
 	old := elevateWindows
-	elevateWindows = func(_ context.Context, exe string, args []string, out *bytes.Buffer) (int, error) {
+	elevateWindows = func(_ context.Context, exe string, args []string, out io.Writer) (int, error) {
 		asked = append([]string{exe}, args...)
-		out.WriteString("The Procy client is running.\n")
+		_, _ = io.WriteString(out, "The Procy client is running.\n")
 		return 0, nil
 	}
 	t.Cleanup(func() { elevateWindows = old })
@@ -172,7 +190,8 @@ func TestServiceStartStop(t *testing.T) {
 	require.Equal(t, "The Procy client is running.\n", serviceOK(t, "start"))
 	require.Equal(t, "The Procy client is stopped.\n", serviceOK(t, "stop"))
 	require.Equal(t, "The Procy client is running.\n", serviceOK(t, "restart"))
-	require.Equal(t, []string{"systemctl start rport", "systemctl stop rport", "systemctl restart rport"}, d.Calls())
+	require.Equal(t, []string{"systemctl start rport", "systemctl stop rport", "systemctl restart rport"},
+		filter(d.Calls(), "start rport", "stop rport"))
 
 	d.Answer("systemctl restart rport", fakedevice.Answer{Out: "Job for rport.service failed because the control process exited.", Code: 1})
 	out, code := service("restart")

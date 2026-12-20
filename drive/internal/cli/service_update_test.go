@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -101,8 +102,8 @@ func TestUpdateRunsTheScriptAsTheLibraryEntry(t *testing.T) {
 	serviceOK(t, "update", "--no-wait")
 	serviceOK(t, "update", "--no-wait", "--unstable")
 	calls = filter(w.Calls(), "powershell")
-	require.Regexp(t, `^powershell -ExecutionPolicy Bypass -File \S+\.ps1 -m$`, calls[0])
-	require.Regexp(t, `^powershell -ExecutionPolicy Bypass -File \S+\.ps1 -m -t$`, calls[1])
+	require.Regexp(t, `^powershell -NoProfile -ExecutionPolicy Bypass -File \S+\.ps1 -m$`, calls[0])
+	require.Regexp(t, `^powershell -NoProfile -ExecutionPolicy Bypass -File \S+\.ps1 -m -t$`, calls[1])
 }
 
 func TestUpdateNeedsRoot(t *testing.T) {
@@ -124,47 +125,103 @@ func TestUpdateNoInstallerHere(t *testing.T) {
 	}
 }
 
-func TestUpdateWait(t *testing.T) {
-	for status, want := range map[string]int{"success": 0, "rolled_back": 11, "rollback_failed": 12} {
-		d := onDevice(t, "linux")
-		d.Admin = true
-		d.Install(t, "systemd", "0.30.3")
-		srv, _ := updateServer(t)
-		d.Write(t, "/etc/rport/procy.json", procyJSON(srv.URL+"/pairing"), 0o644)
-		old := waitEvery
-		waitEvery = time.Millisecond
-		t.Cleanup(func() { waitEvery = old })
-		// An old result, then the script starts the supervisor, which says running, then its result.
-		d.Write(t, "/var/lib/rport-update/status.json", `{"status": "rolled_back", "from": "0.29.0", "to": "0.30.0", "started": "2026-01-01T00:00:00Z", "finished": "2026-01-01T00:05:00Z", "message": "old"}`, 0o644)
-		d.Answer("sh ", fakedevice.Answer{Do: func(devicesvc.Cmd) error {
-			started := time.Now().UTC().Format(time.RFC3339)
-			d.Write(t, "/var/lib/rport-update/status.json", `{"status": "running", "from": "0.30.3", "to": "0.31.0", "started": "`+started+`", "finished": "", "message": "updating 0.30.3 to 0.31.0"}`, 0o644)
-			go func() {
-				time.Sleep(20 * time.Millisecond)
-				d.Write(t, "/var/lib/rport-update/status.json", `{"status": "`+status+`", "from": "0.30.3", "to": "0.31.0", "started": "`+started+`", "finished": "`+started+`", "message": "the new client did not connect"}`, 0o644)
-			}()
-			return nil
-		}})
-		out, code := service("update", "--wait")
-		require.Equal(t, want, code, out)
-		require.Contains(t, out, status+", 0.30.3 to 0.31.0")
-		require.NotContains(t, out, "old")
+// supervised is what the update scripts do once the supervisor runs: they write its script, it writes "running" and
+// then its result; on a terminal the script waits for that, and ends with 1 if it isn't a success.
+func supervised(t *testing.T, d *fakedevice.Device, status string, scriptWaits bool) fakedevice.Answer {
+	code := 0
+	if scriptWaits && status != "success" {
+		code = 1
 	}
+	return fakedevice.Answer{Code: code, Do: func(devicesvc.Cmd) error {
+		started := time.Now().UTC().Format(time.RFC3339)
+		d.Write(t, "/var/lib/rport-update/supervise.sh", "#!/bin/sh\n", 0o700)
+		d.Write(t, "/var/lib/rport-update/status.json", `{"status": "running", "from": "0.30.3", "to": "0.31.0", "started": "`+started+`", "finished": "", "message": "updating 0.30.3 to 0.31.0"}`, 0o644)
+		result := func() {
+			d.Write(t, "/var/lib/rport-update/status.json", `{"status": "`+status+`", "from": "0.30.3", "to": "0.31.0", "started": "`+started+`", "finished": "`+started+`", "message": "the new client did not connect"}`, 0o644)
+		}
+		if scriptWaits {
+			result()
+		} else {
+			go func() { time.Sleep(20 * time.Millisecond); result() }()
+		}
+		return nil
+	}}
+}
 
-	// Nothing to do: the script starts no supervisor, the old result stays
+const oldResult = `{"status": "rolled_back", "from": "0.29.0", "to": "0.30.0", "started": "2026-01-01T00:00:00Z", "finished": "2026-01-01T00:05:00Z", "message": "old"}`
+
+// updating is a device that knows its server, with an old result.
+func updating(t *testing.T) *fakedevice.Device {
 	d := onDevice(t, "linux")
 	d.Admin = true
-	d.Install(t, "systemd", "0.31.0")
+	d.Install(t, "systemd", "0.30.3")
 	srv, _ := updateServer(t)
 	d.Write(t, "/etc/rport/procy.json", procyJSON(srv.URL+"/pairing"), 0o644)
-	d.Write(t, "/var/lib/rport-update/status.json", `{"status": "rolled_back", "from": "0.29.0", "to": "0.30.0", "started": "2026-01-01T00:00:00Z", "finished": "2026-01-01T00:05:00Z", "message": "old"}`, 0o644)
-	oldAppear := waitAppear
-	waitAppear = 20 * time.Millisecond
-	t.Cleanup(func() { waitAppear = oldAppear })
+	d.Write(t, "/var/lib/rport-update/status.json", oldResult, 0o644)
+	old := waitEvery
+	waitEvery = time.Millisecond
+	t.Cleanup(func() { waitEvery = old })
+	return d
+}
+
+func TestUpdateWait(t *testing.T) {
+	for status, want := range map[string]int{"success": 0, "rolled_back": 11, "rollback_failed": 12} {
+		for _, scriptWaits := range []bool{true, false} { // the second as a command of the client
+			d := updating(t)
+			d.Answer("sh ", supervised(t, d, status, scriptWaits))
+			out, code := service("update", "--wait")
+			require.Equal(t, want, code, "%s %v: %s", status, scriptWaits, out)
+			require.Contains(t, out, status+", 0.30.3 to 0.31.0")
+			require.NotContains(t, out, "old")
+			if scriptWaits { // the exit status doesn't depend on who waits
+				d.Answer("sh ", supervised(t, d, status, true))
+				_, code = service("update")
+				require.Equal(t, want, code)
+			}
+		}
+	}
+	// Another error of the script stays its own, also beside an old result
+	d := updating(t)
+	d.Answer("sh ", fakedevice.Answer{Out: "Another update is running.\n", Code: 1})
+	out, code := service("update", "--wait")
+	require.Equal(t, 1, code)
+	require.NotContains(t, out, "Last update")
+}
+
+// Nothing to do: the script starts no supervisor, and nobody waits for one.
+func TestUpdateNothingToDo(t *testing.T) {
+	d := updating(t)
 	d.Answer("sh ", fakedevice.Answer{Out: "Nothing to do.\n"})
+	begin := time.Now()
 	out, code := service("update", "--wait")
 	require.Equal(t, 0, code, out)
 	require.NotContains(t, out, "rolled_back")
+	require.Less(t, time.Since(begin), waitAppear/2)
+}
+
+// --no-wait ends when the supervisor runs, though the script goes on waiting for its result.
+func TestUpdateNoWait(t *testing.T) {
+	d := updating(t)
+	run := d.System.Run
+	ended := false
+	deviceSystem.Run = func(ctx context.Context, c devicesvc.Cmd) error {
+		if c.Name != "sh" {
+			return run(ctx, c)
+		}
+		started := time.Now().UTC().Format(time.RFC3339)
+		d.Write(t, "/var/lib/rport-update/status.json", `{"status": "running", "started": "`+started+`"}`, 0o644)
+		select {
+		case <-ctx.Done():
+			ended = true
+			return ctx.Err()
+		case <-time.After(20 * time.Second):
+			return nil
+		}
+	}
+	out, code := service("update", "--no-wait")
+	require.Equal(t, 0, code, out)
+	require.True(t, ended, "the script's waiting is ended")
+	require.Contains(t, out, "goes on in the background")
 }
 
 func TestUpdateStatus(t *testing.T) {

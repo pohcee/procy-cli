@@ -11,8 +11,10 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
@@ -104,12 +106,54 @@ func (a *app) serverStatus(ctx context.Context) error {
 			return au.Why()
 		}
 	}
-	var out bytes.Buffer
-	if err := json.Indent(&out, raw, "", "  "); err != nil {
+	out, err := likeJQ(raw)
+	if err != nil {
 		return err
 	}
-	a.say("%s", out.Bytes())
+	a.say("%s", out)
 	return nil
+}
+
+var jsonString = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+// likeJQ writes JSON as jq does, which procy-status.sh uses: indented, and with the letters themselves where the
+// server wrote \u0026.
+func likeJQ(raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 {
+		return []byte("null"), nil
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, raw, "", "  "); err != nil {
+		return nil, err
+	}
+	return jsonString.ReplaceAllFunc(out.Bytes(), func(lit []byte) []byte {
+		var text string
+		if json.Unmarshal(lit, &text) != nil {
+			return lit
+		}
+		b := []byte{'"'}
+		for _, r := range text {
+			switch {
+			case r == '"' || r == '\\':
+				b = append(b, '\\', byte(r))
+			case r == '\b':
+				b = append(b, `\b`...)
+			case r == '\f':
+				b = append(b, `\f`...)
+			case r == '\n':
+				b = append(b, `\n`...)
+			case r == '\r':
+				b = append(b, `\r`...)
+			case r == '\t':
+				b = append(b, `\t`...)
+			case r < 0x20 || r == 0x7f:
+				b = fmt.Appendf(b, `\u%04x`, r)
+			default:
+				b = utf8.AppendRune(b, r)
+			}
+		}
+		return append(b, '"')
+	}), nil
 }
 
 // connectOut is the sign-in of this user, read without asking the server.

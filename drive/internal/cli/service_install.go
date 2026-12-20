@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -15,7 +17,7 @@ import (
 )
 
 // httpClient fetches the server's scripts, for tests.
-var httpClient = &http.Client{Timeout: 2 * time.Minute}
+var httpClient = &http.Client{Timeout: 2 * time.Minute, CheckRedirect: devicesvc.SafeRedirect}
 
 var pairingCode = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
@@ -29,6 +31,19 @@ func serverURL(s string) (string, error) {
 		return "", fmt.Errorf("--server %s %w", s, err)
 	}
 	return s, nil
+}
+
+// fetch gets a script of the server, which is then run as root.
+func (a *app) fetch(ctx context.Context, s devicesvc.System, address, name string) (string, func(), error) {
+	if u, err := url.Parse(address); err == nil && u.Scheme == "http" && !isLoopback(u.Hostname()) {
+		a.note("⚠️ %s has no encryption: anybody on the way can change what runs here as administrator. Use https.", u.Host)
+	}
+	return a.fetcher(s).Fetch(ctx, s, address, name+scriptExt(s))
+}
+
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
 }
 
 func (a *app) fetcher(s devicesvc.System) *devicesvc.Fetcher {
@@ -46,8 +61,11 @@ func (a *app) usageError(format string, args ...any) error {
 
 // runScript runs a script of the server, its output and exit status passing through.
 func (a *app) runScript(ctx context.Context, s devicesvc.System, file string, args []string) error {
-	c := s.ScriptCmd(file, args...)
-	c.Stdin, c.Stdout, c.Stderr = os.Stdin, a.out, a.err
+	c := s.ScriptCmd(a.unseen, file, args...)
+	if !a.unseen {
+		c.Stdin = os.Stdin
+	}
+	c.Stdout, c.Stderr = a.out, a.err
 	err := s.Run(ctx, c)
 	if code := devicesvc.ExitCode(err); code > 0 {
 		return exitWith(code)
@@ -90,7 +108,7 @@ func (a *app) serviceInstall(ctx context.Context, s devicesvc.System, paths devi
 			return a.usageError("%s", err)
 		}
 	}
-	if s.IsAdmin == nil || !s.IsAdmin() {
+	if !isAdmin(s) {
 		return a.elevate(ctx, s, o)
 	}
 	if err := a.installed(ctx, s, paths); err != nil {
@@ -99,7 +117,7 @@ func (a *app) serviceInstall(ctx context.Context, s devicesvc.System, paths devi
 	if o.config != "" {
 		return a.installConfig(ctx, s, paths)
 	}
-	file, cleanup, err := a.fetcher(s).Fetch(ctx, s, server+"/pairing/"+o.pairingCode, "rport-installer"+scriptExt(s))
+	file, cleanup, err := a.fetch(ctx, s, server+"/pairing/"+o.pairingCode, "rport-installer")
 	if err != nil {
 		return err
 	}
@@ -130,6 +148,12 @@ func (a *app) installConfig(ctx context.Context, s devicesvc.System, paths devic
 	if !s.Exists(paths.Client) {
 		return fmt.Errorf("there is no client at %s: unpack the client archive there first", paths.Client)
 	}
+	if err := s.CheckProgram(paths.Client); err != nil {
+		if s.GOOS == "windows" {
+			return fmt.Errorf("%w. Put the client and its config into %s", err, devicesvc.Default().Client)
+		}
+		return fmt.Errorf("%w. It becomes the program of a service: sudo chown root %s && sudo chmod 755 %s", err, paths.Client, paths.Client)
+	}
 	args := []string{"--service", "install", "--service-user", "rport", "--config", paths.Config}
 	if s.GOOS == "windows" {
 		args = []string{"--service", "install", "--config", paths.Config}
@@ -138,8 +162,8 @@ func (a *app) installConfig(ctx context.Context, s devicesvc.System, paths devic
 	if err := s.Run(ctx, c); err != nil {
 		return fmt.Errorf("%s: %w", c, err)
 	}
-	if err := s.Detect(paths).Start(ctx); err != nil {
-		return err
+	if err := devicesvc.StartRunning(ctx, s.Detect(paths)); err != nil {
+		return fmt.Errorf("the service is installed, but: %w", err)
 	}
 	a.say("The Procy client is running.")
 	return nil

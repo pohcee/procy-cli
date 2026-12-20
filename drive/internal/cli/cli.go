@@ -26,6 +26,7 @@ type app struct {
 	out, err io.Writer
 	choice   auth.Choice
 	terminal func() (in *os.File, done func(), err error)
+	unseen   bool // nobody sees this terminal or can answer: an elevated procy, or a worker
 }
 
 func (a *app) say(format string, args ...any)  { _, _ = fmt.Fprintf(a.out, format+"\n", args...) }
@@ -121,7 +122,11 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prepareTerminal()
 	a := &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
-	err := a.run(ctx, args)
+	return a.exitCode(ctx, a.run(ctx, args))
+}
+
+// exitCode says what went wrong, and returns the exit status.
+func (a *app) exitCode(ctx context.Context, err error) int {
 	if code, ok := a.exitStatus(err); ok { // procy service: its message is shown already
 		return code
 	}

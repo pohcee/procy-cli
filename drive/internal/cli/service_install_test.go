@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +37,7 @@ func scriptAnswer(t *testing.T, want string, out string, code int) fakedevice.An
 	return fakedevice.Answer{Out: out, Code: code, Do: func(c devicesvc.Cmd) error {
 		file := c.Args[0]
 		if c.Name == "powershell" {
-			file = c.Args[3]
+			file = c.Args[slices.Index(c.Args, "-File")+1]
 		}
 		b, err := os.ReadFile(file)
 		require.NoError(t, err)
@@ -81,7 +82,7 @@ func TestInstallPairingCode(t *testing.T) {
 	w.Answer("powershell ", scriptAnswer(t, "#!/bin/sh\necho installing\n", "", 0))
 	*agents = nil
 	serviceOK(t, "install", "--pairing-code", "ABC", "--server", srv.URL, "--", "-x")
-	require.Regexp(t, `^powershell -ExecutionPolicy Bypass -File \S+ -x$`, w.Calls()[0])
+	require.Regexp(t, `^powershell -NoProfile -ExecutionPolicy Bypass -File \S+ -x$`, w.Calls()[0])
 	require.Contains(t, (*agents)[0], "PowerShell")
 }
 
@@ -114,6 +115,8 @@ func TestInstallConfig(t *testing.T) {
 		{"linux", "systemd", "systemctl start rport"},
 		{"darwin", "launchd", "launchctl load /Library/LaunchDaemons/rport.plist"},
 		{"freebsd", "rc.d", "service rport start"},
+		{"linux", "init.d", "/etc/init.d/rport start"},
+		{"linux", "service", "service rport start"},
 	} {
 		d := onDevice(t, c.goos)
 		d.Admin = true
@@ -123,8 +126,13 @@ func TestInstallConfig(t *testing.T) {
 			d.Programs["systemctl"] = true
 			d.Mkdir(t, "/run/systemd/system")
 			d.Answer("systemctl is-active --quiet rport", fakedevice.Answer{Code: 3})
-			d.Answer("systemctl show -p LoadState --value rport", fakedevice.Answer{Out: "not-found"})
+			d.Answer("systemctl show -p LoadState rport", fakedevice.Answer{Out: "LoadState=not-found"})
 		}
+		d.Answer("pidof rport", fakedevice.Answer{Code: 1})
+		d.Answer("/usr/local/bin/rport --service install", fakedevice.Answer{Do: func(devicesvc.Cmd) error {
+			d.Install(t, c.manager, "0.30.3")
+			return nil
+		}})
 		out := serviceOK(t, "install", "--config", "/etc/rport/rport.conf")
 		require.Contains(t, out, "The Procy client is running.")
 		require.Equal(t, []string{"/usr/local/bin/rport --service install --service-user rport --config /etc/rport/rport.conf", c.start},

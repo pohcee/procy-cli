@@ -26,6 +26,9 @@ func bashProcy() string {
 	return filepath.Join(base, "procy", "cli", "procy.sh")
 }
 
+// runsAsRoot tells whether this process is root's.
+var runsAsRoot = func() bool { return os.Geteuid() == 0 }
+
 // handoff runs a command this program doesn't have with the Bash procy, if it is installed (not on Windows). It
 // returns false when there is nothing to hand off to.
 func (a *app) handoff(ctx context.Context, args []string) (bool, error) {
@@ -39,6 +42,18 @@ func (a *app) handoff(ctx context.Context, args []string) (bool, error) {
 			return true, exitWith(1)
 		}
 		return false, nil
+	}
+	if runsAsRoot() {
+		// sudo may keep the HOME of a person, whose files root doesn't run
+		real, err := filepath.EvalSymlinks(script)
+		if err == nil {
+			err = deviceSystem.RootOwned(real)
+		}
+		if err != nil {
+			a.note("procy %s is in the procy commands for people, and these aren't root's: %s. Run it without sudo.", args[0], err)
+			return true, exitWith(1)
+		}
+		script = real
 	}
 	self, _ := executable()
 	cmd := exec.CommandContext(ctx, "bash", append([]string{script}, args...)...) //nolint:gosec // G204: the person's own procy

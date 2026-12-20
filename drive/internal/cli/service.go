@@ -2,7 +2,6 @@ package cli
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -28,8 +26,9 @@ signing in never make a computer a device.
 
   NAME service status [--json]
       The client, its service, its switches and the last update.
-  NAME service start | stop | restart
-      The service.
+  NAME service start | stop | restart [--yes]
+      The service. A restart is finished also when the connection breaks off that it was asked over. A stop that
+      would take away the connection it is asked over needs a yes, or --yes.
   NAME service logs [-f] [-n LINES]
       The client's log.
   NAME service install --pairing-code CODE --server URL [-- INSTALLER OPTIONS]
@@ -47,7 +46,7 @@ All but status, logs and update --status need root (Windows: administrator). On 
 with sudo (Windows: asks for elevation); --no-sudo or PROCY_NO_SUDO=1 turns that off.
 
 Options:
-  --config FILE    The client's rport.conf, if not the usual one.
+  --config FILE    The client's rport.conf, if not the usual one (status, logs and install).
 
 Exit status: 0 done (update --status: success), 1 error, 2 usage, 10 an update is running, 11 rolled back,
 12 the rollback failed, 13 no update recorded.
@@ -58,6 +57,8 @@ var (
 	deviceSystem = devicesvc.Host
 	// isTerminal tells whether a person is at the terminal.
 	isTerminal = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stderr.Fd())) }
+	// elevatedOutput opens what the elevated procy writes to; only on Windows.
+	elevatedOutput = openElevatedOutput
 	// executable is the absolute path of this program.
 	executable = os.Executable
 	// followEvery is how often logs -f looks for new lines.
@@ -101,11 +102,22 @@ type serviceArgs struct {
 	wait, noWait bool
 	status       bool
 	yes          bool
-	output       string // elevated on Windows: where the output goes
+	output       string // elevated on Windows: who reads the output, and where (elevate.go)
+	worker       string // started to go on by itself: its folder (service_detached.go)
 }
 
 func (a *app) parseService(p *params) (*serviceArgs, error) {
-	o := &serviceArgs{args: append([]string(nil), p.args...), lines: 10}
+	o := &serviceArgs{lines: 10}
+	// Between procy and itself, only as the first argument; see elevatedArgs and detached.
+	if len(p.args) > 1 {
+		switch {
+		case p.args[0] == workerOption:
+			o.worker, p.args = p.args[1], p.args[2:]
+		case p.args[0] == outputOption && deviceSystem.GOOS == "windows":
+			o.output, p.args = p.args[1], p.args[2:]
+		}
+	}
+	o.args = append([]string(nil), p.args...)
 	for i, x := range p.args {
 		if x == "--" {
 			o.pass, p.args = p.args[i+1:], p.args[:i]
@@ -117,7 +129,7 @@ func (a *app) parseService(p *params) (*serviceArgs, error) {
 		flags := map[string]*bool{"--no-sudo": &o.noSudo, "--json": &o.json, "-f": &o.follow, "--follow": &o.follow,
 			"--unstable": &o.unstable, "--wait": &o.wait, "--no-wait": &o.noWait, "--status": &o.status, "--yes": &o.yes, "-y": &o.yes}
 		values := map[string]*string{"--config": &o.config, "-n": &lines, "--lines": &lines, "--server": &o.server,
-			"--pairing-code": &o.pairingCode, "--output": &o.output}
+			"--pairing-code": &o.pairingCode}
 		switch {
 		case name == "-h" || name == "--help":
 			return true, errHelp
@@ -162,26 +174,32 @@ func (a *app) service(ctx context.Context, p *params) error {
 		return err
 	}
 	if o.output != "" {
-		f, err := os.OpenFile(o.output, os.O_WRONLY|os.O_TRUNC, 0)
+		f, err := elevatedOutput(o.output)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = f.Close() }()
-		a.out, a.err = f, f
+		a.out, a.err, a.unseen = f, f, true
+		// The messages for an error, too
+		return exitWith(a.exitCode(ctx, a.serviceCommand(ctx, o)))
 	}
+	return a.serviceCommand(ctx, o)
+}
+
+func (a *app) serviceCommand(ctx context.Context, o *serviceArgs) error {
 	s := deviceSystem
 	paths := s.Paths().WithConfig(o.config)
+	if o.worker != "" {
+		return a.work(ctx, s, paths, o)
+	}
+	if o.config != "" && o.sub != "status" && o.sub != "logs" && o.sub != "install" {
+		return a.usageError("--config is for status, logs and install: there is one service of the Procy client, with its own config.")
+	}
 	switch o.sub {
 	case "status":
 		return a.serviceStatus(ctx, s, paths, o)
 	case "start", "stop", "restart":
-		if o.pass != nil {
-			return a.serviceUsage()
-		}
-		if s.IsAdmin == nil || !s.IsAdmin() {
-			return a.elevate(ctx, s, o)
-		}
-		return a.serviceControl(ctx, s, paths, o.sub)
+		return a.serviceControl(ctx, s, paths, o)
 	case "logs":
 		return a.serviceLogs(ctx, s, paths, o)
 	case "install":
@@ -199,67 +217,36 @@ func (a *app) serviceUsage() error {
 	return errUsage
 }
 
-// elevate runs procy again as root (sudo, with the absolute path of this program) or elevated on Windows, if a
-// person is at the terminal; else it says how.
-func (a *app) elevate(ctx context.Context, s devicesvc.System, o *serviceArgs) error {
-	exe, err := executable()
-	if err == nil && !filepath.IsAbs(exe) && !(s.GOOS == "windows" && isWindowsAbs(exe)) {
-		err = fmt.Errorf("%s isn't an absolute path", exe)
+// serviceControl is start, stop and restart.
+func (a *app) serviceControl(ctx context.Context, s devicesvc.System, paths devicesvc.Paths, o *serviceArgs) error {
+	if o.pass != nil {
+		return a.serviceUsage()
 	}
-	if exe == "" || err != nil {
-		exe = a.name
-	}
-	args := append([]string{"service"}, o.args...)
-	allowed := err == nil && !o.noSudo && os.Getenv("PROCY_NO_SUDO") != "1" && isTerminal()
-	if s.GOOS == "windows" {
-		if !allowed {
-			a.note("Run this in a terminal opened as administrator.")
-			return exitWith(devicesvc.ExitError)
-		}
-		var out bytes.Buffer
-		code, err := elevateWindows(ctx, exe, args, &out)
-		_, _ = a.out.Write(out.Bytes())
-		if err != nil {
+	if o.sub == "stop" && a.mayAct(s, o) {
+		if err := a.askOffline(s, o, "Stopping the Procy client takes this device offline, and nobody can start it again through Procy."); err != nil {
 			return err
 		}
-		return exitWith(code)
 	}
-	command := "sudo " + strings.Join(append([]string{exe}, args...), " ")
-	if !allowed {
-		a.note("Run this as root: %s", command)
-		return exitWith(devicesvc.ExitError)
+	if !isAdmin(s) {
+		return a.elevate(ctx, s, o)
 	}
-	a.note("Running it as root: %s", command)
-	err = s.Run(ctx, devicesvc.Cmd{Name: "sudo", Args: append([]string{"--", exe}, args...), Stdin: os.Stdin, Stdout: a.out, Stderr: a.err})
-	if code := devicesvc.ExitCode(err); code > 0 {
-		return exitWith(code)
-	}
-	return err
-}
-
-func isWindowsAbs(p string) bool {
-	return len(p) > 2 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') || strings.HasPrefix(p, `\\`)
-}
-
-func (a *app) serviceControl(ctx context.Context, s devicesvc.System, paths devicesvc.Paths, action string) error {
 	m := s.Detect(paths)
-	var err error
-	switch action {
-	case "start":
-		err = m.Start(ctx)
-	case "stop":
-		err = m.Stop(ctx)
-	default:
-		err = m.Restart(ctx)
+	if m.Name() == "none" {
+		return devicesvc.ErrNotInstalled
 	}
-	if err != nil {
+	if st, err := m.Status(ctx); err == nil && st == devicesvc.Missing {
+		return devicesvc.ErrNoService
+	}
+	if o.sub != "start" {
+		if o.sub == "restart" && origin(s) != devicesvc.Elsewhere {
+			a.note("This connection may break off now. The restart is finished without it.")
+		}
+		return a.detached(ctx, s, o)
+	}
+	if err := devicesvc.StartRunning(ctx, m); err != nil {
 		return err
 	}
-	if action == "stop" {
-		a.say("The Procy client is stopped.")
-	} else {
-		a.say("The Procy client is running.")
-	}
+	a.say("The Procy client is running.")
 	return nil
 }
 
@@ -388,7 +375,7 @@ func (a *app) serviceLogs(ctx context.Context, s devicesvc.System, paths devices
 		return devicesvc.ErrNotInstalled
 	}
 	d, err := switches.Read(s.Path(paths.Config))
-	if errors.Is(err, fs.ErrPermission) && (s.IsAdmin == nil || !s.IsAdmin()) {
+	if errors.Is(err, fs.ErrPermission) && !isAdmin(s) {
 		return a.elevate(ctx, s, o)
 	}
 	if err != nil {
@@ -413,7 +400,7 @@ func (a *app) serviceLogs(ctx context.Context, s devicesvc.System, paths devices
 		return err
 	}
 	f, err := os.Open(s.Path(file))
-	if errors.Is(err, fs.ErrPermission) && (s.IsAdmin == nil || !s.IsAdmin()) {
+	if errors.Is(err, fs.ErrPermission) && !isAdmin(s) {
 		return a.elevate(ctx, s, o)
 	}
 	if err != nil {

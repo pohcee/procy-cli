@@ -14,8 +14,7 @@ import (
 var (
 	// waitEvery is how often update --wait reads the result.
 	waitEvery = time.Second
-	// waitAppear is how long update --wait waits for the supervisor to start; the script may have had nothing
-	// to do.
+	// waitAppear is how long update --wait waits for the first word of the supervisor that the script started.
 	waitAppear = 20 * time.Second
 	// waitMost is how long the supervisor may take: its health check, the rollback and a margin.
 	waitMost = 10 * time.Minute
@@ -63,14 +62,14 @@ func (a *app) serviceUpdate(ctx context.Context, s devicesvc.System, paths devic
 			return a.usageError("%s", err)
 		}
 	}
-	if s.IsAdmin == nil || !s.IsAdmin() {
+	if !isAdmin(s) {
 		return a.elevate(ctx, s, o)
 	}
 	url, err := a.pairingURL(s, paths, o.server)
 	if err != nil {
 		return err
 	}
-	file, cleanup, err := a.fetcher(s).Fetch(ctx, s, url+"/update", "rport-update"+scriptExt(s))
+	file, cleanup, err := a.fetch(ctx, s, url+"/update", "rport-update")
 	if err != nil {
 		return err
 	}
@@ -83,13 +82,52 @@ func (a *app) serviceUpdate(ctx context.Context, s devicesvc.System, paths devic
 		args = append(args, "-t")
 	}
 	began := time.Now().Add(-5 * time.Second)
-	if err := a.runScript(ctx, s, file, append(args, o.pass...)); err != nil {
+	args = append(args, o.pass...)
+	if o.noWait {
+		return a.startUpdate(ctx, s, paths, file, args, began)
+	}
+	// On a terminal the script waits for the result itself, and ends with 1 if it isn't a success.
+	err = a.runScript(ctx, s, file, args)
+	if err != nil {
+		if u, ok := updateSince(s, paths, began); ok && u.Status != "running" && u.Code() != devicesvc.ExitOK {
+			a.say("Last update: %s", u)
+			return exitWith(u.Code())
+		}
 		return err
 	}
-	if o.noWait || !o.wait && !isTerminal() {
-		return nil
+	if !o.wait && !a.interactive() || !s.SupervisorSince(paths, began) {
+		return nil // nobody waits, or there was nothing to do
 	}
 	return a.waitForUpdate(ctx, s, paths, began)
+}
+
+// updateSince is the result of the update that began after began, if there is one.
+func updateSince(s devicesvc.System, paths devicesvc.Paths, began time.Time) (devicesvc.UpdateStatus, bool) {
+	u, _, err := s.ReadUpdateStatus(paths)
+	started, perr := time.Parse(time.RFC3339, u.Started)
+	return u, err == nil && perr == nil && !started.Before(began.Truncate(time.Second))
+}
+
+// startUpdate is update --no-wait: it ends as soon as the supervisor runs, which goes on without the script. The
+// script only waits from there on.
+func (a *app) startUpdate(ctx context.Context, s devicesvc.System, paths devicesvc.Paths, file string, args []string, began time.Time) error {
+	run, stop := context.WithCancel(ctx)
+	defer stop()
+	ended := make(chan error, 1)
+	go func() { ended <- a.runScript(run, s, file, args) }()
+	for {
+		select {
+		case err := <-ended:
+			return err
+		case <-time.After(waitEvery):
+		}
+		if u, ok := updateSince(s, paths, began); ok && u.Status == "running" {
+			stop()
+			<-ended
+			a.say("The update goes on in the background. Its result: %s service update --status", a.name)
+			return nil
+		}
+	}
 }
 
 // waitForUpdate shows the supervisor's result of the update that began after began.
@@ -97,15 +135,13 @@ func (a *app) waitForUpdate(ctx context.Context, s devicesvc.System, paths devic
 	appear, most := time.Now().Add(waitAppear), time.Now().Add(waitMost)
 	said := false
 	for {
-		u, _, err := s.ReadUpdateStatus(paths)
-		started, perr := time.Parse(time.RFC3339, u.Started)
-		ours := err == nil && perr == nil && !started.Before(began.Truncate(time.Second))
+		u, ours := updateSince(s, paths, began)
 		switch {
 		case ours && u.Status != "running":
 			a.say("Last update: %s", u)
 			return exitWith(u.Code())
 		case !ours && time.Now().After(appear):
-			return nil // nothing was started: the script said why
+			return fmt.Errorf("the update didn't start; see %s", paths.Stage)
 		case time.Now().After(most):
 			return fmt.Errorf("the update is still running after %s; see %s service update --status", waitMost, a.name)
 		case ours && !said:

@@ -21,7 +21,7 @@ func fetchWith(t *testing.T, tls bool, codes ...int) (tries int, err error) {
 		code := codes[min(tries, len(codes)-1)]
 		tries++
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte("echo update\n"))
+		_, _ = w.Write([]byte("#!/bin/sh\necho update\n"))
 	})
 	var srv *httptest.Server
 	if tls {
@@ -40,7 +40,7 @@ func fetchWith(t *testing.T, tls bool, codes ...int) (tries int, err error) {
 	file, cleanup, err := f.Fetch(context.Background(), s, srv.URL+"/pairing/update", "rport-update.sh")
 	if err == nil {
 		b, _ := os.ReadFile(file)
-		require.Equal(t, "echo update\n", string(b))
+		require.Equal(t, "#!/bin/sh\necho update\n", string(b))
 		cleanup()
 		_, statErr := os.Stat(filepath.Dir(file))
 		require.True(t, os.IsNotExist(statErr), "cleanup deletes the folder")
@@ -96,4 +96,10 @@ func TestUpdateNoSwapHere(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, forbidden.FindAllString(string(b), -1), f)
 	}
+}
+
+func scriptServer(t *testing.T, body string) string {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }

@@ -1,6 +1,7 @@
 package devicesvc
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -37,7 +38,30 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("%s answered %d %s", e.URL, e.Status, http.StatusText(e.Status))
 }
 
+const maxScript = 16 << 20
+
+var (
+	errNoScript   = errors.New("the answer isn't a script; is this the address of a Procy server?")
+	errNotWritten = errors.New("saving the script")
+	errPlain      = errors.New("the server sends on to an address without encryption (http); not used")
+)
+
+// SafeRedirect is the CheckRedirect of the client that fetches scripts: what came over https never goes on over http,
+// where anybody on the way could change what root runs.
+func SafeRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if req.URL.Scheme != "https" && via[len(via)-1].URL.Scheme == "https" {
+		return errPlain
+	}
+	return nil
+}
+
 func transient(err error) bool {
+	if errors.Is(err, errNoScript) || errors.Is(err, errNotWritten) || errors.Is(err, errPlain) {
+		return false
+	}
 	var he *HTTPError
 	if errors.As(err, &he) {
 		switch he.Status {
@@ -59,7 +83,7 @@ func transient(err error) bool {
 // Fetch downloads url into a new folder that only this user (root) can read, and returns the file and how to
 // delete the folder.
 func (f *Fetcher) Fetch(ctx context.Context, s System, url, name string) (file string, cleanup func(), err error) {
-	dir, err := s.tempDir()
+	dir, err := s.PrivateDir()
 	if err != nil {
 		return "", nil, err
 	}
@@ -75,7 +99,7 @@ func (f *Fetcher) Fetch(ctx context.Context, s System, url, name string) (file s
 	start, pause := now(), 2*time.Second
 	for try := 1; ; try++ {
 		left := budget - now().Sub(start)
-		err = f.once(ctx, url, file, min(max(left, 5*time.Second), 30*time.Second))
+		err = f.once(ctx, s, url, file, min(max(left, 5*time.Second), 30*time.Second))
 		if err == nil {
 			return file, cleanup, nil
 		}
@@ -108,7 +132,7 @@ func (f *Fetcher) Fetch(ctx context.Context, s System, url, name string) (file s
 	}
 }
 
-func (f *Fetcher) once(ctx context.Context, url, file string, timeout time.Duration) error {
+func (f *Fetcher) once(ctx context.Context, s System, url, file string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -128,35 +152,55 @@ func (f *Fetcher) once(ctx context.Context, url, file string, timeout time.Durat
 	if resp.StatusCode != http.StatusOK {
 		return &HTTPError{URL: url, Status: resp.StatusCode}
 	}
-	out, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxScript+1))
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, io.LimitReader(resp.Body, 16<<20))
+	if len(b) > maxScript {
+		return fmt.Errorf("%w: it is too large", errNoScript)
+	}
+	if err := s.checkScript(b); err != nil {
+		return err
+	}
+	// O_EXCL: never a file that somebody else has put there
+	out, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotWritten, err)
+	}
+	_, err = out.Write(b)
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
-	if err == nil && resp.ContentLength > 0 && n != resp.ContentLength {
-		err = fmt.Errorf("the connection broke off after %d of %d bytes", n, resp.ContentLength)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotWritten, err)
 	}
-	return err
+	return nil
 }
 
-// tempDir is a new folder that only root (or the administrators) can read.
-func (s System) tempDir() (string, error) {
-	parent := ""
-	if s.GOOS == "windows" && s.Root == "" {
-		parent = filepath.Join(os.Getenv("SystemRoot"), "Temp")
-	}
-	return os.MkdirTemp(parent, "procy-service-")
-}
-
-// ScriptCmd runs a script of the server: sh on Linux, Windows PowerShell on Windows.
-func (s System) ScriptCmd(file string, args ...string) Cmd {
+// ScriptCmd runs a script of the server: sh on Linux, Windows PowerShell on Windows, without the profile of the
+// person (it would run as administrator). hidden: nobody can answer a question.
+func (s System) ScriptCmd(hidden bool, file string, args ...string) Cmd {
 	if s.GOOS == "windows" {
-		return Cmd{Name: "powershell", Args: append([]string{"-ExecutionPolicy", "Bypass", "-File", file}, args...)}
+		c := Cmd{Name: "powershell", Args: []string{"-NoProfile"}}
+		if s.Root == "" {
+			c.Name, c.Env = SystemProgram("powershell"), scriptEnv()
+		}
+		if hidden {
+			c.Args = append(c.Args, "-NonInteractive")
+		}
+		c.Args = append(append(c.Args, "-ExecutionPolicy", "Bypass", "-File", file), args...)
+		return c
 	}
 	return Cmd{Name: "sh", Args: append([]string{file}, args...)}
+}
+
+// checkScript refuses an answer that can't be a script, such as the page of a website or of a hotel's network.
+func (s System) checkScript(b []byte) error {
+	text := bytes.TrimSpace(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")))
+	if len(text) == 0 || text[0] == '<' || text[0] == '{' || s.GOOS != "windows" && !bytes.HasPrefix(text, []byte("#!")) {
+		return errNoScript
+	}
+	return nil
 }
 
 // HasInstaller tells whether the server has an installer and a supervised update for this system.

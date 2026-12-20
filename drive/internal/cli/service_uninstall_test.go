@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/devicesvc"
 	"github.com/pohcee/procy-cli/drive/internal/fakedevice"
 )
 
@@ -60,7 +61,7 @@ func TestUninstallByHand(t *testing.T) {
 	d.Install(t, "launchd", "0.30.3")
 	d.Reset()
 	out := serviceOK(t, "uninstall", "--yes")
-	require.Equal(t, []string{"launchctl list rport", "launchctl unload /Library/LaunchDaemons/rport.plist",
+	require.Equal(t, []string{"launchctl print system/rport", "launchctl unload /Library/LaunchDaemons/rport.plist",
 		"/usr/local/bin/rport --service uninstall --config /etc/rport/rport.conf"}, d.Calls())
 	require.Contains(t, out, "/etc/rport")
 }
@@ -75,9 +76,23 @@ func TestUninstallWindows(t *testing.T) {
 	require.Contains(t, out, "Settings")
 	require.Empty(t, d.Calls())
 
+	// uninstall.bat deletes the folder it is in, but not the program that runs; cmd then ends with an error.
+	self := filepath.Join(t.TempDir(), "procy.exe")
+	require.NoError(t, os.WriteFile(self, []byte("procy"), 0o755))
+	executable = func() (string, error) { return self, nil }
 	d.Write(t, `C:\Program Files\rport\uninstall.bat`, "@echo off\n", 0o644)
+	d.Write(t, `C:\Program Files\rport\procy.exe`, "procy", 0o755)
+	d.Answer("cmd /c", fakedevice.Answer{Code: 1, Do: func(devicesvc.Cmd) error {
+		for _, f := range []string{"rport.exe", "rport.conf", "uninstall.bat"} {
+			_ = os.Remove(d.System.Path(`C:\Program Files\rport\` + f))
+		}
+		d.Answer("scm status", fakedevice.Answer{})
+		return nil
+	}})
 	serviceOK(t, "uninstall", "--yes")
-	calls := d.Calls()
+	require.Eventually(t, func() bool { return !d.System.Exists(`C:\Program Files\rport`) }, 5*time.Second, time.Millisecond,
+		"nothing is left")
+	calls := filter(d.Calls(), "cmd")
 	require.Len(t, calls, 1)
 	require.True(t, strings.HasPrefix(calls[0], `cmd /c C:\Program Files\rport\uninstall.bat`), calls[0])
 	for _, c := range calls {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -11,7 +12,7 @@ import (
 
 // serviceUninstall removes the device client the way it was installed: the update script's -u (Linux), the
 // uninstall.bat the installer wrote (Windows), rport --service uninstall (a client set up by hand). A person's
-// session and procy itself stay.
+// session stays. It asks here, where the person is, and removes in a procy of its own (uninstallNow).
 func (a *app) serviceUninstall(ctx context.Context, s devicesvc.System, paths devicesvc.Paths, o *serviceArgs) error {
 	if o.pass != nil && s.GOOS != "linux" {
 		return a.usageError("Only the Linux uninstall takes options after --.")
@@ -21,37 +22,64 @@ func (a *app) serviceUninstall(ctx context.Context, s devicesvc.System, paths de
 			return a.usageError("%s", err)
 		}
 	}
-	if s.IsAdmin == nil || !s.IsAdmin() {
-		return a.elevate(ctx, s, o)
-	}
 	m := s.Detect(paths)
 	if m.Name() == "none" {
 		return devicesvc.ErrNotInstalled
 	}
-	if !o.yes {
-		if !isTerminal() || !a.confirm("Remove the Procy client from this computer? It is then no longer a device. [y/N] ") {
+	if s.GOOS == "windows" && !s.Exists(uninstaller(paths)) {
+		a.note("The Procy client was installed with its MSI: uninstall it in Settings → Apps (Procy client, or RPort client).")
+		return exitWith(devicesvc.ExitError)
+	}
+	if a.mayAct(s, o) {
+		if err := a.askOffline(s, o, "Uninstalling the Procy client takes this device offline, and nobody can install it again through Procy."); err != nil {
+			return err
+		}
+	}
+	if a.mayAct(s, o) && !o.yes {
+		if !a.interactive() || !a.confirm("Remove the Procy client from this computer? It is then no longer a device. [y/N] ") {
 			a.note("Nothing removed. To remove the Procy client without a question: %s service uninstall --yes", a.name)
 			return exitWith(devicesvc.ExitError)
 		}
+		o.sayYes()
 	}
+	if !isAdmin(s) {
+		return a.elevate(ctx, s, o)
+	}
+	if s.GOOS == "linux" { // before the client is touched
+		if _, err := a.pairingURL(s, paths, o.server); err != nil {
+			return err
+		}
+	}
+	return a.detached(ctx, s, o)
+}
+
+func uninstaller(paths devicesvc.Paths) string { return installFolder(paths) + `\uninstall.bat` }
+
+// installFolder is the client's folder on Windows.
+func installFolder(paths devicesvc.Paths) string {
+	return paths.Client[:strings.LastIndex(paths.Client, `\`)]
+}
+
+func (a *app) uninstallNow(ctx context.Context, s devicesvc.System, paths devicesvc.Paths, o *serviceArgs) error {
+	m := s.Detect(paths)
 	switch {
 	case s.GOOS == "windows":
-		bat := paths.Client[:strings.LastIndex(paths.Client, `\`)] + `\uninstall.bat`
-		if !s.Exists(bat) {
-			a.note("The Procy client was installed with its MSI: uninstall it in Settings → Apps (Procy client, or RPort client).")
-			return exitWith(devicesvc.ExitError)
+		c := devicesvc.Cmd{Name: "cmd", Args: []string{"/c", uninstaller(paths)}, Stdout: a.out, Stderr: a.err}
+		if s.Root == "" {
+			c.Name = devicesvc.SystemProgram("cmd")
 		}
-		err := s.Run(ctx, devicesvc.Cmd{Name: "cmd", Args: []string{"/c", bat}, Stdout: a.out, Stderr: a.err})
-		if code := devicesvc.ExitCode(err); code > 0 {
-			return exitWith(code)
+		err := s.Run(ctx, c)
+		// The file deletes itself, and cmd may then end with an error: what counts is what is left.
+		if st, serr := m.Status(ctx); serr == nil && st == devicesvc.Missing && !s.Exists(paths.Client) {
+			return nil
 		}
-		return err
+		return errors.Join(errors.New("the Procy client wasn't removed completely"), err)
 	case s.HasInstaller():
 		url, err := a.pairingURL(s, paths, o.server)
 		if err != nil {
 			return err
 		}
-		file, cleanup, err := a.fetcher(s).Fetch(ctx, s, url+"/update", "rport-update"+scriptExt(s))
+		file, cleanup, err := a.fetch(ctx, s, url+"/update", "rport-update")
 		if err != nil {
 			return err
 		}
