@@ -53,13 +53,10 @@ type wsConn struct {
 
 func newWSConn(ws *websocket.Conn) *wsConn {
 	c := &wsConn{ws: ws, data: make(chan []byte, 16), stop: make(chan struct{})}
-	alive := func(string) error {
-		_ = ws.SetReadDeadline(time.Now().Add(silence))
-		return nil
-	}
-	ws.SetPongHandler(alive)
+	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(silence)) }
+	ws.SetPongHandler(func(string) error { alive(); return nil })
 	ws.SetPingHandler(func(m string) error {
-		_ = alive(m)
+		alive()
 		err := ws.WriteControl(websocket.PongMessage, []byte(m), time.Now().Add(10*time.Second))
 		if errors.Is(err, websocket.ErrCloseSent) {
 			return nil

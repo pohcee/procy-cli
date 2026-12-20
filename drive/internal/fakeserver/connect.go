@@ -383,7 +383,7 @@ func (c *Connect) tunnel(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			go func() {
-				up, err := net.Dial("tcp", target)
+				up, err := net.Dial("tcp", target) //nolint:gosec // a test server dials the target its test chose
 				if err != nil {
 					_ = down.Close()
 					return
@@ -449,6 +449,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	c.Sockets++
 	q := r.URL.Query()
 	c.Queries = append(c.Queries, q)
+	connNumber := len(c.Queries)
 	w.Header().Set("Procy-Connect", "1")
 	d, ok := c.who(w, r)
 	if !ok {
@@ -507,7 +508,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	var fromDevice io.Reader
 	var closeDevice func()
 	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "client_id": d.ID, "client_name": d.Name,
-		"user": "user", "connection_id": "conn-" + strconv.Itoa(len(c.Queries))}
+		"user": "user", "connection_id": "conn-" + strconv.Itoa(connNumber)}
 	if device {
 		answer["mode"], answer["device_key"] = "device", cmpStr(lieKey, d.Key)
 		person, deviceEnd := pipePair()
@@ -554,7 +555,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		default:
 			answer["reason"] = "node_old"
 		}
-		up, err := net.DialTimeout("tcp", target, 10*time.Second)
+		up, err := net.DialTimeout("tcp", target, 10*time.Second) //nolint:gosec // a test server dials the target its test chose
 		if err != nil {
 			_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": "unreachable", "message": messages["unreachable"]})
 			return
