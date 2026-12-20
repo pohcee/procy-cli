@@ -283,6 +283,14 @@ func readDevice(ctx context.Context, s devicesvc.System, paths devicesvc.Paths) 
 		info.Device = &d
 	case errors.Is(err, fs.ErrPermission):
 		info.Partial = true
+		// The client (0.34.0+) writes its switches, without credentials, where every user may read them. Only for
+		// the service's own config, and only from the installed client's version: another file says nothing of it.
+		if info.Version != "" && paths.Config == s.Paths().Config {
+			if r, err := switches.ReadReport(s.Path(switches.ReportPath(dataDirOf(s))), info.Version); err == nil {
+				d := r.Device()
+				info.Device, info.Partial = &d, false
+			}
+		}
 	case errors.Is(err, fs.ErrNotExist):
 		info.ConfigError = paths.Config + " is missing"
 	default:
@@ -469,4 +477,12 @@ func follow(ctx context.Context, path string, offset int64, out io.Writer) error
 		}
 		_ = f.Close()
 	}
+}
+
+// dataDirOf is the client's default data_dir on this system (as switches.ReportPath(""), for the system s).
+func dataDirOf(s devicesvc.System) string {
+	if s.GOOS == "windows" {
+		return `C:\Program Files\rport`
+	}
+	return "/var/lib/rport"
 }

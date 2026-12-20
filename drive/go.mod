@@ -15,6 +15,6 @@ require (
 require github.com/pelletier/go-toml/v2 v2.4.3 // indirect
 
 require (
-	github.com/pohcee/procy-server/share/switches v0.1.0
+	github.com/pohcee/procy-server/share/switches v0.2.0
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 )

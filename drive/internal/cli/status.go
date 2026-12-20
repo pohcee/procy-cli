@@ -30,7 +30,8 @@ Usage: $0 --switches [--json] [--config FILE]
     Accept connections   this computer is a device: it was paired, and its client runs
     Be managed           the device takes commands, scripts or files from the server
   Installing procy and signing in never make a computer a device; pairing does. As a user who can't read the
-  client's config, the device's details need sudo.
+  client's config, the details come from what a client 0.34.0 or newer writes itself (switches.json, without
+  credentials); with an older client they need sudo.
   --json         Print them as JSON.
   --config FILE  The config file of the device's client.
 `
