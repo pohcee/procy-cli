@@ -1,5 +1,5 @@
-// Package tunnel opens or reuses a port tunnel of the Procy server for this computer, as procy-tunnel.sh does: for
-// a server too old to connect through a sign-in. The tunnel lets only this computer's address in.
+// Package tunnel opens or reuses a port tunnel of the Procy server for this computer: for procy tunnel, and where a
+// server is too old to connect through a sign-in. A new tunnel lets only this computer's address in.
 package tunnel
 
 import (
@@ -12,10 +12,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/netcfg"
+	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
 // Tunnel is a port of the server that leads to the device.
@@ -39,6 +39,7 @@ const (
 	codePortsListTooWide  = "ERR_CODE_PUBLIC_PORTS_LIST_TOO_WIDE"
 	codePortsUnknown      = "ERR_CODE_PUBLIC_PORTS_UNKNOWN"
 	codeRefusesServer     = "ERR_CODE_DEVICE_REFUSES_SERVER"
+	codeExists            = "ERR_CODE_TUNNEL_TO_PORT_EXIST"
 )
 
 // MsgPortsOffFallback is said when public ports are off: a tunnel is only used where the server can't connect
@@ -46,12 +47,12 @@ const (
 const MsgPortsOffFallback = "This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator."
 
 // refused is the Error for a tunnel that public ports or the device refuse, or nil for any other answer.
-func refused(e *api.Error) *Error {
-	switch e.Code {
+func refused(code, message string) *Error {
+	switch code {
 	case CodePortsOff:
-		return &Error{Code: e.Code, Message: MsgPortsOffFallback}
+		return &Error{Code: code, Message: MsgPortsOffFallback}
 	case codePortsListRequired, codePortsListTooWide, codePortsUnknown, codeRefusesServer:
-		return &Error{Code: e.Code, Message: e.Message}
+		return &Error{Code: code, Message: message}
 	}
 	return nil
 }
@@ -144,7 +145,8 @@ func rank(acl, me string) int {
 	return -1
 }
 
-// find returns the best tunnel to host:port for this address, or nil.
+// find returns the best tunnel to port of host for this address, or nil. Host is as the server has it, or "" for the
+// device itself.
 func find(c *client, host string, port int, me string) *record {
 	var best *record
 	bestRank := 3
@@ -154,7 +156,7 @@ func find(c *client, host string, port int, me string) *record {
 		if err != nil || rp != port {
 			continue
 		}
-		if toDevice(host) && !toDevice(t.RHost) || !toDevice(host) && t.RHost != host {
+		if host == "" && !toDevice(t.RHost) || host != "" && t.RHost != host {
 			continue
 		}
 		if r := rank(t.ACL, me); r >= 0 && r < bestRank {
@@ -164,77 +166,184 @@ func find(c *client, host string, port int, me string) *record {
 	return best
 }
 
+// asker is how the server is asked: as procy tunnel does (people.go), or as procy forward does (Open). Its errors are
+// for the person.
+type asker interface {
+	// client asks for the device with its tunnels.
+	client(ctx context.Context) (*client, error)
+	// address asks which address this computer has, over IPv4: tunnels listen on IPv4 only.
+	address(ctx context.Context) (string, error)
+	// create asks once for a tunnel.
+	create(ctx context.Context, path string) answer
+	// again is called before the server is asked whether an unclear answer made a tunnel all the same.
+	again(a answer)
+}
+
+// answer is what came of a request for a tunnel.
+type answer struct {
+	made       *record
+	status     int // HTTP; 0 without an answer
+	code, text string
+	err        error // without an answer, or with one that isn't from a Procy server
+	unclear    bool  // the server may have made the tunnel although the request failed
+}
+
+func unclearStatus(status int) bool { return status >= 502 && status <= 504 }
+
+// want is a tunnel to port of host on the device's side ("" for the device itself), as remote names it.
+type want struct {
+	id, host, remote, scheme string
+	port, idle               int // idle: minutes
+}
+
+func (w want) path(me string) string {
+	return "/clients/" + url.PathEscape(w.id) + "/tunnels?remote=" + people.URI(w.remote) + "&scheme=" + w.scheme +
+		"&acl=" + me + "&idle-timeout-minutes=" + strconv.Itoa(w.idle) + "&protocol=tcp"
+}
+
+// get reuses a tunnel of c that lets this computer in, or makes one for its address only. Without a tunnel, the answer
+// says why.
+func get(ctx context.Context, s asker, c *client, w want) (*Tunnel, *answer, error) {
+	ip, err := s.address(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	t := &Tunnel{Address: ip}
+	found := func(r *record, reused bool) (*Tunnel, *answer, error) {
+		port, err := strconv.Atoi(string(r.LPort))
+		if err != nil || port < 1 || port > 65535 || !goodHost(r.TunnelHost) {
+			return nil, &answer{status: http.StatusOK}, nil
+		}
+		t.Host, t.Port, t.Reused = r.TunnelHost, port, reused
+		return t, nil, nil
+	}
+	if r := find(c, w.host, w.port, ip); r != nil {
+		return found(r, true)
+	}
+	for try := 1; ; try++ {
+		a := s.create(ctx, w.path(ip))
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		if a.made != nil {
+			return found(a.made, false)
+		}
+		exists := a.status == http.StatusBadRequest && a.code == codeExists
+		again := try == 1 && a.unclear && a.code != codePortsUnknown
+		if !exists && !again {
+			return nil, &a, nil
+		}
+		if again {
+			s.again(a)
+			if err := people.RetryPause(ctx, 3); err != nil {
+				return nil, nil, err
+			}
+		}
+		if c, err = s.client(ctx); err != nil {
+			return nil, nil, err
+		}
+		if r := find(c, w.host, w.port, ip); r != nil {
+			return found(r, exists)
+		}
+		if exists {
+			return nil, &a, nil
+		}
+	}
+}
+
+// goodHost tells whether the name of a tunnel's host can be a part of "user|host|port" and an argument of a program.
+func goodHost(s string) bool {
+	return !strings.HasPrefix(s, "-") && !strings.ContainsFunc(s, func(r rune) bool { return r == '|' || r <= ' ' || r == 0x7f })
+}
+
+// ownAddress is an address of this computer as the server said it, with an IPv4 one written as that; or "".
+func ownAddress(ip string) string {
+	if v4, ok := strings.CutPrefix(ip, "::ffff:"); ok && strings.Contains(v4, ".") {
+		ip = v4
+	}
+	if net.ParseIP(ip) == nil {
+		return ""
+	}
+	return ip
+}
+
+// forwarder asks for procy forward.
+type forwarder struct {
+	s, s4    *api.Server
+	id, name string
+}
+
+func (f *forwarder) client(ctx context.Context) (*client, error) {
+	var c client
+	return &c, f.s.Get(ctx, "/clients/"+url.PathEscape(f.id), &c)
+}
+
+func (f *forwarder) address(ctx context.Context) (string, error) {
+	var a struct {
+		IP string `json:"ip"`
+	}
+	if err := f.s4.Get(ctx, "/me/ip", &a); err != nil {
+		return "", fmt.Errorf("can't find the address of this computer, which a tunnel is limited to: %w", err)
+	}
+	if ip := ownAddress(a.IP); ip != "" {
+		return ip, nil
+	}
+	return "", errors.New("the server didn't say which address this computer has, which a tunnel is limited to")
+}
+
+func (f *forwarder) create(ctx context.Context, path string) answer {
+	var made record
+	err := f.s.Do(ctx, http.MethodPut, path, nil, &made)
+	if err == nil {
+		return answer{made: &made}
+	}
+	a := answer{err: err}
+	var e *api.Error
+	if errors.As(err, &e) {
+		a.status, a.code, a.text, a.unclear = e.Status, e.Code, e.Message, unclearStatus(e.Status)
+	}
+	return a
+}
+
+func (f *forwarder) again(answer) {}
+
 // Open opens a tunnel to port of host on the device's side ("" for the device itself), or reuses one that lets this
 // computer in. s4 is the server over IPv4 (see netcfg.ClientIPv4), for the address of this computer.
 func Open(ctx context.Context, s, s4 *api.Server, clientID, deviceName, host string, port int) (*Tunnel, error) {
-	var ip struct {
-		IP string `json:"ip"`
-	}
-	if err := s4.Get(ctx, "/me/ip", &ip); err != nil {
-		return nil, fmt.Errorf("can't find the address of this computer, which a tunnel is limited to: %w", err)
-	}
-	me := strings.TrimPrefix(ip.IP, "::ffff:")
-	if net.ParseIP(me) == nil {
-		return nil, errors.New("the server didn't say which address this computer has, which a tunnel is limited to")
-	}
-	var c client
-	if err := s.Get(ctx, "/clients/"+url.PathEscape(clientID), &c); err != nil {
+	f := &forwarder{s: s, s4: s4, id: clientID, name: deviceName}
+	c, err := f.client(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if c.ConnectionState != "" && c.ConnectionState != "connected" {
 		return nil, &Error{Message: deviceName + " is not connected."}
 	}
-	scheme, remote, idle := "ssh", strconv.Itoa(port), 5
+	w := want{id: clientID, port: port, remote: strconv.Itoa(port), scheme: "ssh", idle: 5}
 	if !toDevice(host) {
-		scheme, remote, idle = "other", net.JoinHostPort(host, strconv.Itoa(port)), 60
+		w.host, w.remote, w.scheme, w.idle = host, net.JoinHostPort(host, strconv.Itoa(port)), "other", 60
 	}
 	if port == 3389 {
-		scheme = "rdp"
+		w.scheme = "rdp"
 	}
-	t := find(&c, host, port, me)
-	reused := t != nil
-	if t == nil {
-		q := url.Values{"remote": {remote}, "scheme": {scheme}, "acl": {me}, "idle-timeout-minutes": {strconv.Itoa(idle)}, "protocol": {"tcp"}}
-		var made record
-		path := "/clients/" + url.PathEscape(clientID) + "/tunnels?" + q.Encode()
-		err := s.Do(ctx, http.MethodPut, path, nil, &made)
-		var e *api.Error
-		switch {
-		case err == nil:
-			t = &made
-		case errors.As(err, &e) && refused(e) != nil:
-			return nil, refused(e)
-		case errors.As(err, &e) && (e.Status == 400 && e.Code == "ERR_CODE_TUNNEL_TO_PORT_EXIST" || e.Status >= 502 && e.Status <= 504):
-			// It exists, or may have been made all the same: look.
-			if e.Status != 400 {
-				select {
-				case <-time.After(3 * time.Second):
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			}
-			if err2 := s.Get(ctx, "/clients/"+url.PathEscape(clientID), &c); err2 != nil {
-				return nil, err2
-			}
-			if t = find(&c, host, port, me); t == nil {
-				return nil, &Error{Message: fmt.Sprintf("Failed to create a tunnel to %s on %s: %s", remote, deviceName, e.Message)}
-			}
-			reused = e.Status == 400
-		case errors.As(err, &e) && e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 429:
-			return nil, &Error{Message: fmt.Sprintf("Failed to create a tunnel to %s on %s: %s", remote, deviceName, e.Message)}
-		default:
-			return nil, err
+	t, a, err := get(ctx, f, c, w)
+	switch {
+	case err != nil:
+		return nil, err
+	case t != nil:
+		if t.Host == "" {
+			t.Host = hostOf(s.Host)
 		}
-	}
-	lport, err := strconv.Atoi(string(t.LPort))
-	if err != nil || lport < 1 || lport > 65535 {
+		return t, nil
+	case a.err == nil:
 		return nil, errors.New("the server answered a tunnel without a port")
 	}
-	tunnelHost := t.TunnelHost
-	if tunnelHost == "" {
-		tunnelHost = hostOf(s.Host)
+	if e := refused(a.code, a.text); e != nil {
+		return nil, e
 	}
-	return &Tunnel{Host: tunnelHost, Port: lport, Address: me, Reused: reused}, nil
+	if unclearStatus(a.status) || a.status >= 400 && a.status < 500 && a.status != 401 && a.status != 429 {
+		return nil, &Error{Message: fmt.Sprintf("Failed to create a tunnel to %s on %s: %s", w.remote, deviceName, a.text)}
+	}
+	return nil, a.err
 }
 
 // hostOf is the name of the server without its port or scheme.
