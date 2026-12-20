@@ -65,14 +65,6 @@ const (
 	msgEndToEndTunnel = "PROCY_END_TO_END is set, so no tunnel is used."
 )
 
-func endToEnd() bool {
-	switch os.Getenv("PROCY_END_TO_END") {
-	case "", "0", "false", "no":
-		return false
-	}
-	return true
-}
-
 // globals are the options of this program's call, for the programs it starts.
 func (a *app) globals() []string {
 	var g []string
@@ -223,11 +215,14 @@ func (a *app) reach(ctx context.Context, d *device, scheme string) (*way, error)
 		if err != nil {
 			return nil, err
 		}
+		if err := proxySafe(osName(), d.id, a.choice); err != nil {
+			return nil, err
+		}
 		args := append([]string{self}, a.globals()...)
 		args = append(args, "connect", "--stdio", "--scheme", scheme, "--", d.id, "22")
 		return &way{proxy: proxyCommand(osName(), args)}, nil
 	case exitServerOld:
-		if endToEnd() {
+		if connect.EnvEndToEnd() {
 			return nil, errors.New(msgServerTooOld + " " + msgEndToEndTunnel)
 		}
 		a.note("%s", strings.TrimSuffix(msgServerTooOld, ".")+"; using a tunnel.")
@@ -427,6 +422,27 @@ func proxyCommand(goos string, args []string) string {
 		}
 	}
 	return strings.ReplaceAll(strings.Join(quoted, " "), "%", "%%")
+}
+
+// deviceID is the form of device ids.
+var deviceID = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// proxySafe refuses what can't be put in a ProxyCommand safely: a device id of another form than ids have, and on
+// Windows, where ssh.exe may run the ProxyCommand through cmd.exe (which reads & | ^ % < > " even inside quotes),
+// an --org, --profile or --host with one of those.
+func proxySafe(goos, id string, c auth.Choice) error {
+	if !deviceID.MatchString(id) {
+		return fmt.Errorf("the device id %q can't be used: ids are letters, digits, '.', '_' and '-'", id)
+	}
+	if goos != "windows" {
+		return nil
+	}
+	for _, o := range []struct{ name, value string }{{"--org", c.Org}, {"--profile", c.Profile}, {"--host", c.Host}} {
+		if strings.ContainsAny(o.value, `&|^%<>"`) || strings.ContainsFunc(o.value, func(r rune) bool { return r < ' ' || r == 0x7f }) {
+			return fmt.Errorf("%s %q can't be used for SSH on Windows: it has one of & | ^ %% < > \" or a control character", o.name, o.value)
+		}
+	}
+	return nil
 }
 
 // windowsQuote quotes an argument as Windows programs read their command line (as syscall.EscapeArg does).

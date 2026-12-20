@@ -15,6 +15,7 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/connect"
+	"github.com/pohcee/procy-cli/drive/internal/plain"
 	"github.com/pohcee/procy-cli/drive/internal/tunnel"
 )
 
@@ -95,7 +96,7 @@ func listenTunnel(ctx context.Context, a *auth.Auth, o Options) (*Forward, error
 	t, err := tunnel.Open(ctx, s, s4, id, o.Device, o.Host, o.Port)
 	var refused *tunnel.Error
 	if errors.As(err, &refused) {
-		return nil, &connect.Error{Exit: connect.ExitRefused, Code: "tunnel", Message: refused.Message}
+		return nil, &connect.Error{Exit: connect.ExitRefused, Code: "tunnel", Message: plain.Text(refused.Message)}
 	}
 	if err != nil {
 		return nil, err
@@ -113,8 +114,8 @@ func listenTunnel(ctx context.Context, a *auth.Auth, o Options) (*Forward, error
 		return nil, err
 	}
 	if o.Out != nil {
-		_, _ = fmt.Fprintf(o.Out, "This Procy server can't connect through a sign-in yet. Using a tunnel on %s, open to %s only.\n",
-			t.Addr(), t.Address)
+		_, _ = fmt.Fprintln(o.Out, plain.Text(fmt.Sprintf(
+			"This Procy server can't connect through a sign-in yet. Using a tunnel on %s, open to %s only.", t.Addr(), t.Address)))
 		_, _ = fmt.Fprintln(o.Out, f.Line())
 	}
 	return f, nil
@@ -122,7 +123,7 @@ func listenTunnel(ctx context.Context, a *auth.Auth, o Options) (*Forward, error
 
 // Line is the second line about a forward.
 func (f *Forward) Line() string {
-	return fmt.Sprintf("localhost:%d → %s %s        Ctrl+C to stop", f.Port, f.Info.ClientName, f.o.Target())
+	return fmt.Sprintf("localhost:%d → %s %s        Ctrl+C to stop", f.Port, plain.Text(f.Info.ClientName), plain.Text(f.o.Target()))
 }
 
 func (f *Forward) tell(first string) {
@@ -143,7 +144,7 @@ func (f *Forward) note(format string, args ...any) {
 		w = f.o.Out
 	}
 	if w != nil {
-		_, _ = fmt.Fprintf(w, format+"\n", args...)
+		_, _ = fmt.Fprintln(w, plain.Text(fmt.Sprintf(format, args...))) // messages of the server among them
 	}
 }
 

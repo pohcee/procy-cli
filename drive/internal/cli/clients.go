@@ -14,6 +14,7 @@ import (
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	textplain "github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
 const usageClients = `Usage: NAME clients [--json] [NAME]
@@ -130,14 +131,7 @@ func text(raw json.RawMessage) string {
 }
 
 // plain drops control characters, which a name could hide a terminal command in.
-func plain(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r < ' ' || r == 0x7f {
-			return -1
-		}
-		return r
-	}, s)
-}
+func plain(s string) string { return textplain.Text(s) }
 
 // status is "online" or "offline", by the first field there is, as procy-clients.sh decides it.
 func status(c map[string]json.RawMessage) string {

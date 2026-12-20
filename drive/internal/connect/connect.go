@@ -23,6 +23,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/netcfg"
+	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
 // Options of a connection.
@@ -56,7 +57,8 @@ type Info struct {
 // EndToEnd tells whether o asks for it, or the environment does.
 func (o Options) endToEnd() bool { return o.EndToEnd || EnvEndToEnd() }
 
-// EnvEndToEnd tells whether PROCY_END_TO_END asks for connections encrypted to the device only.
+// EnvEndToEnd tells whether PROCY_END_TO_END (legacy name: RPORT_END_TO_END) asks for connections encrypted to the
+// device only. procy_end_to_end in procy-utils.sh reads them the same way.
 func EnvEndToEnd() bool {
 	v := strings.ToLower(strings.TrimSpace(auth.Env("END_TO_END")))
 	return v != "" && v != "0" && v != "false" && v != "no"
@@ -283,6 +285,10 @@ func preflight(ctx context.Context, a *auth.Auth, o Options, id string) (Info, e
 		return Info{}, &Error{Exit: ExitError, Code: CodeNetwork, Message: a.Host + " answered something that isn't from a Procy server."}
 	}
 	info := out.Data
+	if info.ClientID != id {
+		return Info{}, otherDevice(id)
+	}
+	info.ClientName, info.User = plain.Text(info.ClientName), plain.Text(info.User)
 	if info.Encrypted {
 		if _, err := session.ParseFingerprint(info.DeviceKey); err != nil {
 			return info, refusal(session.CodeWrongKey, "The server named a device key that isn't one.", false)
@@ -290,6 +296,11 @@ func preflight(ctx context.Context, a *auth.Auth, o Options, id string) (Info, e
 	}
 	info.Plain = strings.HasPrefix(api.Root(a.Host), "http://")
 	return info, nil
+}
+
+// otherDevice is an answer of the server for another device than the one asked for: nothing is sent to it.
+func otherDevice(id string) *Error {
+	return refusal(session.CodeWrongKey, "The server answered for another device than "+id+". Nothing was sent to it.", false)
 }
 
 // httpRefusal reads the error JSON of an answer with Procy-Connect.
@@ -399,8 +410,13 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		_ = c.Close()
 		return nil, refusal(ans.Code, ans.Message, e2e)
 	}
+	if ans.ClientID != d.id { // before a byte is sent
+		stop()
+		_ = c.Close()
+		return nil, otherDevice(d.id)
+	}
 	info := Info{
-		Version: ans.V, ClientID: ans.ClientID, ClientName: ans.ClientName, User: ans.User, Online: true,
+		Version: ans.V, ClientID: ans.ClientID, ClientName: plain.Text(ans.ClientName), User: plain.Text(ans.User), Online: true,
 		Reason: ans.Reason, ConnectionID: ans.ConnectionID, Plain: d.info.Plain,
 	}
 	if info.ClientName == "" {
@@ -423,7 +439,7 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		stop()
 		_ = c.Close()
 		return nil, &Error{Exit: ExitError, Code: CodeNetwork, Message: "The server answered a mode that this procy doesn't know: " +
-			ans.Mode + ". Update procy."}
+			plain.Text(ans.Mode) + ". Update procy."}
 	}
 	if _, err := session.ParseFingerprint(ans.DeviceKey); err != nil ||
 		d.info.DeviceKey != "" && ans.DeviceKey != d.info.DeviceKey {

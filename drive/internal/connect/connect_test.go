@@ -82,3 +82,11 @@ func TestOpenInProcess(t *testing.T) {
 	require.Equal(t, connect.ExitRefused, e.Exit)
 	require.Equal(t, "not_allowed", e.Code)
 }
+
+// A name or user of the server can't rewrite the line.
+func TestSentencesPlain(t *testing.T) {
+	i := connect.Info{ClientName: "a\r\x1b[2Kb", User: "u\x1b]0;x\x07", Encrypted: true}
+	require.Equal(t, "Connected to a[2Kb as u]0;x. Encrypted from this computer to a[2Kb.", connect.Connected(i))
+	i.Encrypted = false
+	require.Equal(t, "Encrypted to Procy, and from Procy to a[2Kb.", connect.Sentence(i))
+}

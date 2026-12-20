@@ -92,8 +92,7 @@ capture() {
 
 [ $VERBOSE -eq 1 ] && echo "[verbose] Connecting to client: $clientName"
 capture procy_ssh_via "$clientName" ssh
-VIA=()
-while IFS= read -r line; do VIA+=("$line"); done <<<"$CAPTURED"
+procy_read_via "$CAPTURED"
 
 if [ "${VIA[0]}" == connect ]; then
   # VIA: connect, organization, user, host name, ProxyCommand
