@@ -20,9 +20,9 @@ func TestHandoff(t *testing.T) {
 	executable = func() (string, error) { return "/opt/procy/procy", nil }
 	t.Cleanup(func() { executable = old })
 
-	out, code := procy("tunnel", "-l")
+	out, code := procy("metadata", "-l")
 	require.Equal(t, 1, code)
-	require.Contains(t, out, "procy tunnel is in the procy commands for people. Install them: curl -fsSL https://procy.sh/install-cli | bash")
+	require.Contains(t, out, "procy metadata is in the procy commands for people. Install them: curl -fsSL https://procy.sh/install-cli | bash")
 	out, code = procy("frobnicate")
 	require.Equal(t, 1, code)
 	require.Contains(t, out, "unknown command frobnicate")
@@ -30,12 +30,12 @@ func TestHandoff(t *testing.T) {
 	script := filepath.Join(data, "procy", "cli", "procy.sh")
 	require.NoError(t, os.MkdirAll(filepath.Dir(script), 0o755))
 	require.NoError(t, os.WriteFile(script, []byte(`echo "args:$*" "go:$PROCY_GO_PROGRAM" "handoff:$PROCY_HANDOFF"; exit 7`+"\n"), 0o600))
-	out, code = procy("tunnel", "-l", "a b")
+	out, code = procy("metadata", "-l", "a b")
 	require.Equal(t, 7, code, out)
-	require.Equal(t, "args:tunnel -l a b go:/opt/procy/procy handoff:1\n", out)
+	require.Equal(t, "args:metadata -l a b go:/opt/procy/procy handoff:1\n", out)
 
 	t.Setenv("PROCY_HANDOFF", "1") // never again from the Bash procy
-	out, code = procy("tunnel")
+	out, code = procy("metadata")
 	require.Equal(t, 1, code)
 	require.False(t, strings.Contains(out, "args:"), out)
 }

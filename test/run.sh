@@ -1366,7 +1366,9 @@ if command -v script >/dev/null 2>&1; then
     now="$(date +%s)"
     assert_eq "the cached search token keeps its short lifetime" yes "$([ "$exp" -le $((now + 600)) ] && [ "$exp" -gt $((now + 500)) ] && echo yes || echo no)"
     run_tty y "$P" ssh far2 uptime
+    if bash_only "a tunnel because the program can't be downloaded"; then
     assert_contains "procy ssh asks at a terminal and connects" "$SSH_LOG" "ssh://admin@srv.example:20001 uptime"
+    fi
     assert_eq "it asks once" 1 "$(grep -c 'use the one in Beta' <<<"$OUT")"
     : >"${WORK}/go.log"
     run_tty y "${GO[@]}" STUB_GO_EXIT=0 STUB_SSH_USERNAME=ubuntu "$P" ssh far2 uptime

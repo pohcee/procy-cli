@@ -1,8 +1,8 @@
 package cli
 
-// procy ssh and procy scp: Windows' own ssh.exe and scp.exe, with this program's connect --stdio as ProxyCommand, so
-// no port is opened on the server. They use only the commands of I-6 (connect --check, connect --stdio, forward), run
-// as programs, like the Bash commands of Linux and macOS do.
+// procy ssh and procy scp on Windows (elsewhere: reach_unix.go): Windows' own ssh.exe and scp.exe, with this program's
+// connect --stdio as ProxyCommand, so no port is opened on the server. They use only the commands of I-6 (connect
+// --check, connect --stdio, forward), run as programs, like the commands of Linux and macOS do.
 
 import (
 	"bufio"
@@ -46,6 +46,7 @@ const usageDevices = `Devices:
   ssh DEVICE [COMMAND]         Open an SSH session on a device (needs the OpenSSH client).
   scp SOURCE DESTINATION       Copy files (DEVICE:PATH on one side; needs the OpenSSH client).
   rdp DEVICE [PORT] [HOST]     Open Remote Desktop on a device, or a computer it reaches.
+  tunnel DEVICE [PORT] [HOST]  Open a port on the server that leads to a device, for this computer's address only.
 `
 
 // Seams for the tests.
