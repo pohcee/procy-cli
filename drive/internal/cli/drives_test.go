@@ -5,6 +5,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/address"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/cache"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
 	"github.com/pohcee/procy-cli/drive/internal/drive"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
 )
@@ -180,4 +182,24 @@ func TestOtherAccountsAreShown(t *testing.T) {
 	a.others([]drive.AccountLeft{{Account: `CORP\bob`, Files: 2}}, &drive.Spec{Source: "nas:/data", Mount: "/mnt/a b"})
 	require.Contains(t, out.String(), `Changed as CORP\bob, and not saved yet: 2 files.`)
 	require.Contains(t, out.String(), "procy mount --as "+quote(`CORP\bob`)+" nas:/data "+quote("/mnt/a b"))
+}
+
+// A device that refuses connections made by the server ([connections] accept_from_server = false) can't have a drive:
+// the server's message, exit 2, and sshfs where there is one, never on Windows.
+func TestDriveDeviceRefuses(t *testing.T) {
+	const why = "nas doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)."
+	for _, code := range []string{"device_refuses", "ERR_CODE_DEVICE_REFUSES_SERVER"} {
+		err := driveRefusal(&remote.ConnectError{Code: code, Message: why}, "nas", "linux")
+		var e *connect.Error
+		require.ErrorAs(t, err, &e)
+		require.Equal(t, 2, e.Exit)
+		require.Equal(t, why+" Use procy sshfs nas instead.", e.Message)
+
+		err = driveRefusal(&remote.ConnectError{Code: code, Message: why}, "nas", "windows")
+		require.ErrorAs(t, err, &e)
+		require.Equal(t, 2, e.Exit)
+		require.Equal(t, why, e.Message, "nothing about SSH on Windows")
+	}
+	other := errors.New("there is no folder /data")
+	require.Equal(t, other, driveRefusal(other, "nas", "linux"))
 }

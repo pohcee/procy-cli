@@ -165,7 +165,8 @@ main() {
             tunnel_response_raw=$(procy_curl "PUT" "${PROCY_URL_ROOT}${endpoint}" "${PROCY_AUTH_TYPE}" "${PROCY_AUTH_SECRET}") || rc=$?
             http_code=$(procy_uint "$(tail -n1 <<<"$tunnel_response_raw")" 0)
             tunnel_response=$(sed '$ d' <<<"$tunnel_response_raw")
-            if [ "$try" -eq 2 ] || ! request_unclear "$rc" "$http_code"; then
+            if [ "$try" -eq 2 ] || ! request_unclear "$rc" "$http_code" ||
+                [ "$(procy_error_code "$tunnel_response")" == ERR_CODE_PUBLIC_PORTS_UNKNOWN ]; then
                 break
             fi
 
@@ -182,6 +183,10 @@ main() {
     if [ -z "${tunnel_info_json}" ]; then
         [ "$rc" -ne 0 ] && fail "Cannot reach ${PROCY_HOST} to create a tunnel (curl error ${rc})."
         procy_check_fatal_status "$http_code"
+        # Refused by the organization's public ports or by the device: says what to do instead, and ends.
+        if [ "$http_code" -ge 400 ]; then
+            procy_ports_refusal "${tunnel_response}" "${client_name}" "${remote_port}" "${remote_host}" || true
+        fi
 
         # If tunnel already exists, fetch it instead of treating it as an error
         if [ "$http_code" -eq 400 ] && echo "${tunnel_response}" | jq -e '.errors[] | select(.code == "ERR_CODE_TUNNEL_TO_PORT_EXIST")' >/dev/null 2>&1; then

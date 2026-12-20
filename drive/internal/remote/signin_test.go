@@ -156,7 +156,7 @@ func TestRefusedSignInIsNotRepeated(t *testing.T) {
 func TestErrorsThatStop(t *testing.T) {
 	for code, stops := range map[string]bool{
 		"sign_in_failed": true, "credential_not_found": true, "credential_wrong_address": true, "host_key_rejected": true,
-		"insecure_server": true, "device_offline": false, "server_updating": false, "share_not_found": false, "internal": false,
+		"insecure_server": true, "device_refuses": true, "ERR_CODE_DEVICE_REFUSES_SERVER": true, "device_offline": false, "server_updating": false, "share_not_found": false, "internal": false,
 	} {
 		s := fakeserver.New(t)
 		s.SignIn = func(c *fakeserver.Conn, _ fakeserver.Open) error {
@@ -293,5 +293,13 @@ func TestAuthorization(t *testing.T) {
 		if st.Phase == Stopped {
 			t.Error(code, st)
 		}
+	}
+}
+
+// An older server passes the device's own refusal on as it is: it stops, and says what it means.
+func TestDeviceRefusesOnAnOlderServer(t *testing.T) {
+	e := judge("target_unreachable", "procy-refused: server")
+	if e.Code != CodeDeviceRefuses || !e.Stop || e.Message != "The device doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)." {
+		t.Errorf("%+v", e)
 	}
 }

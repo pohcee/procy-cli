@@ -66,7 +66,8 @@ if [ $VERBOSE -eq 1 ]; then SSH_OPTS+=(-o LogLevel=verbose); else SSH_OPTS+=(-o 
 # succeeds (e.g. the organization a client was found in), shown as the root cause when it fails, and then this script
 # ends. Its messages that it is trying again come at once, through file descriptor 3. STEP is via (how to reach the
 # device: no tunnel was tried, so only the reason is said, with the exit status of procy connect: 2 refused, 4 not
-# encrypted under PROCY_END_TO_END) or tunnel (stdout starts with the line release tooling matches, exit 1).
+# encrypted under PROCY_END_TO_END) or tunnel (stdout starts with the line release tooling matches; exit 1,
+# or 2 when the server, the device or the organization's public ports refused it).
 CAPTURE_ERR=$(mktemp)
 trap 'rm -f "$CAPTURE_ERR"' EXIT
 exec 3>&2
@@ -90,7 +91,7 @@ capture() {
     fi
     [ -n "$ROOT_CAUSE" ] && echo "$ROOT_CAUSE"
   fi
-  [ "$step" == via ] && exit "$code"
+  if [ "$step" == via ] || [ "$code" -eq 2 ]; then exit "$code"; fi
   exit 1
 }
 

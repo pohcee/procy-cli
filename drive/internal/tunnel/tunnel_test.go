@@ -75,3 +75,48 @@ func TestOpen(t *testing.T) {
 	require.Contains(t, e.Message, "Tunnels are off in this organization.")
 	c.CloseAll()
 }
+
+// A tunnel is only the way of a server that can't connect through a sign-in: with public ports off there is none.
+func TestOpenPublicPorts(t *testing.T) {
+	t.Setenv("PROCY_CA_FILE", "")
+	srv := fakeserver.New(t)
+	c := srv.Connect(srv.API())
+	t.Cleanup(c.CloseAll)
+	c.Change(func() { c.Old = true })
+	s := &api.Server{Host: srv.URL, Header: map[string][]string{"Authorization": {"Bearer session"}}}
+	s4, err := ServerIPv4(s)
+	require.NoError(t, err)
+	d := c.Devices["p1"]
+	asked := func() int {
+		n := 0
+		c.Change(func() { n = len(d.TunnelQ) })
+		return n
+	}
+
+	for _, tc := range []struct{ ports, code, message string }{
+		{"off", CodePortsOff, MsgPortsOffFallback},
+		{"unknown", "ERR_CODE_PUBLIC_PORTS_UNKNOWN", fakeserver.MsgPortsUnknown},
+	} {
+		c.Change(func() { c.PublicPorts = tc.ports })
+		before := asked()
+		_, err = Open(t.Context(), s, s4, "p1", "pacs-gateway", "", 22)
+		var e *Error
+		require.ErrorAs(t, err, &e, tc.ports)
+		require.Equal(t, tc.code, e.Code)
+		require.Equal(t, tc.message, e.Message)
+		require.Equal(t, before+1, asked(), "asked once: %s", tc.ports)
+	}
+
+	// With an IP list the tunnel is for this computer's address alone, which the list allows.
+	c.Change(func() { c.PublicPorts = "list" })
+	tun, err := Open(t.Context(), s, s4, "p1", "pacs-gateway", "", 22)
+	require.NoError(t, err)
+	require.Equal(t, "127.0.0.1", tun.Address)
+
+	c.Change(func() { c.PublicPorts, c.RefusesServer = "", true })
+	_, err = Open(t.Context(), s, s4, "p1", "pacs-gateway", "", 8080)
+	var e *Error
+	require.ErrorAs(t, err, &e)
+	require.Equal(t, "ERR_CODE_DEVICE_REFUSES_SERVER", e.Code)
+	require.Equal(t, "pacs-gateway doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).", e.Message)
+}

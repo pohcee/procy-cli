@@ -115,7 +115,7 @@ func (a *app) mount(ctx context.Context, p *params) error {
 			if !st.Ended {
 				if st.State != remote.Connected {
 					if err := drive.Attach(ctx, key, t); err != nil {
-						return err
+						return driveRefusal(err, src.Device, osName())
 					}
 				}
 				a.say("%s is mapped at %s already.", spec.Source, old.Mount)
@@ -153,7 +153,7 @@ func (a *app) mount(ctx context.Context, p *params) error {
 		} else {
 			_ = drive.Forget(key)
 		}
-		return err
+		return driveRefusal(err, src.Device, osName())
 	}
 	a.say("%s is mapped at %s.", spec.Source, spec.Mount)
 	if drive.Elevated() {
@@ -173,6 +173,21 @@ func (a *app) mount(ctx context.Context, p *params) error {
 		a.others(st.Others, spec)
 	}
 	return a.atLogin(ctx, o, spec, t)
+}
+
+// driveRefusal is err, or for a device that refuses connections made by the server ([connections]
+// accept_from_server = false) a refusal with exit status 2: the server's message, and where there is SSH, the way that
+// works (on Windows nothing may ask for SSH).
+func driveRefusal(err error, device, goos string) error {
+	var refused *remote.ConnectError
+	if !errors.As(err, &refused) || refused.Code != remote.CodeDeviceRefuses && refused.Code != remote.CodeDeviceRefusesServer {
+		return err
+	}
+	message := refused.Error()
+	if goos != "windows" {
+		message += " Use procy sshfs " + plain(device) + " instead."
+	}
+	return &connect.Error{Exit: connect.ExitRefused, Code: refused.Code, Message: message}
 }
 
 // others tells of files that only another account may save.

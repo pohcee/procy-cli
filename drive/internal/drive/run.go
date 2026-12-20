@@ -497,7 +497,7 @@ func (m *mounted) talk(ctx context.Context, l *line) {
 			return
 		}
 		if err := <-e.done; err != nil {
-			_ = l.send(message{Type: typeFailed, Text: err.Error()})
+			_ = l.send(failed(err))
 			return
 		}
 		_ = l.send(message{Type: typeDone})
@@ -534,14 +534,14 @@ func (m *mounted) attach(ctx context.Context, l *line) {
 	tried := client == nil
 	for {
 		m.mu.Lock()
-		changed, on, failed := m.changed, m.isOn, m.failed
+		changed, on, why := m.changed, m.isOn, m.failed
 		if m.ended {
-			failed = errEjected
+			why = errEjected
 		}
 		client = m.client
 		m.mu.Unlock()
-		if failed != nil {
-			_ = l.send(message{Type: typeFailed, Text: failed.Error()})
+		if why != nil {
+			_ = l.send(failed(why))
 			return
 		}
 		var state <-chan struct{}
@@ -555,7 +555,7 @@ func (m *mounted) attach(ctx context.Context, l *line) {
 			case s.Phase == remote.Connecting:
 				tried = true
 			case on && tried && s.Err != nil: // of a drive that is there, so it goes on trying
-				_ = l.send(message{Type: typeFailed, Text: m.words(s.Err).Error()})
+				_ = l.send(failed(m.words(s.Err)))
 				return
 			}
 		}

@@ -95,7 +95,11 @@ func listenTunnel(ctx context.Context, a *auth.Auth, o Options) (*Forward, error
 	t, err := tunnel.Open(ctx, s, s4, id, o.Device, o.Host, o.Port)
 	var refused *tunnel.Error
 	if errors.As(err, &refused) {
-		return nil, &connect.Error{Exit: connect.ExitRefused, Code: "tunnel", Message: plain.Text(refused.Message)}
+		code := refused.Code
+		if code == "" {
+			code = "tunnel"
+		}
+		return nil, &connect.Error{Exit: connect.ExitRefused, Code: code, Message: plain.Text(refused.Message)}
 	}
 	if err != nil {
 		return nil, err
@@ -282,7 +286,11 @@ func (f *Forward) fatal(err error) bool {
 	if !errors.As(err, &e) || !connect.Fatal(e) {
 		return false
 	}
-	f.shut(&connect.Error{Exit: connect.ExitError, Code: e.Code, Message: e.Message})
+	exit := connect.ExitError
+	if e.Code == connect.CodeDeviceRefuses {
+		exit = connect.ExitRefused // as at the start: the device's settings, not a failure
+	}
+	f.shut(&connect.Error{Exit: exit, Code: e.Code, Message: e.Message})
 	return true
 }
 

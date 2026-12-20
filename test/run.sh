@@ -260,6 +260,47 @@ for ip in '' 256.1.1.1 1.2.3 1.2.3.4.5 '<html>Sign in</html>' 1:2 $'1.2.3.4\n5.6
     run "${NT[@]}" STUB_IP="$ip" "${ROOT}/procy-tunnel.sh" dev1
     assert_eq "$(printf %q "$ip") is not an address" "1:0" "$RC:$(grep -c '^PUT' <<<"$CURL_LOG")"
 done
+echo "# public ports"
+OFF1="❌ Error: Public ports are off in your organization. Use procy forward"
+for case in "22|dev1 22|(procy ssh dev1 connects without a port.)" "3389|dev1 3389|(procy rdp dev1 connects without a port.)" \
+    "8080|dev1 8080|" "3389 192.168.1.50|dev1 192.168.1.50:3389|(procy rdp dev1 3389 192.168.1.50 connects without a port.)" \
+    "22 192.168.1.50|dev1 192.168.1.50:22|" "22 fe80::1|dev1 [fe80::1]:22|"; do
+    IFS='|' read -r args target second <<<"$case"
+    want="${OFF1} ${target} instead."
+    [ -n "$second" ] && want+=$'\n'"${second}"
+    # shellcheck disable=SC2086 # the port and host
+    run "${NT[@]}" STUB_SSH_USERNAME=ubuntu STUB_TUNNEL_REFUSE=off "${ROOT}/procy-tunnel.sh" dev1 $args
+    assert_eq "procy tunnel dev1 ${args} with public ports off names procy forward, exits 2, asks once" "2::${want}:1" \
+        "$RC:$OUT:$ERR:$(grep -c '^PUT' <<<"$CURL_LOG")"
+done
+run "${NT[@]}" STUB_TUNNEL_REFUSE=off "${ROOT}/procy.sh" tunnel dev1 8080
+assert_eq "procy tunnel through procy.sh too" "2:${OFF1} dev1 8080 instead." "$RC:$ERR"
+for r in "list_required|This organization allows public ports only with an IP list. Add the addresses that may connect." \
+    "too_wide|203.0.0.0/7 is wider than this organization allows (at most /8 for IPv4, /32 for IPv6)." \
+    "device_refuses|dev1 doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)."; do
+    run "${NT[@]}" STUB_TUNNEL_REFUSE="${r%%|*}" "${ROOT}/procy-tunnel.sh" dev1 8080
+    assert_eq "procy tunnel refused (${r%%|*}) says the server's message and exits 2, asking once" "2::❌ Error: ${r#*|}:1" \
+        "$RC:$OUT:$ERR:$(grep -c '^PUT' <<<"$CURL_LOG")"
+done
+run "${NT[@]}" STUB_TUNNEL_REFUSE=unknown "${ROOT}/procy-tunnel.sh" dev1 8080
+assert_eq "a setting the server couldn't read is a clear answer: no second request" "1:1" "$RC:$(grep -c '^PUT' <<<"$CURL_LOG")"
+assert_contains "and its message is shown" "$ERR" "The server couldn't check this organization's public ports setting. Try again in a minute."
+assert_not_contains "and nothing is said about checking again" "$ERR" "no clear answer"
+run "${NEW[@]}" STUB_TUNNEL_REFUSE=off "${ROOT}/procy-tunnel.sh" dev1
+assert_eq "a tunnel that is there still serves with ports off (the server decides)" "0:admin|new.example|20001" "$RC:$OUT"
+
+FALLBACK="This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator."
+mkdir -p "${WORK}/mnt"
+for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "procy-rsync.sh ${WORK}/x dev1:/tmp/" "procy-sshfs.sh dev1:/home ${WORK}/mnt"; do
+    n="${c%%.sh*}"
+    # shellcheck disable=SC2086 # the command and its arguments
+    run "${NT[@]}" STUB_GO_EXIT=3 STUB_TUNNEL_REFUSE=off "${ROOT}/"$c
+    assert_eq "${n}: an old server whose tunnel is refused by public ports exits 2 and runs nothing" "2:" "$RC:$SSH_LOG"
+    assert_contains "${n}: it says that neither way works" "$OUT$ERR" "$FALLBACK"
+    assert_not_contains "${n}: and doesn't name procy forward, which can't work there" "$OUT$ERR" "procy forward"
+    assert_eq "${n}: the tunnel is asked for once" 1 "$(grep -c '^PUT' <<<"$CURL_LOG")"
+done
+
 run "${NT[@]}" STUB_FLAKY="GET */clients/c1" STUB_FLAKY_SEQ=503,ok "${ROOT}/procy-ssh.sh" dev1 uptime
 assert_eq "procy-ssh works after a passing failure" "0:ssh://admin@new.example:20002 uptime" "$RC:$(grep -o 'ssh://.*' <<<"$SSH_LOG")"
 assert_eq "and passes the message on, once" 1 "$(grep -c "trying again" <<<"$ERR")"
@@ -385,6 +426,7 @@ assert_not_contains "procy-sshfs opens no tunnel" "$CURL_LOG" "/tunnels"
 run "${CONNECT[@]}" "${ROOT}/procy-ssh.sh" -v dev1 uptime
 assert_contains "procy-ssh -v prints the ProxyCommand" "$OUT" "[verbose] ProxyCommand: '${STUBS}/procy-drive' connect --stdio --scheme ssh -- 'c1' 22"
 
+REFUSES_PEOPLE="dev1 doesn't accept connections from people's procy (its [connections] accept_people setting)."
 for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "procy-rsync.sh ${WORK}/x dev1:/tmp/" "procy-sshfs.sh dev1:/home ${WORK}/mnt"; do
     n="${c%%.sh*}"
     # shellcheck disable=SC2086 # the command and its arguments
@@ -393,6 +435,11 @@ for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "pr
     assert_not_contains "${n}: no tunnel was tried, and none is talked of" "$OUT$ERR" "tunnel"
     assert_not_contains "${n}: a refused connection is never tried through a tunnel" "$CURL_LOG" "/tunnels"
     assert_contains "${n}: the refusal is shown" "$OUT$ERR" "There is no such device, or you don't have access to it."
+    # shellcheck disable=SC2086
+    run "${NEW[@]}" STUB_GO_EXIT=2 STUB_GO_MSG="$REFUSES_PEOPLE" "${ROOT}/"$c
+    assert_eq "${n}: a device that refuses people exits 2 and runs nothing" "2:" "$RC:$SSH_LOG"
+    assert_contains "${n}: with the server's message" "$OUT$ERR" "$REFUSES_PEOPLE"
+    assert_not_contains "${n}: and no tunnel" "$CURL_LOG" "/tunnels"
     # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=4 "${ROOT}/"$c
     assert_eq "${n}: a connection that wouldn't be encrypted under --end-to-end exits 4" "4:" "$RC:$SSH_LOG"
@@ -670,9 +717,18 @@ rm -f "$RDP_FILE" && rmdir "$(dirname "$RDP_FILE")"
 assert_contains "on macOS the forward stays until Ctrl+C" "$ERR" "Ctrl+C"
 for code in 1 2 4; do
     run "${RDPC[@]}" STUB_GO_EXIT=$code PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
-    assert_eq "procy-rdp: exit ${code} of the forward exits 1 and opens no program" "1:" "$RC:$SSH_LOG"
+    want=1
+    [ "$code" -eq 2 ] && want=2
+    assert_eq "procy-rdp: exit ${code} of the forward exits ${want} and opens no program" "${want}:" "$RC:$SSH_LOG"
     assert_not_contains "procy-rdp: exit ${code} of the forward opens no tunnel" "$CURL_LOG" "/tunnels"
 done
+run "${RDPC[@]}" STUB_GO_EXIT=2 STUB_GO_MSG="$REFUSES_PEOPLE" PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_contains "procy-rdp: a device that refuses people is said" "$ERR" "$REFUSES_PEOPLE"
+assert_not_contains "procy-rdp: and nothing about SSH" "$ERR" "ssh"
+run "${RDP[@]}" STUB_TUNNEL_REFUSE=off PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
+assert_eq "procy-rdp: an old server whose tunnel is refused by public ports exits 2 and opens no program" "2:" "$RC:$SSH_LOG"
+assert_contains "procy-rdp: it says that neither way works" "$ERR" "$FALLBACK"
+assert_not_contains "procy-rdp: and nothing about SSH" "$ERR" "ssh"
 run "${RDP[@]}" PROCY_END_TO_END=1 PATH="$(rdp_bin xfreerdp)" "${ROOT}/procy-rdp.sh" dev1
 assert_eq "procy-rdp: PROCY_END_TO_END=1 on an old server exits 1" "1:" "$RC:$SSH_LOG"
 assert_not_contains "procy-rdp: and opens no tunnel" "$CURL_LOG" "/tunnels"
@@ -750,6 +806,11 @@ run "${DENV[@]}" "${ROOT}/procy.sh" mount dev1:/x y
 assert_contains "and is replaced for the next drive" "$RC:$CURL_LOG" "procy-drive-linux-amd64"
 run PATH=/usr/bin:/bin PROCY_DRIVE_PROGRAM=/bin/echo "${ROOT}/procy.sh" mount a b
 assert_eq "PROCY_DRIVE_PROGRAM names another program" "mount a b" "$OUT"
+run PATH=/usr/bin:/bin PROCY_DRIVE_PROGRAM="${STUBS}/procy-drive" STUB_GO_EXIT=2 \
+    STUB_GO_MSG="dev1 doesn't accept connections made by the Procy server (its [connections] accept_from_server setting). Use procy sshfs dev1 instead." \
+    "${ROOT}/procy.sh" mount dev1:/x y
+assert_eq "procy mount passes on a device's refusal and its exit status" \
+    "2:Error: dev1 doesn't accept connections made by the Procy server (its [connections] accept_from_server setting). Use procy sshfs dev1 instead." "$RC:$ERR"
 
 echo "# the Go program for connections"
 GREL="${WORK}/go-release"

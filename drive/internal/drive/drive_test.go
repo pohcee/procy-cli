@@ -217,6 +217,24 @@ func TestCantBeMounted(t *testing.T) {
 		require.ErrorContains(t, Attach(t.Context(), b.key, &person{}), "There is no folder /data.")
 		require.Error(t, <-over)
 	})
+	t.Run("device refuses", func(t *testing.T) {
+		const why = "nas doesn't accept connections made by the Procy server (its [connections] accept_from_server setting)."
+		for _, code := range []string{"device_refuses", "ERR_CODE_DEVICE_REFUSES_SERVER"} {
+			b := setup(t)
+			b.s.SignIn = func(c *fakeserver.Conn, _ fakeserver.Open) error {
+				_ = c.JSON(map[string]string{"type": "error", "code": code, "message": why})
+				return errors.New("over")
+			}
+			over := b.run(true)
+			err := Attach(t.Context(), b.key, &person{})
+			var refused *remote.ConnectError
+			require.ErrorAs(t, err, &refused, "the command gets the code too")
+			require.Equal(t, code, refused.Code)
+			require.Equal(t, why, err.Error())
+			require.Error(t, <-over)
+			require.Equal(t, int64(0), b.s.Opened.Load())
+		}
+	})
 	t.Run("nobody types", func(t *testing.T) {
 		b := setup(t)
 		b.askPassword("secret")

@@ -593,3 +593,68 @@ func TestWrongDevice(t *testing.T) {
 	require.Zero(t, got.Load())
 	require.NotContains(t, string(c.Seen()), "secret")
 }
+
+// A device that refuses people's connections ([connections] accept_people = false): the server's message, exit 2,
+// at most one websocket, and never a port tunnel.
+func TestDeviceRefuses(t *testing.T) {
+	const why = "pacs-gateway doesn't accept connections from people's procy (its [connections] accept_people setting)."
+	_, c, port := connectServer(t)
+	useSession(t)
+	for _, how := range []string{"preflight", "before", "answer"} {
+		for _, command := range []string{"connect", "forward"} {
+			c.Change(func() {
+				c.Refuse, c.RefuseSocket, c.RefuseBefore, c.Sockets, c.Preflights, c.Tunnels = "", "", false, 0, 0, 0
+				switch how {
+				case "preflight":
+					c.Refuse = "device_refuses"
+				default:
+					c.RefuseSocket, c.RefuseBefore = "device_refuses", how == "before"
+				}
+			})
+			args := []string{"connect", "--stdio", "pacs-gateway", strconv.Itoa(port)}
+			var r *running
+			var errs string
+			var status int
+			if command == "forward" {
+				r = start(t, "forward", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+				if how != "preflight" {
+					// the preflight passes: it listens, and the first connection is refused
+					line := r.lines(t, 2)[1]
+					local := strings.Fields(line)[0]
+					conn, err := net.Dial("tcp", local)
+					require.NoError(t, err)
+					_, _ = io.ReadAll(conn)
+					_ = conn.Close()
+				}
+				status = r.wait(t)
+				errs = r.err.String()
+			} else {
+				_, errs, status = procyIn(strings.NewReader("x"), args...)
+			}
+			require.Equal(t, 2, status, "%s %s: %s", command, how, errs)
+			require.Contains(t, errs, why, "%s %s", command, how)
+			require.NotContains(t, strings.ToLower(errs), "ssh", "%s %s", command, how)
+			preflights, sockets, tunnels := c.Counts()
+			require.Equal(t, 1, preflights, "%s %s", command, how)
+			require.LessOrEqual(t, sockets, 1, "%s %s", command, how)
+			require.Zero(t, tunnels, "%s %s: no port tunnel", command, how)
+		}
+	}
+}
+
+// An older server shows the device's own refusal as it is: procy says what it means.
+func TestDeviceRefusesOnAnOlderServer(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	for refused, want := range map[string]string{
+		"procy-refused: people": "The device doesn't accept connections from people's procy (its [connections] accept_people setting).",
+		"procy-refused: server": "The device doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).",
+	} {
+		c.Change(func() { c.RefuseSocket, c.RefuseMessage, c.Tunnels = "unreachable", refused, 0 })
+		_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+		require.Equal(t, 2, status, errs)
+		require.Equal(t, "Error: "+want+"\n", errs)
+		_, _, tunnels := c.Counts()
+		require.Zero(t, tunnels)
+	}
+}
