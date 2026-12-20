@@ -297,14 +297,14 @@ func text(v any) string {
 func (a *Answer) ErrorText() string {
 	var v any
 	if json.Unmarshal(a.Body, &v) != nil {
-		return plain.Text(string(a.Body))
+		return Printable(string(a.Body))
 	}
 	for _, x := range []any{field(firstError(v), "title", "detail", "code"), field(field(v, "error"), "text"), field(v, "error")} {
 		if x != nil {
-			return plain.Text(text(x))
+			return Printable(text(x))
 		}
 	}
-	return plain.Text(string(a.Body))
+	return Printable(string(a.Body))
 }
 
 // ErrorCode is the error code of the answer, such as authorization_pending, or "".
@@ -380,7 +380,7 @@ func Quote(s string) string {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', strings.ContainsRune("%+-./:=@_", r), r >= 0x80:
 		case r == '~' || r == '#':
-			if i == 0 {
+			if i == 0 || r == '~' && (s[i-1] == ':' || s[i-1] == '=') {
 				b.WriteByte('\\')
 			}
 		default:
