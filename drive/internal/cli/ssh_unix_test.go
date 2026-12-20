@@ -65,8 +65,11 @@ func setupDevices(t *testing.T, dirName string) *devices {
 	self := write("procy drive's", fakeSelf)
 	write("ssh", fakeProgram)
 	write("scp", fakeProgram)
-	oldSelf, oldSSH, oldExit, oldRDP := selfProgram, sshProgram, exit, rdpProgram
-	t.Cleanup(func() { selfProgram, sshProgram, exit, rdpProgram = oldSelf, oldSSH, oldExit, oldRDP })
+	write("mstsc.exe", fakeProgram) // it is looked for before anything else
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	oldSelf, oldSSH, oldExit, oldRDP, oldOS := selfProgram, sshProgram, exit, rdpProgram, osName
+	t.Cleanup(func() { selfProgram, sshProgram, exit, rdpProgram, osName = oldSelf, oldSSH, oldExit, oldRDP, oldOS })
+	osName = func() string { return "windows" } // elsewhere these commands are those of reach_unix.go
 	selfProgram = func() (string, error) { return self, nil }
 	sshProgram = func(name string) (string, error) { return filepath.Join(dir, name), nil }
 	exit = func(code int) { t.Errorf("exit %d", code) }
@@ -88,7 +91,7 @@ func TestSSHThroughConnect(t *testing.T) {
 	d := setupDevices(t, "with space")
 	ok(t, "ssh", "nas", "uptime")
 	self := filepath.Join(d.dir, "procy drive's")
-	require.Equal(t, lines("-o", "ProxyCommand="+proxyCommand("linux", []string{self, "connect", "--stdio", "--scheme", "ssh", "--", "c1", "22"}),
+	require.Equal(t, lines("-o", "ProxyCommand="+proxyCommand("windows", []string{self, "connect", "--stdio", "--scheme", "ssh", "--", "c1", "22"}),
 		"-o", "HostKeyAlias=procy-c1", "-o", "UserKnownHostsFile=/dev/null", "-o", "StrictHostKeyChecking=no", "-o", "LogLevel=quiet",
 		"ubuntu@procy-c1", "uptime"), d.read(t, "ssh.args"))
 	require.Equal(t, "connect --check -- c1 22\n", d.read(t, "self.log"), "checked first; no forward")
@@ -108,7 +111,7 @@ func TestSCPThroughConnect(t *testing.T) {
 	ok(t, "scp", "nas:/etc/hosts", "here")
 	args := d.read(t, "scp.args")
 	require.True(t, strings.HasPrefix(args, "-r\n-o\nProxyCommand="), args)
-	require.Contains(t, args, "--scheme' 'scp'")
+	require.Contains(t, args, "--scheme scp")
 	require.True(t, strings.HasSuffix(args, "ubuntu@procy-c1:/etc/hosts\nhere\n"), args)
 	ok(t, "scp", "--", "here", "-rf:/tmp/")
 	require.True(t, strings.HasSuffix(d.read(t, "scp.args"), "here\nubuntu@procy-c2:/tmp/\n"))
