@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,16 +18,22 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/fakedevice"
 )
 
+// workers are the ones that still run: they read what a test sets.
+var workers sync.WaitGroup
+
 // onDevice makes procy service see a fake computer, and procy itself be /opt/procy/procy.
 func onDevice(t *testing.T, goos string) *fakedevice.Device {
 	t.Helper()
 	setup(t)
+	workers.Wait()
 	d := fakedevice.New(t, goos)
 	old, oldTerm, oldExe := deviceSystem, isTerminal, executable
 	deviceSystem = d.System
 	// The worker is this process, as root.
 	deviceSystem.Detachers = []func(context.Context, string, ...string) error{func(_ context.Context, exe string, args ...string) error {
-		go func() {
+		workers.Add(1)
+		go func() { //nolint:gosec // G118: the worker doesn't end with the one that asked
+			defer workers.Done()
 			out := &syncBuffer{}
 			a := &app{name: exe, out: out, err: out, terminal: openTerminal}
 			if err := a.run(context.Background(), args); err != nil {
@@ -43,6 +50,7 @@ func onDevice(t *testing.T, goos string) *fakedevice.Device {
 	executable = func() (string, error) { return "/opt/procy/procy", nil }
 	t.Setenv("PROCY_NO_SUDO", "")
 	t.Cleanup(func() {
+		workers.Wait()
 		deviceSystem, isTerminal, executable = old, oldTerm, oldExe
 		devicesvc.Timing, workerEvery, ignoreSignals, runsAsRoot = oldTiming, oldEvery, oldSignals, oldRoot
 	})

@@ -21,24 +21,24 @@ import (
 
 // onDeviceRoot makes this process procy on the computer in root, with its real programs; see TestMain.
 func onDeviceRoot(root string) {
-	real := deviceSystem
+	host := deviceSystem
 	deviceSystem = devicesvc.System{
 		GOOS: "linux",
 		Root: root,
 		Run: func(ctx context.Context, c devicesvc.Cmd) error {
 			if c.Name == "pidof" {
-				_, err := os.Stat(filepath.Join(root, "running"))
+				_, err := os.Stat(filepath.Join(root, "running")) //nolint:gosec // G703: a test folder
 				return err
 			}
 			if strings.HasPrefix(c.Name, "/etc/") {
 				c.Name = root + c.Name
 			}
-			return real.Run(ctx, c)
+			return host.Run(ctx, c)
 		},
 		Has:       func(string) bool { return false },
 		IsAdmin:   func() bool { return true },
 		Owner:     func(string) int { return 0 },
-		Detachers: real.Detachers[len(real.Detachers)-1:], // newSession
+		Detachers: host.Detachers[len(host.Detachers)-1:], // newSession
 	}
 	devicesvc.Timing.Every, devicesvc.Timing.Stable = 10*time.Millisecond, 50*time.Millisecond
 }

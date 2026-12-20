@@ -19,7 +19,7 @@ import (
 )
 
 // answering makes the person answer the question at the terminal.
-func answering(t *testing.T, answer string, args ...string) (string, int) {
+func answering(t *testing.T, answer string, args ...string) int {
 	t.Helper()
 	isTerminal = func() bool { return true }
 	out := &syncBuffer{}
@@ -30,8 +30,7 @@ func answering(t *testing.T, answer string, args ...string) (string, int) {
 		_ = w.Close()
 		return r, func() { _ = r.Close() }, nil
 	}}
-	code := a.exitCode(context.Background(), a.service(context.Background(), &params{args: args}))
-	return out.String(), code
+	return a.exitCode(context.Background(), a.service(context.Background(), &params{args: args}))
 }
 
 // The old client ends only after the service manager gave up on the restart.
@@ -81,14 +80,14 @@ func TestStopOverTheClientNeedsAYes(t *testing.T) {
 			require.Equal(t, 1, code, out)
 			require.Contains(t, out, "takes this device offline")
 			require.Contains(t, out, "--yes")
-			_, code = answering(t, "n", sub)
+			code = answering(t, "n", sub)
 			require.Equal(t, 1, code)
 			require.Empty(t, filter(d.Calls(), "stop", "sh "), sub)
 			isTerminal = func() bool { return false }
 			serviceOK(t, sub, "--yes")
 			require.Len(t, filter(d.Calls(), "stop", "sh "), 1, sub)
 			d.Reset()
-			_, code = answering(t, "y", sub)
+			code = answering(t, "y", sub)
 			require.Equal(t, 0, code)
 			require.Len(t, filter(d.Calls(), "stop", "sh "), 1, sub)
 			isTerminal = func() bool { return false }
@@ -174,15 +173,15 @@ func TestUninstallWindowsAsksFirst(t *testing.T) {
 		return 0, nil
 	}
 	t.Cleanup(func() { elevateWindows = old })
-	_, code := answering(t, "n", "uninstall")
+	code := answering(t, "n", "uninstall")
 	require.Equal(t, 1, code)
 	require.Empty(t, asked)
-	_, code = answering(t, "y", "uninstall")
+	code = answering(t, "y", "uninstall")
 	require.Equal(t, 0, code)
 	require.Equal(t, [][]string{{"service", "--yes", "uninstall"}}, asked)
 	// Nothing that waits for a key, or goes on until Ctrl+C
 	asked = nil
-	_, code = answering(t, "", "update", "--server", "https://h")
+	code = answering(t, "", "update", "--server", "https://h")
 	require.Equal(t, 0, code)
 	require.Equal(t, [][]string{{"service", "--wait", "update", "--server", "https://h"}}, asked)
 

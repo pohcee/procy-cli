@@ -20,7 +20,7 @@ func asNormalUser(t *testing.T) (sid string, as func(do func())) {
 	if os.Getenv("PROCY_TEST_DEVICE") != "1" {
 		t.Skip("makes a user: PROCY_TEST_DEVICE=1")
 	}
-	const name, password = "procytest", "Pr0cy-test-only!"
+	const name, password = "procytest", "Pr0cy-test-0k!" //nolint:gosec // G101: a user for this test
 	_ = exec.Command("net", "user", name, "/delete").Run()
 	out, err := exec.Command("net", "user", name, password, "/add").CombinedOutput()
 	require.NoError(t, err, string(out))

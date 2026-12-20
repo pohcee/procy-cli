@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -58,8 +59,12 @@ type exitErr int
 func (e exitErr) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 func (e exitErr) ExitCode() int { return int(e) }
 
-// New is a computer of the given system with nothing of Procy on it.
+// New is a computer of the given system with nothing of Procy on it. On Windows, only Windows: its files can't have the
+// owners and modes that the others go by.
 func New(t *testing.T, goos string) *Device {
+	if runtime.GOOS == "windows" && goos != "windows" {
+		t.Skip("a computer with " + goos + " needs files with modes")
+	}
 	d := &Device{Root: t.TempDir(), Programs: map[string]bool{}, Owners: map[string]int{}, answers: map[string]Answer{}}
 	d.System = devicesvc.System{
 		GOOS:    goos,

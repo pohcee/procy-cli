@@ -65,7 +65,7 @@ exit 7
 	defer func() {
 		_ = os.Remove(profile)
 		if readErr == nil {
-			_ = os.WriteFile(profile, before, 0o600)
+			_ = os.WriteFile(profile, before, 0o600) //nolint:gosec // G703: the profile
 		}
 	}()
 	out = &syncBuffer{}
@@ -157,7 +157,19 @@ func TestServiceForReal(t *testing.T) {
 	require.NoError(t, service.Close())
 	out, code = run("uninstall", "--yes")
 	require.Equal(t, 0, code, out)
-	require.Eventually(t, func() bool { _, err := os.Stat(folder); return os.IsNotExist(err) }, 40*time.Second, 200*time.Millisecond, "nothing is left")
+	left, _ := exec.Command("cmd", "/c", "dir", folder).CombinedOutput()
+	t.Logf("%s\nright after it: %s", out, left)
+	for end := time.Now().Add(40 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+		if _, err := os.Stat(folder); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(end) {
+			left, _ = exec.Command("cmd", "/c", "dir", "/s", folder).CombinedOutput()
+			running, _ := exec.Command(devicesvc.SystemProgram("powershell"), "-NoProfile", "-Command",
+				"Get-CimInstance Win32_Process | Where-Object Name -match 'procy|rport|cmd' | Format-List ProcessId,CommandLine").CombinedOutput()
+			require.Fail(t, "the folder of the client is still there", "%s\n%s\n%s", out, left, running)
+		}
+	}
 	out, code = run2(exe, "status")
 	require.Equal(t, 0, code, out)
 	require.Contains(t, out, "This computer isn't a device.")

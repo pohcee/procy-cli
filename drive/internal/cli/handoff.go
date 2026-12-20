@@ -45,15 +45,15 @@ func (a *app) handoff(ctx context.Context, args []string) (bool, error) {
 	}
 	if runsAsRoot() {
 		// sudo may keep the HOME of a person, whose files root doesn't run
-		real, err := filepath.EvalSymlinks(script)
+		target, err := filepath.EvalSymlinks(script)
 		if err == nil {
-			err = deviceSystem.RootOwned(real)
+			err = deviceSystem.RootOwned(target)
 		}
 		if err != nil {
 			a.note("procy %s is in the procy commands for people, and these aren't root's: %s. Run it without sudo.", args[0], err)
 			return true, exitWith(1)
 		}
-		script = real
+		script = target
 	}
 	self, _ := executable()
 	cmd := exec.CommandContext(ctx, "bash", append([]string{script}, args...)...) //nolint:gosec // G204: the person's own procy

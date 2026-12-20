@@ -189,9 +189,8 @@ func (a *app) leave(s devicesvc.System, paths devicesvc.Paths, o *serviceArgs, d
 	for end := time.Now().Add(workerStay); time.Now().Before(end); time.Sleep(workerEvery) {
 		_, err := os.Stat(filepath.Join(o.worker, workerResult))
 		if removing && done {
-			// The procy that asked has ended by now, or will soon: then its file can go, and the empty folder.
-			_ = os.Remove(s.Path(installFolder(paths) + `\procy.exe`))
-			_ = os.Remove(s.Path(installFolder(paths)))
+			// The procy that asked has ended by now, or will soon: then the folder can go, as uninstall.bat wants it.
+			_ = os.RemoveAll(s.Path(installFolder(paths)))
 			if s.Exists(installFolder(paths)) {
 				continue
 			}

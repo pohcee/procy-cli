@@ -123,7 +123,7 @@ func (a *app) startUpdate(ctx context.Context, s devicesvc.System, paths devices
 		}
 		if u, ok := updateSince(s, paths, began); ok && u.Status == "running" {
 			stop()
-			<-ended
+			<-ended //nolint:errcheck // it was stopped here
 			a.say("The update goes on in the background. Its result: %s service update --status", a.name)
 			return nil
 		}

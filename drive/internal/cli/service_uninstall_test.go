@@ -78,7 +78,7 @@ func TestUninstallWindows(t *testing.T) {
 
 	// uninstall.bat deletes the folder it is in, but not the program that runs; cmd then ends with an error.
 	self := filepath.Join(t.TempDir(), "procy.exe")
-	require.NoError(t, os.WriteFile(self, []byte("procy"), 0o755))
+	require.NoError(t, os.WriteFile(self, []byte("procy"), 0o700)) //nolint:gosec // G306: a program
 	executable = func() (string, error) { return self, nil }
 	d.Write(t, `C:\Program Files\rport\uninstall.bat`, "@echo off\n", 0o644)
 	d.Write(t, `C:\Program Files\rport\procy.exe`, "procy", 0o755)
