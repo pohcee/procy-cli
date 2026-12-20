@@ -397,13 +397,14 @@ func TestForwardOldServer(t *testing.T) {
 	require.Contains(t, errs, "Tunnels are off in this organization.")
 }
 
-// A plain connection (an old device) can't be half-closed: the server ignores procy's eof. When the local side ends
-// its writing, the connection is ended both ways, as a port tunnel does, and nothing stays open after the local
-// connection has closed.
-func TestForwardPlainHalfClose(t *testing.T) {
+// On a server before half-close, a plain connection (an old device) can't be half-closed: the server ignores procy's
+// eof. When the local side ends its writing, the connection is ended both ways, as a port tunnel does, and nothing
+// stays open after the local connection has closed.
+func TestForwardPlainHalfCloseOldServer(t *testing.T) {
 	_, c, port := connectServer(t)
 	useSession(t)
 	c.AddDevice("p2", "old-box", "o1", false)
+	c.Change(func() { c.NoHalfClose = true })
 	local := freePort(t)
 	r := start(t, "forward", "--local", strconv.Itoa(local), "old-box", strconv.Itoa(port))
 	r.lines(t, 2)
@@ -435,6 +436,42 @@ func TestForwardPlainHalfClose(t *testing.T) {
 	require.NoError(t, lc.Close())
 	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
 	settled(t, before)
+}
+
+// A server that offers half-close: the local side's end reaches the target, and its answer comes back in full.
+func TestForwardPlainHalfClose(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.AddDevice("p2", "old-box", "o1", false)
+	local := freePort(t)
+	r := start(t, "forward", "--local", strconv.Itoa(local), "old-box", strconv.Itoa(port))
+	r.lines(t, 2)
+	before := runtime.NumGoroutine()
+	for _, size := range []int{64 << 10, 1 << 20} {
+		talk(t, "127.0.0.1:"+strconv.Itoa(local), strings.Repeat("e", size))
+	}
+	require.Equal(t, 2, c.EOFs())
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+	settled(t, before)
+}
+
+// A sign-in that can't open connections (a read-only token) is refused by the preflight: forward says nothing about
+// being connected or encrypted, listens on nothing, and exits 2.
+func TestForwardRefusedByPreflight(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.Change(func() { c.Refuse = "forbidden" })
+	local := freePort(t)
+	out, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, 2, status, errs)
+	require.Empty(t, out)
+	require.NotContains(t, errs, "Connected")
+	require.NotContains(t, errs, "Encrypted")
+	require.NotContains(t, errs, "localhost:")
+	_, err := net.DialTimeout("tcp", "127.0.0.1:"+strconv.Itoa(local), time.Second)
+	require.Error(t, err, "nothing listens")
+	_, sockets, tunnels := c.Counts()
+	require.Zero(t, sockets+tunnels)
 }
 
 // settled waits until no more goroutines run than before.

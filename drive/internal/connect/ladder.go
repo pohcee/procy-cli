@@ -3,6 +3,7 @@ package connect
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
@@ -41,7 +42,7 @@ var said = map[string]string{
 	"device_offline":     "The device is offline.",
 	"device_paused":      "The device is paused.",
 	"device_old":         "The device can't be reached encrypted to itself: its Procy client has to be updated.",
-	"node_updating":      "Procy is being updated.",
+	"node_updating":      "The Procy server is being updated. Try again in a few minutes.",
 	"not_allowed":        "The device doesn't allow connections to this address (tunnel_allowed).",
 	"unreachable":        "The device can't reach this address.",
 	"limit":              "You have too many connections open.",
@@ -60,6 +61,15 @@ var hints = map[string]string{
 	"node_updating":      "Try again in a few minutes.",
 }
 
+// hint adds what to do next to message, unless it says so already.
+func hint(code, message string) string {
+	h := hints[code]
+	if h == "" || strings.Contains(message, h) {
+		return message
+	}
+	return message + " " + h
+}
+
 // refusal is an Error for a code of the server, or of the device.
 func refusal(code, message string, endToEnd bool) *Error {
 	message = plain.Text(message) // the server's, or the device's
@@ -69,9 +79,7 @@ func refusal(code, message string, endToEnd bool) *Error {
 	if message == "" {
 		message = fmt.Sprintf("The connection was refused (%s).", plain.Text(code))
 	}
-	if h := hints[code]; h != "" {
-		message += " " + h
-	}
+	message = hint(code, message)
 	exit := ExitRefused
 	if endToEnd && (code == "device_old" || code == "node_updating") {
 		exit = ExitNotE2E
