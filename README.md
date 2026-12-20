@@ -177,6 +177,10 @@ same arguments and output: `procy clients`, `procy ssh client-01`, `procy rdp cl
 The `procy-*` commands keep working on their own and use the same credentials (`PROCY_ORG` and `PROCY_PROFILE`
 select an organization or profile for them).
 
+`procy service status` shows the Procy client of this device (it only exists after pairing), and `procy service`
+starts, stops, restarts, updates and removes it. `procy status --switches` shows what this computer allows: connect
+out, accept connections, be managed.
+
 ### procy-clients
 
 List all clients connected to the Procy server.

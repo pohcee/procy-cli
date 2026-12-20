@@ -18,6 +18,10 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && hiddenCommand(os.Args[1]) {
 		os.Exit(Main(os.Args[1:], os.Stdout, os.Stderr))
 	}
+	if root := os.Getenv("PROCY_TEST_DEVICE_ROOT"); root != "" { // service_detached_unix_test.go
+		onDeviceRoot(root)
+		os.Exit(Main(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	os.Exit(m.Run())
 }
 

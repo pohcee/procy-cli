@@ -1,0 +1,6 @@
+This computer: pacs-gateway
+  Connect out          off   Nobody is signed in to Procy here.
+  Accept connections   on    Device pacs-gateway on connect.procy.example. The client is running.
+                             Only these services: 127.0.0.1:22, 127.0.0.1:11112
+  Be managed           on    Commands on, scripts off, file reception on.
+Client: rport 0.30.3 (/usr/local/bin/rport, systemd). Last update: success, 0.30.2 to 0.30.3, 2026-12-20 10:04 UTC.

@@ -26,6 +26,7 @@ type app struct {
 	out, err io.Writer
 	choice   auth.Choice
 	terminal func() (in *os.File, done func(), err error)
+	unseen   bool // nobody sees this terminal or can answer: an elevated procy, or a worker
 }
 
 func (a *app) say(format string, args ...any)  { _, _ = fmt.Fprintf(a.out, format+"\n", args...) }
@@ -45,6 +46,12 @@ const usageDrives = `Drives:
 const usageRest = `Connections:
   forward DEVICE [HOST:]PORT   Reach a port of a device on this computer, signed in as you.
   connect --stdio DEVICE PORT  Connect standard input and output to a port of a device, as for ssh's ProxyCommand.
+
+This computer:
+  status --switches            Show its switches: connect out, accept connections, be managed.
+  status                       Show the status of the Procy server, as JSON.
+  service status               Show the Procy client of this device. Also start, stop, restart, logs, install,
+                               update, uninstall: see help service.
 
 Sign in:
   login [--host HOST]          Sign this computer in: confirm a code in the browser.
@@ -115,7 +122,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 func runContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	prepareTerminal()
 	a := &app{name: "procy", in: stdin, out: stdout, err: stderr, terminal: openTerminal}
-	err := a.run(ctx, args)
+	return a.exitCode(ctx, a.run(ctx, args))
+}
+
+// exitCode says what went wrong, and returns the exit status.
+func (a *app) exitCode(ctx context.Context, err error) int {
+	if code, ok := a.exitStatus(err); ok { // procy service: its message is shown already
+		return code
+	}
 	switch {
 	case err == nil:
 		return 0
@@ -221,6 +235,7 @@ func usage() string {
 func (a *app) help(command string) error {
 	helps := map[string]string{
 		"": usage(), "login": usageLogin, "connect": usageConnect, "forward": usageForward,
+		"service": usageService, "status": usageStatus,
 		"logout": "Usage: NAME logout\n\nEnds the session of this computer on the server, and deletes it here.\n",
 		"whoami": "Usage: NAME whoami\n\nShows the server, the user and the organization.\n",
 	}
@@ -293,12 +308,16 @@ func (a *app) run(ctx context.Context, args []string) error {
 	commands := map[string]func(context.Context, *params) error{
 		"login": a.login, "logout": a.logout, "whoami": a.whoami,
 		"connect": a.connect, "forward": a.forward,
+		"service": a.service, "status": a.status,
 	}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
 	}
 	do, ok := commands[command]
 	if !ok {
+		if done, err := a.handoff(ctx, append([]string{command}, rest...)); done {
+			return err
+		}
 		return fmt.Errorf("unknown command %s (see %s help)", command, a.name)
 	}
 	err = do(ctx, &params{args: rest})

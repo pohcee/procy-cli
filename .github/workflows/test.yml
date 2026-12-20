@@ -33,7 +33,7 @@ jobs:
         run: bash test/run.sh
       - name: Vet
         working-directory: drive
-        run: go vet ./... && GOOS=windows go vet ./...
+        run: go vet ./... && GOOS=windows go vet ./... && GOOS=darwin go vet ./... && GOOS=freebsd go vet ./...
       - name: Drives, also real ones
         working-directory: drive
         run: go test -race -v ./...
@@ -80,3 +80,4 @@ jobs:
         env:
           CGO_ENABLED: '0' # as the program is built
           PROCY_TEST_MOUNT: '1'
+          PROCY_TEST_DEVICE: '1' # this computer is only for tests: make it a device, and a normal user on it
