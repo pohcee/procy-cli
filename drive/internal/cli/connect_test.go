@@ -48,10 +48,10 @@ func connectServer(t *testing.T) (*fakeserver.Server, *fakeserver.Connect, int) 
 
 // tlsServer is the same with TLS, as servers are but those for tests on this computer.
 func tlsServer(t *testing.T) (*fakeserver.Server, *fakeserver.Connect, int) {
-	s, api := setup(t)
+	setup(t)
 	t.Setenv("PROCY_END_TO_END", "")
-	s = fakeserver.NewTLS(t)
-	api = s.API()
+	s := fakeserver.NewTLS(t)
+	api := s.API()
 	t.Setenv("PROCY_CA_FILE", s.CAFile(t))
 	host := strings.TrimPrefix(s.URL, "https://")
 	_, err := auth.SaveSession(&auth.Session{Host: host, Token: "session", Username: "user", Org: "o1", Default: "o1", Expires: time.Now().Add(time.Hour).Unix()})
@@ -73,7 +73,7 @@ func firstLine(s string) string {
 
 func TestConnectStdioDevice(t *testing.T) {
 	_, c, port := connectServer(t)
-	real := useSession(t)
+	realSession := useSession(t)
 	data := strings.Repeat("hello "+marker+" ", 1000)
 	out, errs, status := procyIn(strings.NewReader(data), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
@@ -86,7 +86,7 @@ func TestConnectStdioDevice(t *testing.T) {
 	require.Equal(t, "forward", q.Get("scheme"))
 	require.True(t, strings.HasPrefix(q.Get("key"), "SHA256:"), q.Get("key"))
 	require.Empty(t, q.Get("end_to_end"))
-	if !real {
+	if !realSession {
 		t.Skip("the session module has no TLS yet (stream A): the server's relay can't be checked for the marker")
 	}
 	require.NotContains(t, string(c.Seen()), marker)
