@@ -256,6 +256,29 @@ func TestEndToEndNodeUpdating(t *testing.T) {
 	require.Equal(t, 1, strings.Count(errs, "Try again in a few minutes."), errs)
 }
 
+// A device the person can't see is a refusal (exit 2) in a plain sentence, whether the server answers 403 or 404 for
+// it; nothing is tried.
+func TestConnectDeviceNotVisible(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.Change(func() { c.Denied = "hidden-1" })
+	for _, device := range []string{"hidden-1", "nothing-here"} {
+		for _, args := range [][]string{
+			{"connect", "--stdio", device, strconv.Itoa(port)},
+			{"connect", "--check", device, "22"},
+			{"forward", "--local", "0", device, strconv.Itoa(port)},
+		} {
+			_, errs, status := procyIn(strings.NewReader("x"), args...)
+			require.Equal(t, 2, status, "%v: %s", args, errs)
+			require.NotContains(t, errs, "HTTP", args)
+			require.NotContains(t, errs, "Access denied", args)
+			require.Contains(t, errs, device, args)
+		}
+	}
+	preflights, sockets, tunnels := c.Counts()
+	require.Zero(t, preflights+sockets+tunnels)
+}
+
 func TestLyingServerKey(t *testing.T) {
 	_, c, _ := connectServer(t)
 	useSession(t)

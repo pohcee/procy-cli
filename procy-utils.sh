@@ -47,6 +47,13 @@ fail() {
     exit 1
 }
 
+# fail_with STATUS MESSAGE: fail, with the exit status of procy connect (2 refused, 4 not encrypted to the device
+# under PROCY_END_TO_END).
+fail_with() {
+    printf >&2 "❌ Error: %s\n" "$2"
+    exit "$1"
+}
+
 # --- Credentials ---
 #
 # procy_require_env resolves the credentials once per command, first match wins:
@@ -1110,11 +1117,14 @@ procy_ssh_via() {
                 why="$(sed -n 's/^\(❌ \)\{0,1\}Error: //p' "$errors" | tail -n1)"
                 grep -v -e '^$' -e 'Error: ' "$errors" >&2 || true
                 [ -n "$why" ] || why="Can't connect to ${name} (procy-drive exit ${rc})."
+                case "$rc" in
+                    2 | 4) fail_with "$rc" "$why" ;;
+                esac
                 fail "$why"
                 ;;
         esac
     fi
-    procy_end_to_end && fail "${why} PROCY_END_TO_END is set, so no tunnel is used."
+    procy_end_to_end && fail_with 4 "${why} PROCY_END_TO_END is set, so no tunnel is used."
     printf '%s; using a tunnel.\n' "${why%.}" >&2
     printf 'tunnel\n%s\n' "$org"
 }
