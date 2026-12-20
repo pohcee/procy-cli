@@ -186,7 +186,11 @@ func (a *app) workNow(ctx context.Context, s devicesvc.System, paths devicesvc.P
 // leave deletes what is left when the other procy has shown the result, or is gone.
 func (a *app) leave(s devicesvc.System, paths devicesvc.Paths, o *serviceArgs, done bool) {
 	removing := s.GOOS == "windows" && o.sub == "uninstall"
-	for end := time.Now().Add(workerStay); time.Now().Before(end); time.Sleep(workerEvery) {
+	stay := workerStay
+	if removing && done {
+		stay *= 4 // another worker, of a restart whose procy is gone, may still run from that folder
+	}
+	for end := time.Now().Add(stay); time.Now().Before(end); time.Sleep(workerEvery) {
 		_, err := os.Stat(filepath.Join(o.worker, workerResult))
 		if removing && done {
 			// The procy that asked has ended by now, or will soon: then the folder can go, as uninstall.bat wants it.

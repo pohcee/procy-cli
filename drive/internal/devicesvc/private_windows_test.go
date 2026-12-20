@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
 )
@@ -55,8 +56,8 @@ func plant(dir string) error {
 	return err
 }
 
-// A normal user can't put the script there before procy does, nor change or read it. In a folder as Go makes it, they
-// can put it there: this is why PrivateDir is needed.
+// A normal user can't put the script there before procy does, nor change or read it. In a folder that takes over the
+// usual rights of C:\Windows\Temp, they can put it there: this is why PrivateDir is needed.
 func TestPrivateDirAgainstANormalUser(t *testing.T) {
 	sid, as := asNormalUser(t)
 	temp, err := AdminDirPath("")
@@ -64,6 +65,12 @@ func TestPrivateDirAgainstANormalUser(t *testing.T) {
 	old, err := os.MkdirTemp(temp, "procy-old-")
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(old) }()
+	rights, _ := exec.Command("icacls", temp).CombinedOutput()
+	inherited, _ := exec.Command("icacls", old).CombinedOutput()
+	t.Logf("%s\n%s", rights, inherited)
+	// What Windows gives to the users there by default; the computers of the CI are stricter.
+	out, err := exec.Command("icacls", old, "/grant", "*S-1-5-32-545:(CI)(S,WD,AD,X)").CombinedOutput() //nolint:gosec // a test folder
+	require.NoError(t, err, string(out))
 	dir, err := Host.PrivateDir()
 	require.NoError(t, err)
 	defer func() { _ = os.RemoveAll(dir) }()
@@ -82,15 +89,15 @@ func TestPrivateDirAgainstANormalUser(t *testing.T) {
 		_, read = os.ReadFile(filepath.Join(dir, "x.txt"))
 		_, readShared = os.ReadFile(filepath.Join(shared, "x.txt"))
 	})
-	require.NoError(t, plantedOld, "a folder as Go makes it isn't safe here")
-	require.ErrorIs(t, planted, os.ErrPermission)
-	require.ErrorIs(t, plantedShared, os.ErrPermission)
-	require.ErrorIs(t, write, os.ErrPermission)
-	require.ErrorIs(t, remove, os.ErrPermission)
-	require.ErrorIs(t, rename, os.ErrPermission)
-	require.ErrorIs(t, read, os.ErrPermission)
-	require.NoError(t, readShared, "the person who asked reads the output")
-	require.Error(t, Host.CheckPrivateDir(old))
+	assert.NoError(t, plantedOld, "the usual rights let them")
+	assert.ErrorIs(t, planted, os.ErrPermission)
+	assert.ErrorIs(t, plantedShared, os.ErrPermission)
+	assert.ErrorIs(t, write, os.ErrPermission)
+	assert.ErrorIs(t, remove, os.ErrPermission)
+	assert.ErrorIs(t, rename, os.ErrPermission)
+	assert.ErrorIs(t, read, os.ErrPermission)
+	assert.NoError(t, readShared, "the person who asked reads the output")
+	assert.Error(t, Host.CheckPrivateDir(old))
 }
 
 func TestAdminDirACL(t *testing.T) {

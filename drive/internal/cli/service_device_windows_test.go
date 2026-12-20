@@ -159,13 +159,13 @@ func TestServiceForReal(t *testing.T) {
 	require.Equal(t, 0, code, out)
 	left, _ := exec.Command("cmd", "/c", "dir", folder).CombinedOutput()
 	t.Logf("%s\nright after it: %s", out, left)
-	for end := time.Now().Add(40 * time.Second); ; time.Sleep(200 * time.Millisecond) {
+	for end := time.Now().Add(90 * time.Second); ; time.Sleep(200 * time.Millisecond) {
 		if _, err := os.Stat(folder); os.IsNotExist(err) {
 			break
 		}
 		if time.Now().After(end) {
 			left, _ = exec.Command("cmd", "/c", "dir", "/s", folder).CombinedOutput()
-			running, _ := exec.Command(devicesvc.SystemProgram("powershell"), "-NoProfile", "-Command",
+			running, _ := exec.Command(devicesvc.SystemProgram("powershell"), "-NoProfile", "-Command", //nolint:gosec // G204: a fixed command
 				"Get-CimInstance Win32_Process | Where-Object Name -match 'procy|rport|cmd' | Format-List ProcessId,CommandLine").CombinedOutput()
 			require.Fail(t, "the folder of the client is still there", "%s\n%s\n%s", out, left, running)
 		}

@@ -28,7 +28,8 @@ func StartRunning(ctx context.Context, m Manager) error {
 }
 
 // RestartRunning restarts the service. Once it was asked to stop, it is started until it runs, whatever the service
-// manager said: the old client may end after the manager gave up waiting for it.
+// manager said: the old client may end after the manager gave up waiting for it. A client that ran and then stopped
+// was stopped by somebody else, or ends by itself: it isn't started again.
 func RestartRunning(ctx context.Context, m Manager) error {
 	if st, err := m.Status(ctx); err == nil && st == Missing {
 		return ErrNoService
@@ -50,12 +51,16 @@ func watch(ctx context.Context, m Manager, failed error, restart bool) error {
 		stable, next = Timing.AfterError, begin
 	}
 	var since time.Time
+	ran := false
 	var startErr error
 	for {
 		now := time.Now()
 		st, err := m.Status(ctx)
 		switch {
+		case err == nil && st == Missing:
+			return ErrNoService // uninstalled meanwhile
 		case err == nil && st == Running:
+			ran = failed == nil // else it may be the old one
 			if since.IsZero() {
 				since = now
 			}
@@ -67,7 +72,7 @@ func watch(ctx context.Context, m Manager, failed error, restart bool) error {
 			}
 		default:
 			since = time.Time{}
-			if restart && !now.Before(next) {
+			if restart && !ran && !now.Before(next) {
 				startErr = m.Start(ctx)
 				next = now.Add(Timing.StartsAgain)
 			}
