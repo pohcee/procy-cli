@@ -83,16 +83,39 @@ func TestLogin(t *testing.T) {
 	require.Contains(t, out, "user:         user\norganization: First (o1)\ncredentials:  session")
 	require.Contains(t, ok(t, "--org", "second", "whoami"), "Second (o2)")
 	api.Change(func() { api.Login = []string{"access_denied"} })
-	fails(t, "refused in the browser", "login") // the same server again
+	fails(t, "The sign-in was denied in the browser.", "login") // the same server again
 	require.Contains(t, ok(t, "logout"), "Signed out")
 	require.Equal(t, "Not signed in.\n", ok(t, "logout"))
 	api.Change(func() { require.Contains(t, api.Revoked, "signed-in") })
+}
+
+// A logout ends the session and the tokens of all organizations, on the server too.
+func TestLogoutRevokesAll(t *testing.T) {
+	s, api := setup(t)
+	signIn(t, s)
+	ok(t, "--org", "Second", "whoami")
+	require.Equal(t, "Signed out of "+s.URL+".\n", ok(t, "logout"))
+	api.Change(func() { require.Equal(t, []string{"session", "minted-1"}, api.Revoked) })
+}
+
+func TestLifetime(t *testing.T) {
+	for in, want := range map[string]int64{"30d": 30 * 86400, "12h": 12 * 3600, "90m": 5400, "15s": 15, "3600": 3600, "010": 10} {
+		got, err := parseLifetime(in)
+		require.NoError(t, err, in)
+		require.Equal(t, want, got, in)
+	}
+	for _, in := range []string{"", "d", "0", "00h", "-1", "1.5h", "1w", "1 d", "1D", "1234567890", "5\n"} {
+		_, err := parseLifetime(in)
+		require.Error(t, err, in)
+	}
 }
 
 func TestGoodPage(t *testing.T) {
 	for page, want := range map[string]bool{
 		"https://procy.example.com/cli?code=A": true, "http://127.0.0.1:99/x": true, "http://procy.example.com/": false,
 		"https://procy.example.com.evil.example/": false, "https://u@procy.example.com/": false, "file:///x": false, "https://procy.example.com/a b": false,
+		"https://procy.example.com": false, "http://localhost/x": true, "http://localhost.evil.example/": false, "http://127.0.0.1:99": false,
+		"http://localhost:1@evil.example/": false, "https://procy.example.com/a\u009bb": false, "https://procy.example.com/a\u2003b": false, "": false,
 	} {
 		if goodPage(page, "procy.example.com") != want {
 			t.Error(page)

@@ -25,7 +25,7 @@ func TestHandoff(t *testing.T) {
 	require.Contains(t, out, "procy tunnel is in the procy commands for people. Install them: curl -fsSL https://procy.sh/install-cli | bash")
 	out, code = procy("frobnicate")
 	require.Equal(t, 1, code)
-	require.Contains(t, out, "unknown command frobnicate")
+	require.Contains(t, out, "Unknown command: frobnicate")
 
 	script := filepath.Join(data, "procy", "cli", "procy.sh")
 	require.NoError(t, os.MkdirAll(filepath.Dir(script), 0o755))
@@ -33,6 +33,10 @@ func TestHandoff(t *testing.T) {
 	out, code = procy("tunnel", "-l", "a b")
 	require.Equal(t, 7, code, out)
 	require.Equal(t, "args:tunnel -l a b go:/opt/procy/procy handoff:1\n", out)
+
+	// what was chosen before the command is passed on
+	require.NoError(t, os.WriteFile(script, []byte(`echo "$PROCY_ORG|$PROCY_PROFILE|$PROCY_HOST_ARG|$*"`+"\n"), 0o600))
+	require.Equal(t, "Acme Inc|work|h.example|frobnicate x\n", ok(t, "--org", "Acme Inc", "--profile=work", "--host", "h.example", "frobnicate", "x"))
 
 	t.Setenv("PROCY_HANDOFF", "1") // never again from the Bash procy
 	out, code = procy("tunnel")
@@ -44,7 +48,7 @@ func TestHelpListsServiceAndStatus(t *testing.T) {
 	setup(t)
 	out, code := procy("help")
 	require.Equal(t, 0, code)
-	for _, want := range []string{"service status", "status --switches", "clients", "ssh DEVICE", "forward DEVICE"} {
+	for _, want := range []string{"service status", "status --switches", "clients", "ssh CLIENT", "forward DEVICE"} {
 		require.Contains(t, out, want)
 	}
 	require.Contains(t, mustOK(t, "help", "service"), "service update --status")

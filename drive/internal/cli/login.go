@@ -6,271 +6,310 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
-	"github.com/pohcee/procy-cli/drive/internal/remote"
+	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
-const usageLogin = `Usage: NAME login [--host HOST] [--lifetime 30d] [--no-browser]
-
-Signs this computer in: open the page that is shown in a browser, on any device, and check the code.
-
-Options:
-  --host HOST        The Procy server; else PROCY_HOST, or that of the last session.
-  --lifetime TIME    How long the session lasts, such as 30d or 12h. The server may allow less.
-  --no-browser       Only show the page, don't open it.
+// FILE is the session's.
+const usageLogin = `Usage: procy login [--host HOST] [--lifetime 30d] [--no-browser]
+  Sign the Procy CLI in: open the printed page in a browser on any device, check the code and approve.
+  The session is stored in FILE (only you can read it).
+  --host HOST      The Procy server (default: procy --host, PROCY_HOST, else the current session's).
+  --lifetime TIME  How long the session lasts, e.g. 30d, 12h (default 30d; the server may cap it).
+  --no-browser     Don't try to open a browser (also: PROCY_NO_BROWSER=1).
 `
 
+var lifetimeText = regexp.MustCompile(`^([0-9]+)([smhd]?)$`)
+
+// parseLifetime reads "30d", "12h", "90m", "3600s" or seconds.
 func parseLifetime(s string) (int64, error) {
-	unit := int64(1)
-	digits := s
-	if s != "" {
-		if u, ok := map[byte]int64{'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[s[len(s)-1]]; ok {
-			unit, digits = u, s[:len(s)-1]
-		}
+	m := lifetimeText.FindStringSubmatch(s)
+	if m == nil {
+		return 0, people.Failf("Invalid --lifetime '%s': use e.g. 30d, 12h, 90m or seconds.", s)
 	}
-	n, err := strconv.ParseUint(digits, 10, 30)
-	if err != nil || n == 0 {
-		return 0, fmt.Errorf("--lifetime %s isn't a time such as 30d, 12h or 90m", s)
+	if len(m[1]) > 9 {
+		return 0, people.Failf("Invalid --lifetime '%s': too long.", s)
 	}
-	return int64(n) * unit, nil //nolint:gosec // G115: 30 bits
+	n, _ := strconv.ParseInt(m[1], 10, 64)
+	if n == 0 {
+		return 0, people.Failf("Invalid --lifetime '%s': must be more than 0.", s)
+	}
+	return n * map[string]int64{"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]], nil
 }
 
-// goodPage tells whether a sign-in page is one of the server, or of a server for tests on this computer.
+var localPage = regexp.MustCompile(`^http://(127\.0\.0\.1|localhost)(:[0-9]+)?/`)
+
+// goodPage tells whether a sign-in page that the server sent may be shown and opened: it is one of the server, or of a
+// server for tests on this computer.
 func goodPage(page, host string) bool {
-	u, err := url.Parse(page)
-	if err != nil || strings.ContainsFunc(page, func(r rune) bool { return r <= ' ' || r == 0x7f }) || u.User != nil {
+	if strings.ContainsFunc(page, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) {
 		return false
 	}
-	if u.Scheme == "https" && u.Host == host {
-		return true
-	}
-	return u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost")
+	return strings.HasPrefix(page, "https://"+host+"/") || localPage.MatchString(page)
 }
 
-func (a *app) login(ctx context.Context, p *params) error {
+type loginOptions struct {
+	host, lifetime string
+	noBrowser      bool
+}
+
+// loginArgs reads the arguments of procy login.
+func (a *app) loginArgs(args []string) (*loginOptions, error) {
+	o := &loginOptions{lifetime: "30d", noBrowser: os.Getenv("PROCY_NO_BROWSER") != ""}
+	p := &params{args: args}
+	for len(p.args) > 0 {
+		arg := p.args[0]
+		p.args = p.args[1:]
+		name, value, stuck := strings.Cut(arg, "=")
+		switch {
+		case arg == "-h" || arg == "--help":
+			return nil, errHelp
+		case arg == "--no-browser":
+			o.noBrowser = true
+			continue
+		case name == "--org" || name == "--profile": // for the note at the end
+			p.stuck, p.hasStuck = value, stuck
+			if _, err := a.global(p, name); err != nil {
+				return nil, people.Failf("%s needs a value.", name)
+			}
+			continue
+		case name != "--host" && name != "--lifetime":
+			return nil, people.Failf("Unknown option for procy login: %s", arg)
+		case !stuck && len(p.args) > 0:
+			value = p.args[0]
+			p.args = p.args[1:]
+		case !stuck && name == "--lifetime":
+			return nil, exitWith(1) // as the Bash command ended, without a message
+		}
+		if name == "--lifetime" {
+			o.lifetime = value
+			continue
+		}
+		if value == "" && !stuck {
+			return nil, people.Failf("--host needs a value.")
+		}
+		o.host = value
+	}
+	return o, nil
+}
+
+// signInPage is the server's answer to a sign-in that begins.
+type signInPage struct {
+	device, code, page string
+	expires, interval  int64 // seconds
+}
+
+func (a *app) login(ctx context.Context, args []string) error {
+	o, err := a.loginArgs(args)
+	if errors.Is(err, errHelp) {
+		return a.peopleUsage(a.out, "login", strings.Replace(usageLogin, "FILE", people.SessionFile(), 1), true)
+	}
+	if err != nil {
+		return err
+	}
 	if err := notDeviceAccount(); err != nil {
 		return err
 	}
-	lifetime, noBrowser := "30d", os.Getenv("PROCY_NO_BROWSER") != ""
-	err := p.parse(false, func(name string) (ok bool, err error) {
-		switch name {
-		case "-h", "--help":
-			return true, errHelp
-		case "--lifetime":
-			lifetime, err = p.value(name)
-			return true, err
-		case "--no-browser":
-			noBrowser = true
-			return true, nil
-		}
-		return a.global(p, name)
-	})
-	if err != nil {
-		return err
-	}
-	if len(p.words) > 0 {
-		_ = a.help("login")
-		return errUsage
-	}
-	seconds, err := parseLifetime(lifetime)
-	if err != nil {
-		return err
-	}
-	host := cmp.Or(a.choice.Host, os.Getenv("PROCY_HOST_ARG"), auth.Env("HOST"), auth.LastHost())
+	host := cmp.Or(o.host, a.choice.Host, os.Getenv("PROCY_HOST_ARG"), auth.Env("HOST"), auth.LastHost())
 	if host == "" {
-		return errors.New("which server? Run: procy login --host procy.example.com")
+		return people.Failf("Which server? Run: procy login --host procy.example.com")
+	}
+	lifetime, err := parseLifetime(o.lifetime)
+	if err != nil {
+		return err
 	}
 	if err := api.CheckHost(host); err != nil {
-		return err
+		return people.Failf("Cannot reach %s (curl error 3).\n%s.", host, err)
 	}
-	s := &api.Server{Host: host}
-	computer, _ := os.Hostname()
-	name := []rune("procy-cli on " + computer)
-	var code struct {
-		DeviceCode string `json:"device_code"`
-		UserCode   string `json:"user_code"`
-		Page       string `json:"verification_uri"`
-		FullPage   string `json:"verification_uri_complete"`
-		ExpiresIn  int64  `json:"expires_in"`
-		Interval   int64  `json:"interval"`
-	}
-	err = s.Do(ctx, http.MethodPost, "/cli-login", map[string]string{"client_name": string(name[:min(len(name), 64)])}, &code)
-	if st := api.Status(err); st == 404 || st == 405 {
-		return fmt.Errorf("%s has no procy login; it has to be updated", host)
-	}
+	in, err := startSignIn(ctx, host)
 	if err != nil {
 		return err
 	}
-	page := code.FullPage
-	if !goodPage(page, host) {
-		page = code.Page
+	a.note("To sign in, open this page in a browser (on this or any other device):\n\n    %s\n\nand check that it shows the code: %s\n\n"+
+		"Waiting for approval (the code expires in %d minutes; Ctrl-C to cancel)...", in.page, in.code, in.expires/60)
+	if !o.noBrowser && (runtime.GOOS != "darwin" || os.Getenv("SSH_CONNECTION") == "") {
+		openBrowser(in.page)
 	}
-	if code.DeviceCode == "" || code.UserCode == "" || !goodPage(page, host) {
-		return fmt.Errorf("%s answered something that isn't a sign-in", host)
-	}
-	expires := time.Duration(min(max(code.ExpiresIn, 60), 1800)) * time.Second
-	a.note("To sign in, open this page in a browser (on this or any other device):\n\n    %s\n\nand check that it shows the code: %s\n\nWaiting… (the code is valid for %d minutes; Ctrl-C to cancel)",
-		page, remote.Plain(code.UserCode), int(expires.Minutes()))
-	if !noBrowser {
-		openBrowser(page)
-	}
-	session, err := a.waitForApproval(ctx, s, code.DeviceCode, seconds, min(max(code.Interval, 1), 60), time.Now().Add(expires))
+	s, err := a.waitForApproval(ctx, host, in, lifetime)
 	if err != nil {
 		return err
 	}
-	old, err := auth.SaveSession(session)
+	old, err := auth.SaveSession(s)
 	if err != nil {
-		return err
+		return people.Failf("Cannot write %s.", people.SessionFile())
 	}
-	if old != nil && old.Token != session.Token {
-		old.Revoke(ctx)
+	if old != nil { // the session that this one replaces, as far as it can be reached
+		for _, token := range old.AllTokens() {
+			if token != s.Token {
+				people.Revoke(ctx, old.Host, token)
+			}
+		}
 	}
-	_, _ = session.FetchOrgs(ctx)
-	a.say("Signed in to %s as %s in organization %s.", host, remote.Plain(session.Username), remote.Plain(session.OrgName(session.Org)))
-	for _, name := range []string{"PROCY_CREDENTIALS", "PROCY_TOKEN", "PROCY_PROFILE"} {
-		if os.Getenv(name) != "" {
-			a.note("%s is set, and is used instead of this session. Unset it to use the session.", name)
+	// The names of the organizations for the messages and completion. Older servers have none.
+	_, _ = people.FetchOrgs(ctx, s, people.Request{Tries: 2})
+	a.note("Signed in to %s as %s in organization %s.", host, people.Printable(cmp.Or(s.Username, "?")), people.Printable(s.OrgName(s.Org)))
+	for _, v := range []struct{ name, value string }{
+		{"PROCY_CREDENTIALS", auth.Env("CREDENTIALS")}, {"PROCY_TOKEN", os.Getenv("PROCY_TOKEN")},
+		{"PROCY_PROFILE", cmp.Or(a.choice.Profile, os.Getenv("PROCY_PROFILE"))},
+	} {
+		if v.value != "" {
+			a.note("Note: %s is set and takes precedence over this session; unset it to use the session.", v.name)
+			break
 		}
 	}
 	return nil
 }
 
-func (a *app) waitForApproval(ctx context.Context, s *api.Server, device string, lifetime, interval int64, until time.Time) (*auth.Session, error) {
-	extra := int64(0)
-	var last error
+// clientName is what the sign-in page calls this computer.
+func clientName() string {
+	computer := os.Getenv("HOSTNAME")
+	if computer == "" {
+		computer, _ = os.Hostname()
+	}
+	name := []rune("procy-cli on " + computer)
+	return string(name[:min(len(name), 64)])
+}
+
+// answerData is the "data" of an answer, or the answer itself, as older servers sent it. It is nil if that is no object.
+func answerData(answer *people.Answer) *people.Object {
+	o, err := answer.Object()
+	if err != nil {
+		return nil
+	}
+	if data := o.Get("data"); people.Truthy(data) {
+		o, _ = data.(*people.Object)
+	}
+	return o
+}
+
+func startSignIn(ctx context.Context, host string) (*signInPage, error) {
+	answer, err := people.Request{Method: http.MethodPost, Host: host, Path: "/cli-login",
+		Body: map[string]string{"client_name": clientName()}}.Do(ctx)
+	switch {
+	case err != nil:
+		return nil, people.CantReach(host, err)
+	case answer.Status == 404 || answer.Status == 405:
+		return nil, people.Failf("%s does not support 'procy login' (it needs a newer Procy server). Use an API token: PROCY_CREDENTIALS or a profile.", host)
+	case answer.Status == 423 || answer.Status == 429:
+		return nil, people.Banned(answer.Status)
+	case !answer.OK():
+		return nil, people.Failf("Cannot start the sign-in: HTTP %d - %s", answer.Status, answer.ErrorText())
+	}
+	unexpected := people.Failf("Unexpected answer from %s/api/v1/cli-login.", host)
+	data := answerData(answer)
+	if data == nil {
+		return nil, unexpected
+	}
+	get := func(name string) string { return people.Str(data.Get(name)) }
+	in := &signInPage{
+		device: get("device_code"), code: people.Printable(get("user_code")),
+		expires: people.Uint(get("expires_in"), 600, 60, 1800), interval: people.Uint(get("interval"), 5, 1, 60),
+	}
+	page, complete := get("verification_uri"), get("verification_uri_complete")
+	if in.device == "" || in.code == "" || page == "" {
+		return nil, unexpected
+	}
+	switch {
+	case goodPage(complete, host):
+		in.page = people.Printable(complete)
+	case goodPage(page, host):
+		in.page = people.Printable(page)
+	default:
+		return nil, people.Failf("%s sent a sign-in page that is not on https://%s/ ('%s'); not opening it.", host, host, people.Printable(cmp.Or(complete, page)))
+	}
+	return in, nil
+}
+
+// waitForApproval asks until the person has confirmed the code. A failed request is no reason to stop, as the code
+// stays valid: it asks again, a little later each time.
+func (a *app) waitForApproval(ctx context.Context, host string, in *signInPage, lifetime int64) (*auth.Session, error) {
+	until := people.Now().Unix() + in.expires
+	ask := people.Request{Method: http.MethodPost, Host: host, Path: "/cli-login/token",
+		Body: map[string]any{"device_code": in.device, "token_lifetime": lifetime}}
+	interval, extra, problem := in.interval, int64(0), ""
 	for {
-		select {
-		case <-time.After(time.Duration(interval+extra) * time.Second):
-		case <-ctx.Done():
+		if err := people.Pause(ctx, time.Duration(interval+extra)*time.Second); err != nil {
+			return nil, err
+		}
+		if people.Now().Unix() > until {
+			if problem != "" {
+				return nil, people.Failf("The sign-in code expired, and the last answer was missing: %s. Run 'procy login' again.", problem)
+			}
+			return nil, people.Failf("The sign-in code expired before it was approved. Run 'procy login' again.")
+		}
+		answer, err := ask.Do(ctx)
+		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if time.Now().After(until) {
-			if last != nil {
-				return nil, fmt.Errorf("the code is no longer valid, and the last answer didn't come: %w", last)
-			}
-			return nil, errors.New("the code is no longer valid. Run procy login again")
-		}
-		var out struct {
-			Token     string `json:"token"`
-			Username  string `json:"username"`
-			Org       string `json:"organization"`
-			ExpiresAt string `json:"expires_at"`
-		}
-		err := s.Do(ctx, http.MethodPost, "/cli-login/token", map[string]any{"device_code": device, "token_lifetime": lifetime}, &out)
-		var answered *api.Error
+		before := problem
+		problem = ""
+		var ne *people.NetError
 		switch {
-		case err == nil && out.Token != "":
-			expires := time.Now().Unix() + lifetime
-			if t, err := time.Parse(time.RFC3339, out.ExpiresAt); err == nil {
-				expires = t.Unix()
+		case errors.As(err, &ne) && ne.Passing():
+			problem = fmt.Sprintf("no answer from %s (%v)", host, ne)
+		case err != nil:
+			return nil, people.NoAnswer(fmt.Sprintf("Lost the connection to %s (%v).", host, err), err)
+		case people.PassingStatus(answer.Status):
+			problem = fmt.Sprintf("%s answered HTTP %d", host, answer.Status)
+		}
+		if problem != "" {
+			if before == "" {
+				people.Notice(a.err, "%s; still waiting for approval...", problem)
 			}
-			return &auth.Session{
-				Version: 1, Host: s.Host, Username: out.Username, Token: out.Token, Org: out.Org, Default: out.Org,
-				Expires: expires, ExpiresAt: out.ExpiresAt,
-			}, nil
-		case err == nil:
-			return nil, fmt.Errorf("%s sent no session", s.Host)
-		case ctx.Err() != nil:
-			return nil, ctx.Err()
-		case !errors.As(err, &answered), answered.Status >= 500, answered.Status == 408:
-			if last == nil {
-				a.note("%s; still waiting…", err)
-			}
-			last, extra = err, min(extra+3, 15)
+			extra = min(extra+3, 15)
 			continue
 		}
-		lost := last
-		last, extra = nil, 0
-		switch answered.Code {
+		extra = 0
+		switch {
+		case answer.OK():
+			return newSession(host, answer, lifetime)
+		case answer.Status == 423 || answer.Status == 429:
+			return nil, people.Banned(answer.Status)
+		}
+		switch answer.ErrorCode() {
 		case "authorization_pending":
 		case "slow_down":
 			interval = min(interval+5, 60)
-		case "access_denied":
-			return nil, errors.New("the sign-in was refused in the browser")
 		case "expired_token":
-			if lost != nil {
-				return nil, fmt.Errorf("the connection broke during the sign-in (%w). Run procy login again", lost)
+			// The server forgets the code when it hands out the session, also if that answer got lost
+			if before != "" {
+				return nil, people.Failf("The connection to %s failed during the sign-in, and the code is no longer valid. Run 'procy login' again.", host)
 			}
-			return nil, errors.New("the code is no longer valid. Run procy login again")
+			return nil, people.Failf("The sign-in code expired before it was approved. Run 'procy login' again.")
+		case "access_denied":
+			return nil, people.Failf("The sign-in was denied in the browser.")
 		default:
-			return nil, err
+			return nil, people.Failf("Sign-in failed: HTTP %d - %s", answer.Status, answer.ErrorText())
 		}
 	}
 }
 
-func (a *app) none(p *params, command string) error {
-	if err := a.options(p, nil); err != nil {
-		return err
+// newSession is the session that the server sent.
+func newSession(host string, answer *people.Answer, lifetime int64) (*auth.Session, error) {
+	get := func(string) string { return "" }
+	if data := answerData(answer); data != nil {
+		get = func(name string) string { return people.Str(data.Get(name)) }
 	}
-	if len(p.words) > 0 {
-		_ = a.help(command)
-		return errUsage
+	s := &auth.Session{
+		Version: 1, Host: host, Username: get("username"), Token: get("token"), Org: get("organization"), Default: get("organization"),
+		Expires: people.Now().Unix() + lifetime, ExpiresAt: get("expires_at"),
 	}
-	return nil
-}
-
-func (a *app) logout(ctx context.Context, p *params) error {
-	if err := a.none(p, "logout"); err != nil {
-		return err
+	if s.Token == "" {
+		return nil, people.Failf("Unexpected answer from %s/api/v1/cli-login/token.", host)
 	}
-	old, err := auth.DropSession()
-	if err != nil {
-		return err
+	if t, err := time.Parse(time.RFC3339, s.ExpiresAt); err == nil && t.Unix() >= 0 {
+		s.Expires = t.Unix()
 	}
-	if old == nil {
-		a.say("Not signed in.")
-		return nil
-	}
-	deleteDriveReads()
-	if done, all := old.Revoke(ctx); done < all {
-		a.say("Signed out of %s here. The server confirmed %d of %d tokens; the others are over or it can't be reached.", old.Host, done, all)
-		return nil
-	}
-	a.say("Signed out of %s.", old.Host)
-	return nil
-}
-
-func (a *app) whoami(ctx context.Context, p *params) error {
-	if err := a.none(p, "whoami"); err != nil {
-		return err
-	}
-	au, err := auth.Resolve(ctx, a.choice)
-	if err != nil {
-		return err
-	}
-	s, me, err := a.signedIn(ctx, au)
-	if err != nil {
-		return err
-	}
-	a.say("host:         %s\nuser:         %s", au.Host, remote.Plain(me))
-	if au.From == auth.FromSession {
-		session, err := auth.ReadSession()
-		if err != nil {
-			return err
-		}
-		a.say("organization: %s\ncredentials:  session (procy login), expires %s", remote.Plain(session.OrgName(au.Org)),
-			time.Unix(session.Expires, 0).UTC().Format(time.RFC3339))
-		return nil
-	}
-	var org auth.Org
-	if s.Get(ctx, "/me/organization", &org) == nil && org.ID != "" {
-		text := org.ID
-		if org.Name != "" && org.Name != org.ID {
-			text = fmt.Sprintf("%s (%s)", org.Name, org.ID)
-		}
-		a.say("organization: %s", remote.Plain(text))
-	}
-	a.say("credentials:  %s", map[string]string{
-		auth.FromCredentials: "PROCY_CREDENTIALS (API token)", auth.FromToken: "PROCY_TOKEN", auth.FromProfile: "profile " + au.Profile,
-	}[au.From])
-	return nil
+	return s, nil
 }
 
 // signedIn asks who we are, with a new token for the organization if the old one was revoked.

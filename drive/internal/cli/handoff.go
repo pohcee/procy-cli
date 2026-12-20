@@ -11,7 +11,7 @@ import (
 )
 
 // bashCommands are the commands for people that are still in the Bash procy (until phase 5b moves them here).
-var bashCommands = []string{"tunnel", "metadata", "credentials", "rsync", "sshfs", "orgs", "org", "mount", "unmount", "mounts"}
+var bashCommands = []string{"tunnel", "rsync", "sshfs", "mount", "unmount", "mounts"}
 
 // bashProcy is the Bash procy of the people's installer: ${XDG_DATA_HOME:-~/.local/share}/procy/cli/procy.sh.
 func bashProcy() string {
@@ -58,6 +58,11 @@ func (a *app) handoff(ctx context.Context, args []string) (bool, error) {
 	self, _ := executable()
 	cmd := exec.CommandContext(ctx, "bash", append([]string{script}, args...)...) //nolint:gosec // G204: the person's own procy
 	cmd.Env = append(os.Environ(), "PROCY_GO_PROGRAM="+self, "PROCY_HANDOFF=1")
+	for name, value := range map[string]string{"PROCY_ORG": a.choice.Org, "PROCY_PROFILE": a.choice.Profile, "PROCY_HOST_ARG": a.choice.Host} {
+		if value != "" {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = a.in, a.out, a.err
 	err := cmd.Run()
 	var ee *exec.ExitError

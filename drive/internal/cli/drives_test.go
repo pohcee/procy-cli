@@ -72,7 +72,7 @@ func TestParse(t *testing.T) {
 		{"--as needs a value", []string{"mount", "a:", "b", "--as"}},
 		{"--as needs a value", []string{"mount", "a:", "b", "--as="}},
 		{"--read-only has no value", []string{"mount", "a:", "b", "--read-only=yes"}},
-		{"unknown command nope", []string{"nope"}},
+		{"Unknown command: nope", []string{"nope"}},
 		{"Usage", []string{"mount"}},
 		{"Usage", []string{"mount", "a", "b", "c"}},
 		{"Usage", []string{"unmount"}},

@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"flag"
 	"net/http"
@@ -21,7 +20,7 @@ import (
 var update = flag.Bool("update", false, "write the golden files")
 
 func procyStatus(args ...string) (string, int) {
-	return command(context.Background(), func(a *app) func(context.Context, *params) error { return a.status }, args...)
+	return procy(append([]string{"status"}, args...)...)
 }
 
 func golden(t *testing.T, name, got string) {

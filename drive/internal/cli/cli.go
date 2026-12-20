@@ -15,6 +15,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/connect"
 	"github.com/pohcee/procy-cli/drive/internal/licenses"
+	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
 // Version is set when a release is built.
@@ -33,40 +34,60 @@ type app struct {
 func (a *app) say(format string, args ...any)  { _, _ = fmt.Fprintf(a.out, format+"\n", args...) }
 func (a *app) note(format string, args ...any) { _, _ = fmt.Fprintf(a.err, format+"\n", args...) }
 
-const usageHead = `Usage: NAME [--org ORG] [--profile NAME] [--host HOST] <command> [args]
-
-`
-
-const usageDrives = `Drives:
-  mount DEVICE:FOLDER WHERE    Map a folder of a device, or a share on its network, to this computer.
-  unmount WHERE                Unmap it, when all is saved.
-  mounts                       List the mapped drives, and what isn't saved yet.
-
-`
-
-const usageRest = `Connections:
-  forward DEVICE [HOST:]PORT   Reach a port of a device on this computer, signed in as you.
-  connect --stdio DEVICE PORT  Connect standard input and output to a port of a device, as for ssh's ProxyCommand.
-
-This computer:
-  status --switches            Show its switches: connect out, accept connections, be managed.
-  status                       Show the status of the Procy server, as JSON.
-  service status               Show the Procy client of this device. Also start, stop, restart, logs, install,
-                               update, uninstall: see help service.
+// usageText is the help of the Bash procy, and the line about licenses. Lines that begin with @ are about drives.
+const usageText = `Usage: procy [--org ORG] [--profile NAME] [--host HOST] <command> [args]
 
 Sign in:
-  login [--host HOST]          Sign this computer in: confirm a code in the browser.
-  logout                       End the session.
-  whoami                       Show the server, the user and the organization.
+  login [--host HOST] [--lifetime 30d] [--no-browser]
+                     Sign this computer in: confirm a code in the browser (any device).
+  logout             Revoke the stored session and its organization tokens.
+  whoami             Show the server, user, organization and credentials in use.
+  orgs [--json]      List your organizations (* = default).
+  org use ORG        Make ORG (id or name) the default organization.
+  org                Show the default organization.
 
-  help [COMMAND]               This help, or that of a command.
-  version                      Show the version.
-  licenses                     Show the licenses of what this program contains.
+Commands (the procy-* commands, same arguments):
+  clients            List clients.
+  ssh CLIENT [cmd]   SSH to a client.
+  rdp CLIENT [port] [host]
+                     Open this computer's remote desktop program on a client.
+  scp SRC DST        Copy files (CLIENT:path on one side).
+  rsync [-d] SRC DST Sync files over SSH.
+  sshfs CLIENT:path MOUNTPOINT
+                     Mount a client directory.
+  forward DEVICE [HOST:]PORT [--local PORT] [--end-to-end]
+                     Reach a port of a device, or of a host on its network, on this computer
+                     (localhost:PORT), through your sign-in, without a port on the server.
+  connect --stdio DEVICE [HOST:]PORT
+                     The same for one connection on stdin and stdout, e.g. as an SSH ProxyCommand.
+  tunnel CLIENT [port] [host]
+                     Create or reuse a tunnel.
+@  mount CLIENT:path FOLDER
+@                     Map a folder of a client, or a share on its network (CLIENT://nas/share), as a drive.
+@  unmount FOLDER     Unmap it, when all is saved.
+@  mounts             List the mapped drives, and what isn't saved yet.
+  status             Server status.
+  status --switches  The switches of this computer: connect out, accept connections, be managed.
+  service status     The Procy client of this device. Also start, stop, restart, logs, install, update and
+                     uninstall: see procy help service.
+  metadata CLIENT    A client's metadata.
+  credentials CLIENT [--json]
+                     A client's saved credentials, without their secrets.
+  help [COMMAND]     This help, or a command's.
+  version            Show the version of this CLI (also: procy --version).
+  licenses           Show the licenses of what this program contains.
 
 Options:
-  --org ORG                    Organization (id or name); else PROCY_ORG, or your default one.
-  --profile NAME               A profile with an API token; else PROCY_PROFILE.
-  --host HOST                  The Procy server; else PROCY_HOST, or that of the session.
+  --org ORG          Organization (id or name) for this command; needs a session (procy login).
+                     Default: PROCY_ORG, else your default organization.
+  --profile NAME     Use profile NAME from ~/.config/procy/credentials (default: PROCY_PROFILE).
+  --host HOST        The Procy server (default: PROCY_HOST, the profile's or the session's host).
+
+Connections (forward, connect, and ssh, scp, rsync, sshfs and rdp built on them) are encrypted from this computer
+to the device when its Procy client is up to date; --end-to-end or PROCY_END_TO_END=1 refuses any other.
+
+Credentials, first match wins: PROCY_CREDENTIALS (user:token, HTTP basic), PROCY_TOKEN (bearer),
+--profile / PROCY_PROFILE, then the session of 'procy login'.
 `
 
 // The license of WinFsp asks for this.
@@ -242,106 +263,88 @@ func (p *params) parse(first bool, option func(name string) (bool, error)) error
 
 // usage is the help of the program: without drives where they aren't built.
 func usage() string {
-	if drivesBuilt {
-		return usageHead + usageDevices + "\n" + usageDrives + usageRest
+	var b strings.Builder
+	for line := range strings.Lines(usageText) {
+		rest, ofDrives := strings.CutPrefix(line, "@")
+		if !ofDrives || drivesBuilt {
+			b.WriteString(rest)
+		}
 	}
-	return usageHead + usageDevices + "\n" + usageRest
+	if runtime.GOOS != "windows" {
+		return b.String()
+	}
+	return strings.Replace(b.String(), "~/.config/procy/credentials", `%APPDATA%\Procy\credentials`, 1) + winfspNotice
 }
 
 func (a *app) help(command string) error {
-	helps := map[string]string{
-		"": usage(), "login": usageLogin, "connect": usageConnect, "forward": usageForward,
-		"service": usageService, "status": usageStatus,
-		"logout": "Usage: NAME logout\n\nEnds the session of this computer on the server, and deletes it here.\n",
-		"whoami": "Usage: NAME whoami\n\nShows the server, the user and the organization.\n",
-	}
+	helps := map[string]string{"": usage(), "connect": usageConnect, "forward": usageForward, "service": usageService}
 	if drivesBuilt {
 		helps["mount"], helps["unmount"], helps["mounts"] = usageMount, usageUnmount, usageMounts
 	}
 	text, ok := helps[command]
 	if !ok {
-		return fmt.Errorf("unknown command %s (see %s help)", command, a.name)
+		return unknownCommand(command)
 	}
-	if command == "" && runtime.GOOS == "windows" {
-		text += winfspNotice
+	if command != "" { // the NAME in that one is the profile's
+		text = strings.ReplaceAll(text, "NAME", a.name)
 	}
-	_, err := io.WriteString(a.out, strings.ReplaceAll(text, "NAME", a.name))
+	_, err := io.WriteString(a.out, text)
 	return err
+}
+
+func unknownCommand(name string) error {
+	return people.Failf("Unknown command: %s (see procy help)", name)
 }
 
 var errHelp = errors.New("help")
 
 func (a *app) run(ctx context.Context, args []string) error {
-	p := &params{args: args}
-	version := false
-	err := p.parse(true, func(name string) (bool, error) {
-		switch name {
-		case "-h", "--help":
-			return true, errHelp
-		case "--version":
-			version = true
-			return true, nil
-		}
-		return a.global(p, name)
-	})
-	if errors.Is(err, errHelp) {
-		return a.help("")
-	}
-	if err != nil {
+	args, done, err := a.globalOptions(args) // account.go
+	if done || err != nil {
 		return err
 	}
-	if version {
-		a.say("%s", Version)
-		return nil
-	}
-	rest := append(p.words, p.args...)
-	if len(rest) == 0 {
+	if len(args) == 0 {
 		_ = a.help("")
-		return errUsage
+		return exitWith(1)
 	}
-	command, rest := rest[0], rest[1:]
+	command, rest := args[0], args[1:]
 	if hiddenCommand(command) {
 		return a.hidden(ctx, command, rest)
 	}
-	if do, ok := a.peopleCommands()[command]; ok { // people.go
-		return do(ctx, rest)
-	} else if len(rest) == 1 && command == "help" {
-		if do, ok := a.peopleCommands()[rest[0]]; ok {
-			return do(ctx, []string{"--help"})
-		}
-	}
-	if do, ok := a.deviceCommands()[command]; ok { // clients, ssh, scp and rdp: ssh.go
-		return do(ctx, rest)
-	} else if do, ok := a.deviceCommands()[strings.Join(rest, " ")]; ok && command == "help" {
-		return do(ctx, []string{"--help"})
-	}
-	switch command {
-	case "help":
+	if command == "help" {
 		if len(rest) == 0 {
 			return a.help("")
 		}
+		for _, commands := range []map[string]func(context.Context, []string) error{a.peopleCommands(), a.deviceCommands()} {
+			if do, ok := commands[rest[0]]; ok {
+				return do(ctx, []string{"--help"})
+			}
+		}
+		if rest[0] == "" {
+			return unknownCommand("")
+		}
 		return a.help(rest[0])
-	case "version":
-		a.say("%s", Version)
-		return nil
-	case "licenses":
+	}
+	if do, ok := a.peopleCommands()[command]; ok { // people.go
+		return do(ctx, rest)
+	}
+	if do, ok := a.deviceCommands()[command]; ok { // ssh, scp and rdp: ssh.go
+		return do(ctx, rest)
+	}
+	if command == "licenses" {
 		_, err := io.WriteString(a.out, licenses.Text)
 		return err
 	}
-	commands := map[string]func(context.Context, *params) error{
-		"login": a.login, "logout": a.logout, "whoami": a.whoami,
-		"connect": a.connect, "forward": a.forward,
-		"service": a.service, "status": a.status,
-	}
+	commands := map[string]func(context.Context, *params) error{"connect": a.connect, "forward": a.forward, "service": a.service}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
 	}
 	do, ok := commands[command]
 	if !ok {
-		if done, err := a.handoff(ctx, append([]string{command}, rest...)); done {
+		if done, err := a.handoff(ctx, args); done {
 			return err
 		}
-		return fmt.Errorf("unknown command %s (see %s help)", command, a.name)
+		return unknownCommand(command)
 	}
 	err = do(ctx, &params{args: rest})
 	if errors.Is(err, errHelp) {
