@@ -190,9 +190,14 @@ func childError(status int, said string) error {
 		}
 	}
 	if last == "" {
-		return fmt.Errorf("the connection failed (status %d)", status)
+		last = fmt.Sprintf("the connection failed (status %d)", status)
 	}
-	return errors.New(strings.TrimSuffix(last, "."))
+	last = strings.TrimSuffix(last, ".")
+	switch status {
+	case connect.ExitRefused, connect.ExitNotE2E: // keeps the status of connect, as ssh and scp of the Bash commands do
+		return &connect.Error{Exit: status, Code: "child", Message: last}
+	}
+	return errors.New(last)
 }
 
 // way is how SSH reaches a device: through connect --stdio (proxy), else through a local forward on a server too
@@ -223,7 +228,7 @@ func (a *app) reach(ctx context.Context, d *device, scheme string) (*way, error)
 		return &way{proxy: proxyCommand(osName(), args)}, nil
 	case exitServerOld:
 		if connect.EnvEndToEnd() {
-			return nil, errors.New(msgServerTooOld + " " + msgEndToEndTunnel)
+			return nil, &connect.Error{Exit: connect.ExitNotE2E, Code: connect.CodeOldServer, Message: msgServerTooOld + " " + msgEndToEndTunnel}
 		}
 		a.note("%s", strings.TrimSuffix(msgServerTooOld, ".")+"; using a tunnel.")
 		f, err := a.startForward(ctx, scheme, d.id, "22")

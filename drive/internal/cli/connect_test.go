@@ -102,16 +102,70 @@ func TestConnectStdioServerMode(t *testing.T) {
 	_, c, port := tlsServer(t)
 	useSession(t)
 	c.AddDevice("p2", "old-box", "o1", false)
-	out, errs, status := procyIn(strings.NewReader("hello "+marker), "connect", "--stdio", "old-box", strconv.Itoa(port))
+	// A server before half-close: a plain connection can't be half-closed, so the answer comes while the input is still
+	// open.
+	c.Change(func() { c.NoHalfClose = true })
+	what := "hello " + marker
+	answering := fakeserver.TargetServer(t, func(tc *net.TCPConn) {
+		b := make([]byte, len(what))
+		if _, err := io.ReadFull(tc, b); err == nil {
+			_, _ = tc.Write(b)
+		}
+		_ = tc.Close()
+	})
+	in := &openInput{data: []byte(what), end: make(chan struct{})}
+	defer close(in.end)
+	out, errs, status := procyIn(in, "connect", "--stdio", "old-box", strconv.Itoa(answering))
 	require.Equal(t, 0, status, errs)
-	require.Equal(t, "hello "+marker, out)
+	require.Equal(t, what, out)
 	require.Equal(t, "Connected to old-box as user. Encrypted to Procy, and from Procy to old-box.", firstLine(errs))
 	require.Contains(t, string(c.Seen()), marker) // as it is: readable on the server
 
-	// --quiet never drops it.
+	// --quiet never drops it. The end of the input ends the connection both ways, at once.
+	began := time.Now()
 	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "--quiet", "old-box", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, "Encrypted to Procy, and from Procy to old-box.\n", errs)
+	require.Less(t, time.Since(began), 3*time.Second)
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Zero(t, c.EOFs())
+}
+
+// A server that offers half-close: the end of the input reaches the target, which answers after it, as a command
+// that reads its input to the end (sha256sum) does.
+func TestConnectStdioServerModeHalfClose(t *testing.T) {
+	_, c, _ := tlsServer(t)
+	useSession(t)
+	c.AddDevice("p2", "old-box", "o1", false)
+	summing := fakeserver.TargetServer(t, func(tc *net.TCPConn) {
+		b, _ := io.ReadAll(tc)
+		_, _ = fmt.Fprintf(tc, "%d bytes", len(b))
+	})
+	in := strings.Repeat("x", 3<<20)
+	began := time.Now()
+	out, errs, status := procyIn(strings.NewReader(in), "connect", "--stdio", "--quiet", "old-box", strconv.Itoa(summing))
+	require.Equal(t, 0, status, errs)
+	require.Equal(t, "3145728 bytes", out, "the answer that came after the end of the input")
+	require.Equal(t, "Encrypted to Procy, and from Procy to old-box.\n", errs)
+	require.Less(t, time.Since(began), 10*time.Second)
+	require.Equal(t, 1, c.EOFs())
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// openInput gives data, then nothing until end is closed.
+type openInput struct {
+	data []byte
+	end  chan struct{}
+}
+
+func (r *openInput) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	<-r.end
+	return 0, io.EOF
 }
 
 // A server for tests on this computer, with http://, isn't encrypted to Procy either.
@@ -164,6 +218,65 @@ func TestEndToEndOldDevice(t *testing.T) {
 	out, errs, status := procyIn(nil, "connect", "--check", "--end-to-end", "old-box", "22")
 	require.Equal(t, 4, status, errs)
 	require.Contains(t, out, `"encrypted":false`)
+}
+
+// During a rolling update the device's node may be too old for sessions: the preflight says so (reason node_old),
+// and procy says the server is being updated, not that the device's client is old. Exit 4 still.
+func TestEndToEndNodeUpdating(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.AddDevice("p2", "new-box", "o1", false)
+	c.Change(func() { c.PreflightReason = "node_old" })
+	for _, args := range [][]string{
+		{"connect", "--check", "--end-to-end", "new-box", "22"},
+		{"connect", "--stdio", "--end-to-end", "new-box", strconv.Itoa(port)},
+		{"forward", "--end-to-end", "--local", "0", "new-box", strconv.Itoa(port)},
+	} {
+		_, errs, status := procyIn(strings.NewReader("x"), args...)
+		require.Equal(t, 4, status, "%v: %s", args, errs)
+		require.Contains(t, errs, "server is being updated", args)
+		require.Contains(t, errs, "Try again in a few minutes.", args)
+		require.NotContains(t, errs, "has to be updated", args)
+		require.NotContains(t, errs, "Try again in a few minutes. Try again", args)
+	}
+	_, _, tunnels := c.Counts()
+	require.Zero(t, tunnels, "never another way")
+
+	// a server before the reason, or a device that is old: as before
+	for _, reason := range []string{"", "device_old"} {
+		c.Change(func() { c.PreflightReason = reason })
+		_, errs, status := procyIn(nil, "connect", "--check", "--end-to-end", "new-box", "22")
+		require.Equal(t, 4, status, errs)
+		require.Contains(t, errs, "has to be updated")
+	}
+	// the server's own refusal during the update says it once
+	c.Change(func() { c.PreflightReason, c.RefuseSocket = "", "node_updating" })
+	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	require.Equal(t, 2, status, errs)
+	require.Equal(t, 1, strings.Count(errs, "Try again in a few minutes."), errs)
+}
+
+// A device the person can't see is a refusal (exit 2) in a plain sentence, whether the server answers 403 or 404 for
+// it; nothing is tried.
+func TestConnectDeviceNotVisible(t *testing.T) {
+	_, c, port := connectServer(t)
+	useSession(t)
+	c.Change(func() { c.Denied = "hidden-1" })
+	for _, device := range []string{"hidden-1", "nothing-here"} {
+		for _, args := range [][]string{
+			{"connect", "--stdio", device, strconv.Itoa(port)},
+			{"connect", "--check", device, "22"},
+			{"forward", "--local", "0", device, strconv.Itoa(port)},
+		} {
+			_, errs, status := procyIn(strings.NewReader("x"), args...)
+			require.Equal(t, 2, status, "%v: %s", args, errs)
+			require.NotContains(t, errs, "HTTP", args)
+			require.NotContains(t, errs, "Access denied", args)
+			require.Contains(t, errs, device, args)
+		}
+	}
+	preflights, sockets, tunnels := c.Counts()
+	require.Zero(t, preflights+sockets+tunnels)
 }
 
 func TestLyingServerKey(t *testing.T) {

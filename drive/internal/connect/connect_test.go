@@ -90,3 +90,65 @@ func TestSentencesPlain(t *testing.T) {
 	i.Encrypted = false
 	require.Equal(t, "Encrypted to Procy, and from Procy to a[2Kb.", connect.Sentence(i))
 }
+
+// plainSetup is a fake server with an old device, old-box, and a sign-in for it.
+func plainSetup(t *testing.T) (*fakeserver.Connect, *auth.Auth) {
+	t.Helper()
+	for _, name := range []string{"PROCY_CREDENTIALS", "RPORT_CREDENTIALS", "PROCY_TOKEN", "PROCY_PROFILE", "PROCY_ORG", "PROCY_END_TO_END"} {
+		t.Setenv(name, "")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if !fakeserver.SessionBuilt() {
+		t.Cleanup(connect.SetSession(fakeserver.FakeKey, fakeserver.FakeDial))
+	}
+	s := fakeserver.New(t)
+	c := s.Connect(s.API())
+	c.AddDevice("p2", "old-box", "o1", false)
+	return c, &auth.Auth{Host: s.URL, From: auth.FromToken, Secret: "session"}
+}
+
+// A server before half-close (0.31.0-rc.2) ignores procy's eof on a plain stream (mode server). CloseWrite ends it
+// both ways, and what is read then ends as at an end.
+func TestPlainCloseWriteOldServer(t *testing.T) {
+	c, a := plainSetup(t)
+	c.Change(func() { c.NoHalfClose = true })
+	port := fakeserver.EchoServer(t)
+	conn, info, err := connect.Open(t.Context(), a, connect.Options{Device: "old-box", Port: port})
+	require.NoError(t, err)
+	require.False(t, info.Encrypted)
+	_, err = conn.Write([]byte("ping"))
+	require.NoError(t, err)
+	got := make([]byte, 4)
+	_, err = io.ReadFull(conn, got)
+	require.NoError(t, err)
+	require.Equal(t, 1, c.OpenSockets())
+	require.NoError(t, conn.(*connect.Stream).CloseWrite())
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+	_, err = conn.Read(got)
+	require.ErrorIs(t, err, io.EOF)
+	require.Nil(t, conn.(*connect.Stream).Ended())
+	require.NoError(t, conn.Close())
+	require.Zero(t, c.EOFs(), "no eof was sent to a server that didn't offer half-close")
+}
+
+// A server that offers half-close (half_close in the answer) gets procy's eof on a plain stream, and what the device
+// sends afterwards is read to its end: 1 MiB through an echo that ends its writing when its reading ends.
+func TestPlainHalfClose(t *testing.T) {
+	c, a := plainSetup(t)
+	port := fakeserver.EchoServer(t)
+	conn, info, err := connect.Open(t.Context(), a, connect.Options{Device: "old-box", Port: port})
+	require.NoError(t, err)
+	require.False(t, info.Encrypted)
+	msg := bytes.Repeat([]byte("ping "), (1<<20)/5)
+	go func() {
+		_, _ = conn.Write(msg)
+		_ = conn.(*connect.Stream).CloseWrite()
+	}()
+	got, err := io.ReadAll(conn)
+	require.NoError(t, err)
+	require.Equal(t, msg, got, "everything came back after the half-close")
+	require.Nil(t, conn.(*connect.Stream).Ended())
+	require.Equal(t, 1, c.EOFs())
+	require.NoError(t, conn.Close())
+	require.Eventually(t, func() bool { return c.OpenSockets() == 0 }, 5*time.Second, 10*time.Millisecond)
+}

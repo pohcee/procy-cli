@@ -33,6 +33,9 @@ type answer struct {
 	DeviceKey    string `json:"device_key"`
 	Reason       string `json:"reason"`
 	ConnectionID string `json:"connection_id"`
+	// HalfClose (mode server): the server passes procy's eof on to the device and relays until the device's end.
+	// A server before it leaves it out.
+	HalfClose bool `json:"half_close"`
 }
 
 // wsConn carries the bytes of a connection in binary frames, and its end and the server's messages in text frames.

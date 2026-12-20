@@ -60,8 +60,7 @@ func Listen(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
 	}
 	info := d.Info()
 	if (o.EndToEnd || connect.EnvEndToEnd()) && !info.Encrypted {
-		return nil, &connect.Error{Exit: connect.ExitNotE2E, Code: "device_old", Message: "The connection to " +
-			info.ClientName + " can't be encrypted to it: its Procy client has to be updated. Nothing was opened."}
+		return nil, connect.NotEncrypted(info)
 	}
 	f := &Forward{Info: info, o: o, device: d, conns: map[io.Closer]struct{}{}, stop: make(chan struct{}), encrypted: info.Encrypted}
 	f.open = func(ctx context.Context) (io.ReadWriteCloser, connect.Info, error) {

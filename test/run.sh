@@ -432,6 +432,7 @@ for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "pr
     # shellcheck disable=SC2086 # the command and its arguments
     run "${NEW[@]}" STUB_GO_EXIT=2 "${ROOT}/"$c
     assert_eq "${n}: a refused connection exits 2 and runs nothing" "2:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: no tunnel was tried, and none is talked of" "$OUT$ERR" "tunnel"
     assert_not_contains "${n}: a refused connection is never tried through a tunnel" "$CURL_LOG" "/tunnels"
     assert_contains "${n}: the refusal is shown" "$OUT$ERR" "There is no such device, or you don't have access to it."
     # shellcheck disable=SC2086
@@ -441,7 +442,8 @@ for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "pr
     assert_not_contains "${n}: and no tunnel" "$CURL_LOG" "/tunnels"
     # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=4 "${ROOT}/"$c
-    assert_eq "${n}: a connection that wouldn't be encrypted under --end-to-end exits 1" "1:" "$RC:$SSH_LOG"
+    assert_eq "${n}: a connection that wouldn't be encrypted under --end-to-end exits 4" "4:" "$RC:$SSH_LOG"
+    assert_not_contains "${n}: and talks of no tunnel" "$OUT$ERR" "Failed to establish tunnel"
     assert_not_contains "${n}: and opens no tunnel" "$CURL_LOG" "/tunnels"
     # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=1 "${ROOT}/"$c
@@ -449,12 +451,12 @@ for c in "procy-ssh.sh dev1 uptime" "procy-scp.sh dev1:/etc/hosts ${WORK}/x" "pr
     assert_not_contains "${n}: and opens no tunnel" "$CURL_LOG" "/tunnels"
     # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=3 PROCY_END_TO_END=1 "${ROOT}/"$c
-    assert_eq "${n}: PROCY_END_TO_END=1 on an old server exits 1" "1:" "$RC:$SSH_LOG"
+    assert_eq "${n}: PROCY_END_TO_END=1 on an old server exits 4" "4:" "$RC:$SSH_LOG"
     assert_not_contains "${n}: PROCY_END_TO_END=1 never uses a tunnel" "$CURL_LOG" "/tunnels"
     assert_contains "${n}: and says why" "$OUT$ERR" "PROCY_END_TO_END is set, so no tunnel is used."
     # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=3 RPORT_END_TO_END=1 "${ROOT}/"$c
-    assert_eq "${n}: the legacy RPORT_END_TO_END=1 counts too" "1:" "$RC:$SSH_LOG"
+    assert_eq "${n}: the legacy RPORT_END_TO_END=1 counts too" "4:" "$RC:$SSH_LOG"
     assert_not_contains "${n}: and never uses a tunnel" "$CURL_LOG" "/tunnels"
     # shellcheck disable=SC2086
     run "${NEW[@]}" STUB_GO_EXIT=3 STUB_NO_TUNNELS=1 "${ROOT}/"$c
@@ -505,7 +507,7 @@ assert_eq "and tunnel's" "tunnel|o2|" "$(via $'tunnel\no2')"
 assert_contains "and refuses a line more" "$(via $'connect\n\nu\nx\nprocy-c1\npc')" "Unexpected answer"
 assert_contains "or less" "$(via $'connect\n\nu\nprocy-c1')" "Unexpected answer"
 run "${NEW[@]}" PROCY_DRIVE_PROGRAM="${WORK}/none" PROCY_END_TO_END=1 "${ROOT}/procy-ssh.sh" dev1 uptime
-assert_eq "without the program and with PROCY_END_TO_END=1 nothing runs" "1:" "$RC:$SSH_LOG"
+assert_eq "without the program and with PROCY_END_TO_END=1 nothing runs (exit 4)" "4:" "$RC:$SSH_LOG"
 assert_not_contains "and no tunnel is opened" "$CURL_LOG" "/tunnels"
 
 # The ProxyCommand runs the program with the device's id, through the shell, whatever the path of the program is.

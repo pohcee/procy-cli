@@ -187,6 +187,13 @@ type Connect struct {
 	RefuseMessage string
 	// ServerMode answers mode server even for a device that is encrypted (a server that lies, or an old node).
 	ServerMode bool
+	// NoHalfClose answers mode server without half_close, and ignores procy's eof there, as a server before
+	// half-close (0.31.0-rc.2) or a node too old for sessions.
+	NoHalfClose bool
+	// PreflightReason is the preflight's reason for a device that isn't encrypted; "" says none, as a server before it.
+	PreflightReason string
+	// eofs counts procy's eof frames.
+	eofs int
 	// LieKey names this device key in the answer instead of the device's.
 	LieKey string
 	// NamedKey names this device key in the preflight and the answer, as a server that lies about it throughout.
@@ -214,8 +221,11 @@ type Connect struct {
 	PublicPorts string
 	// RefusesServer is a device that refuses connections made by the server ([connections] accept_from_server).
 	RefusesServer bool
-	open          map[*websocket.Conn]struct{}
-	listeners     []net.Listener
+	// Denied is a device id of the organization that the person may not see: GET /clients/{id} answers 403, as
+	// the server does.
+	Denied    string
+	open      map[*websocket.Conn]struct{}
+	listeners []net.Listener
 }
 
 // Connect adds procy connect to the server, with the device pacs-gateway (p1) in o1, updated and online.
@@ -265,6 +275,13 @@ func (c *Connect) AddDevice(id, name, org string, encrypted bool) *ConnectDevice
 		c.api.Devices[org] = append(c.api.Devices[org], map[string]string{"id": id, "name": name})
 	})
 	return d
+}
+
+// OpenSockets returns the websockets that are open now.
+func (c *Connect) OpenSockets() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.open)
 }
 
 // CloseAll ends every websocket.
@@ -331,6 +348,11 @@ func (c *Connect) client(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	c.mu.Lock()
+	if id == c.Denied {
+		c.mu.Unlock()
+		refuseJSON(w, 403, "", "Access denied to client(s) with ID(s): "+id)
+		return
+	}
 	d := c.Devices[id]
 	if d != nil && d.Org == org {
 		state := "connected"
@@ -491,10 +513,14 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 	if d.Encrypted {
 		key = cmpStr(c.NamedKey, d.Key)
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+	data := map[string]any{
 		"version": 1, "client_id": cmpStr(c.PreflightID, d.ID), "client_name": d.Name + c.LieText, "user": "user" + c.LieText, "encrypted": d.Encrypted,
 		"device_key": key, "online": d.Online,
-	}})
+	}
+	if !d.Encrypted && c.PreflightReason != "" {
+		data["reason"] = c.PreflightReason
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
 }
 
 func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
@@ -525,7 +551,8 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refuse, serverMode, lieKey, lieTarget, end := c.RefuseSocket, c.ServerMode, cmpStr(c.LieKey, c.NamedKey), c.LieTarget, c.End
-	lieText, lieID, refuseMessage := c.LieText, c.LieID, c.RefuseMessage
+	halfClose := !c.NoHalfClose
+	lieText, lieID, nodeOld, refuseMessage := c.LieText, c.LieID, c.PreflightReason == "node_old", c.RefuseMessage
 	c.mu.Unlock()
 
 	ws, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"Procy-Connect": {"1"}})
@@ -560,6 +587,9 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	e2e := q.Get("end_to_end") == "1"
 	if refuse == "" && e2e && !d.Encrypted {
 		refuse = "device_old"
+		if nodeOld { // the device's node can't open sessions, as the real server says
+			refuse = "node_updating"
+		}
 	}
 	if refuse != "" {
 		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": cmpStr(refuseMessage, messages[refuse]) + lieText})
@@ -611,6 +641,9 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		}()
 	} else {
 		answer["mode"] = "server"
+		if halfClose {
+			answer["half_close"] = true
+		}
 		switch {
 		case !d.Encrypted:
 			answer["reason"] = "device_old"
@@ -673,9 +706,16 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
+			// The server passes on procy's eof to a device session, and to a plain stream when it offered half_close;
+			// a server before half-close ignores it there.
 			var m struct{ Type string }
 			if json.Unmarshal(b, &m) == nil && m.Type == "eof" {
-				_ = toDevice.Close()
+				c.mu.Lock()
+				c.eofs++
+				c.mu.Unlock()
+				if device || halfClose {
+					_ = toDevice.Close()
+				}
 			}
 		}
 	}()
@@ -698,6 +738,13 @@ func (c *Connect) Seen() []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return bytes.Clone(c.Relayed.Bytes())
+}
+
+// EOFs returns how many eof frames procy sent.
+func (c *Connect) EOFs() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.eofs
 }
 
 // Counts returns the preflights, websockets and tunnel requests so far.

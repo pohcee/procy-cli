@@ -23,7 +23,7 @@ PROCY_TUNNEL="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/procy-tunnel.sh"
 # server too old for it through a tunnel, as before, with SSH_USER, SSH_HOST and SSH_PORT.
 procy_ssh_target() {
   local client="$1" output
-  output=$(procy_ssh_via "$client" "$2") || exit $?
+  output=$(procy_ssh_via "$client" "$2") || exit $? # 2 refused, 4 not encrypted under PROCY_END_TO_END
   procy_read_via "$output"
   [ "${VIA[0]}" == connect ] && return 0
   [ -n "${VIA[1]:-}" ] && export PROCY_ORG="${VIA[1]}"

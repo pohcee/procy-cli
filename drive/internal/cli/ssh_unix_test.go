@@ -115,13 +115,24 @@ func TestSCPThroughConnect(t *testing.T) {
 	fails(t, "one of SOURCE and DESTINATION", "scp", "a", "b")
 }
 
+// failsWith checks the exit status and the message of a command that fails.
+func failsWith(t *testing.T, status int, why string, args ...string) {
+	t.Helper()
+	out, got := procy(args...)
+	if got != status || !strings.Contains(out, why) {
+		t.Fatalf("%q: %d, not %d\n%s", args, got, status, out)
+	}
+}
+
+// A refusal keeps the exit status of connect: 2 refused, 4 not encrypted to the device under end to end.
 func TestSSHRefusedIsNeverTriedAnotherWay(t *testing.T) {
-	for _, code := range []int{1, 2, 4} {
-		d := setupDevices(t, "x"+strconv.Itoa(code))
-		t.Setenv("FAKE_CHECK", strconv.Itoa(code))
-		out, status := procy("ssh", "nas")
-		require.Equal(t, code, status, "the status of connect: 2 refused, 4 not encrypted to the device\n%s", out)
-		require.Contains(t, out, "There is no such device, or you don't have access to it")
+	for _, code := range []string{"1", "2", "4"} {
+		d := setupDevices(t, "x"+code)
+		t.Setenv("FAKE_CHECK", code)
+		status, _ := strconv.Atoi(code)
+		for _, args := range [][]string{{"ssh", "nas"}, {"scp", "nas:/etc/hosts", "here"}} {
+			failsWith(t, status, "There is no such device, or you don't have access to it", args...)
+		}
 		require.Empty(t, d.read(t, "ssh.args"), "ssh doesn't run")
 		require.NotContains(t, d.read(t, "self.log"), "forward", "no other way")
 	}
@@ -179,7 +190,8 @@ func TestSSHOldServer(t *testing.T) {
 	d = setupDevices(t, "y")
 	t.Setenv("FAKE_CHECK", "3")
 	t.Setenv("PROCY_END_TO_END", "1")
-	fails(t, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
+	failsWith(t, 4, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
+	failsWith(t, 4, "PROCY_END_TO_END is set, so no tunnel is used", "scp", "nas:/etc/hosts", "here")
 	require.NotContains(t, d.read(t, "self.log"), "forward")
 	require.Empty(t, d.read(t, "ssh.args"))
 
@@ -188,7 +200,7 @@ func TestSSHOldServer(t *testing.T) {
 	t.Setenv("FAKE_CHECK", "3")
 	t.Setenv("PROCY_END_TO_END", "")
 	t.Setenv("RPORT_END_TO_END", "1")
-	fails(t, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
+	failsWith(t, 4, "PROCY_END_TO_END is set, so no tunnel is used", "ssh", "nas")
 	require.NotContains(t, d.read(t, "self.log"), "forward")
 	require.Empty(t, d.read(t, "ssh.args"))
 }

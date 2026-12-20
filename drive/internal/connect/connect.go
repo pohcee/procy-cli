@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -48,8 +49,10 @@ type Info struct {
 	Encrypted bool   `json:"encrypted"`
 	DeviceKey string `json:"device_key"`
 	Online    bool   `json:"online"`
+	// Reason says why it isn't encrypted to the device: device_old, device_key_missing, node_old (of a connection
+	// also no_person_key). A server before it says none in the preflight.
+	Reason string `json:"reason,omitempty"`
 	// Of a connection only.
-	Reason       string `json:"-"` // why it isn't encrypted to the device
 	ConnectionID string `json:"-"`
 	Plain        bool   `json:"-"` // the server is reached without TLS (http://)
 }
@@ -118,9 +121,25 @@ func Check(ctx context.Context, a *auth.Auth, o Options) (Info, error) {
 		return info, err
 	}
 	if o.endToEnd() && !info.Encrypted {
-		return info, refusal("device_old", "", true)
+		return info, NotEncrypted(info)
 	}
 	return info, nil
+}
+
+// NotEncrypted is the refusal, with end to end, of a connection that the preflight says wouldn't be encrypted to the
+// device: nothing was opened. During a rolling update the node holding the device may be too old (reason node_old):
+// then the server is being updated, and the device's client isn't to blame.
+func NotEncrypted(i Info) *Error {
+	name := plain.Text(i.ClientName)
+	switch i.Reason {
+	case "node_old":
+		return &Error{Exit: ExitNotE2E, Code: "node_updating", Message: said["node_updating"]}
+	case "device_key_missing":
+		return &Error{Exit: ExitNotE2E, Code: "device_old", Message: "The connection to " + name +
+			" can't be encrypted to it: its Procy client has no device key. Nothing was opened."}
+	}
+	return &Error{Exit: ExitNotE2E, Code: "device_old", Message: "The connection to " + name +
+		" can't be encrypted to it: its Procy client has to be updated. Nothing was opened."}
 }
 
 // Prepare checks the device once, and loads the person's key, for Open.
@@ -350,6 +369,10 @@ type Stream struct {
 	Info Info
 	ws   *wsConn
 	conn session.Conn // the session in mode device, else ws
+	// plain: mode server on a server that didn't offer half_close, which ignores procy's eof there; CloseWrite then
+	// ends the connection both ways, as a port tunnel does. With half_close the eof is sent as in mode device.
+	plain bool
+	ended atomic.Bool // CloseWrite ended a plain stream: reads end as at an end
 }
 
 // Open opens one connection to the device: one websocket, with TLS to the device inside it when the server offers
@@ -431,7 +454,7 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 				"encrypted to " + info.ClientName + ", and you asked for end to end. Nothing was sent."}
 		}
 		c.start()
-		s := &Stream{Info: info, ws: c, conn: c}
+		s := &Stream{Info: info, ws: c, conn: c, plain: !ans.HalfClose}
 		d.tell(info)
 		return s, nil
 	case "device":
@@ -490,6 +513,9 @@ func (d *Device) tell(i Info) {
 
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.conn.Read(p)
+	if err != nil && s.ended.Load() && s.ws.endErr() == nil {
+		return n, io.EOF
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		if e := s.ws.endErr(); e != nil {
 			return n, e
@@ -508,8 +534,17 @@ func (s *Stream) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// CloseWrite tells the other end that no more bytes come from here.
-func (s *Stream) CloseWrite() error { return s.conn.CloseWrite() }
+// CloseWrite tells the other end that no more bytes come from here: inside TLS in mode device, with an eof in mode
+// server where the server offered half_close (it passes it on to the device; reads go on until the device's end).
+// A server that didn't ignores the eof, and the device would never learn of it: the stream is closed instead, both
+// ways, and its reads end as at an end.
+func (s *Stream) CloseWrite() error {
+	if s.plain {
+		s.ended.Store(true)
+		return s.Close()
+	}
+	return s.conn.CloseWrite()
+}
 
 // Close ends the connection.
 func (s *Stream) Close() error {
