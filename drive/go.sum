@@ -6,6 +6,8 @@ github.com/pelletier/go-toml/v2 v2.4.3 h1:GTRvJQutkOSftxIFD5xw9aepkYNuPWmVJpffdD
 github.com/pelletier/go-toml/v2 v2.4.3/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=
 github.com/pohcee/procy-server/share/session v0.1.0 h1:sU44aBWhD5O+OO9unt/j30XWg+JaQ7zyKJarjFzq9yA=
 github.com/pohcee/procy-server/share/session v0.1.0/go.mod h1:9DkRTCZuAijYUjm+XGjlr5Xm7wRbTOBrVF2TyO+BKMg=
+github.com/pohcee/procy-server/share/switches v0.1.0 h1:QuF3Iw3KewwjXCRTTVdZVh6qkvkSkPFZ7/jJtbJg4Ko=
+github.com/pohcee/procy-server/share/switches v0.1.0/go.mod h1:+WqyU030EJOtZlzBungsDArLSrs09vdv0AQB+CcSFHM=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/tv42/httpunix v0.0.0-20191220191345-2ba4b9c3382c h1:u6SKchux2yDvFQnDHS3lPnIRmfVJ5Sxy3ao2SIdysLQ=
