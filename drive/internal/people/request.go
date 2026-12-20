@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -85,13 +84,7 @@ const (
 	maxBody    = 64 << 20
 )
 
-func envTries() int {
-	n, err := strconv.Atoi(os.Getenv("PROCY_CURL_TRIES"))
-	if err != nil {
-		return maxTries
-	}
-	return min(max(n, 1), maxTries)
-}
+func envTries() int { return int(Uint(os.Getenv("PROCY_CURL_TRIES"), maxTries, 1, maxTries)) }
 
 // Notice tells the person something while a command goes on.
 func Notice(w io.Writer, format string, args ...any) {
@@ -263,57 +256,37 @@ func curlCode(err error, timedOut, reading bool) int {
 	return 56
 }
 
-// field returns the first of the names that has a value other than null and false, as jq's // does.
-func field(v any, names ...string) any {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return nil
-	}
-	for _, name := range names {
-		if x := m[name]; x != nil && x != false {
-			return x
-		}
-	}
-	return nil
-}
-
 func firstError(v any) any {
-	if list, ok := field(v, "errors").([]any); ok && len(list) > 0 {
+	if list, ok := Field(v, "errors").([]any); ok && len(list) > 0 {
 		return list[0]
 	}
 	return nil
 }
 
-func text(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
 // ErrorText is the message of an API error: {"errors":[{"code","title","detail"}]} or the older {"error":{"text"}};
 // else all of the answer.
 func (a *Answer) ErrorText() string {
-	var v any
-	if json.Unmarshal(a.Body, &v) != nil {
-		return plain.Text(string(a.Body))
+	v, err := ParseJSON(a.Body)
+	if err != nil {
+		return Printable(string(a.Body))
 	}
-	for _, x := range []any{field(firstError(v), "title", "detail", "code"), field(field(v, "error"), "text"), field(v, "error")} {
+	for _, x := range []any{Field(firstError(v), "title", "detail", "code"), Field(Field(v, "error"), "text"), Field(v, "error")} {
 		if x != nil {
-			return plain.Text(text(x))
+			return Printable(Raw(x))
 		}
 	}
-	return plain.Text(string(a.Body))
+	return Printable(Raw(v))
 }
 
 // ErrorCode is the error code of the answer, such as authorization_pending, or "".
 func (a *Answer) ErrorCode() string {
-	var v any
-	_ = json.Unmarshal(a.Body, &v)
-	for _, x := range []any{field(firstError(v), "code"), field(field(v, "error"), "code"), field(v, "error")} {
+	v, err := ParseJSON(a.Body)
+	if err != nil {
+		return ""
+	}
+	for _, x := range []any{Field(firstError(v), "code"), Field(Field(v, "error"), "code"), Field(v, "error")} {
 		if x != nil {
-			return text(x)
+			return Raw(x)
 		}
 	}
 	return ""
@@ -329,6 +302,19 @@ func (a *Answer) RouteMissing() bool {
 		Errors []json.RawMessage `json:"errors"`
 	}
 	return a.Status == 404 && (json.Unmarshal(a.Body, &v) != nil || v.Errors == nil)
+}
+
+// Object is the answer, which has to be a JSON object.
+func (a *Answer) Object() (*Object, error) {
+	v, err := ParseJSON(a.Body)
+	if err != nil {
+		return nil, err
+	}
+	o, ok := v.(*Object)
+	if !ok {
+		return nil, errors.New("not a JSON object")
+	}
+	return o, nil
 }
 
 // Data decodes the "data" of the answer.
@@ -353,10 +339,11 @@ func Banned(status int) error {
 // CantReach is the error for a request without an answer. What a person can do about a proxy or a certificate is said
 // too.
 func CantReach(host string, err error) error {
-	return cantReach(fmt.Sprintf("Cannot reach %s (%v).", host, err), err)
+	return NoAnswer(fmt.Sprintf("Cannot reach %s (%v).", host, err), err)
 }
 
-func cantReach(message string, err error) error {
+// NoAnswer is CantReach with another message.
+func NoAnswer(message string, err error) error {
 	if errors.Is(err, context.Canceled) {
 		return err
 	}
