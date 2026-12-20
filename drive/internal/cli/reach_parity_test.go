@@ -39,12 +39,12 @@ done
 exec "$STUBS/curl" "$@"
 `
 
-const paritySession = `{"version":1,"host":"srv.example","username":"alice@example.com","token":"sess-tok","organization":"o1",
+const reachSession = `{"version":1,"host":"srv.example","username":"alice@example.com","token":"sess-tok","organization":"o1",
 "expires":4070908800,"default_organization":"o1","org_tokens":{},
 "organizations":[{"id":"o1","name":"Acme"},{"id":"o2","name":"Beta"},{"id":"o3","name":"Gamma"}]}`
 
-// parity is one call.
-type parity struct {
+// reachCall is one call.
+type reachCall struct {
 	args    []string
 	env     []string
 	session bool
@@ -54,12 +54,12 @@ type parity struct {
 	odd     bool   // an id that no server has
 }
 
-type parityResult struct {
+type reachResult struct {
 	Out, Err, Argv, Curl, Go, Session string
 	Status                            int
 }
 
-func (p parity) run(t *testing.T, command, program string) parityResult {
+func (p reachCall) run(t *testing.T, command, program string) reachResult {
 	root, err := filepath.Abs("../../..")
 	require.NoError(t, err)
 	dir := t.TempDir()
@@ -83,7 +83,7 @@ func (p parity) run(t *testing.T, command, program string) parityResult {
 	write(filepath.Join(bin, "curl"), fakeCurl, 0o755)
 	write(filepath.Join(config, "credentials"), "[ci]\nhost=ci.example\ncredentials=ciuser:secret\n", 0o600)
 	if p.session {
-		write(filepath.Join(config, "session.json"), paritySession, 0o600)
+		write(filepath.Join(config, "session.json"), reachSession, 0o600)
 	}
 	if program == "" {
 		scripts, err := filepath.Glob(filepath.Join(root, "test", "bash", "procy*.sh"))
@@ -145,7 +145,7 @@ func (p parity) run(t *testing.T, command, program string) parityResult {
 	}
 	// the stub of forward says this after its port, at the same time as the remote desktop program starts
 	said := strings.ReplaceAll(errs.String(), "Connected to dev1 as alice. Encrypted from this computer to dev1.\n", "")
-	r := parityResult{Out: strings.ReplaceAll(out.String(), dir, "DIR"), Err: strings.ReplaceAll(said, dir, "DIR"),
+	r := reachResult{Out: strings.ReplaceAll(out.String(), dir, "DIR"), Err: strings.ReplaceAll(said, dir, "DIR"),
 		Argv: read(filepath.Join(logs, "argv")), Curl: read(filepath.Join(logs, "curl.log")), Go: read(filepath.Join(logs, "go.log")),
 		Status: cmd.ProcessState.ExitCode()}
 	if p.session {
@@ -157,7 +157,7 @@ func (p parity) run(t *testing.T, command, program string) parityResult {
 }
 
 // same runs all calls with both, and returns what Bash did.
-func same(t *testing.T, command string, calls map[string]parity) {
+func same(t *testing.T, command string, calls map[string]reachCall) {
 	if runtime.GOOS != "linux" {
 		t.Skip("the Bash commands are compared on Linux")
 	}
@@ -190,7 +190,7 @@ const (
 )
 
 func TestParityTunnel(t *testing.T) {
-	calls := map[string]parity{
+	calls := map[string]reachCall{
 		"none": {}, "help": {args: []string{"--help"}}, "h": {args: []string{"-h", "x"}}, "many": {args: []string{"a", "1", "b", "c"}},
 		"empty name": {args: []string{""}}, "dashes": {args: []string{"--", "dev1"}}, "dash name": {args: []string{"-x"}},
 		"empty port": {args: []string{"dev1", ""}}, "empty port and host": {args: []string{"dev1", "", ""}},
@@ -240,24 +240,24 @@ func TestParityTunnel(t *testing.T) {
 	}
 	for _, ports := range []string{"off", "list_required", "too_wide", "unknown", "device_refuses"} {
 		for _, args := range [][]string{{"dev1"}, {"dev1", "3389"}, {"dev1", "3389", "a b"}, {"dev1", "22", "2001:db8::5"}, {"dev1", "80", "x;y,~z"}} {
-			calls["ports "+ports+" "+strings.Join(args, " ")] = parity{args: args, env: []string{noTunnels, "STUB_TUNNEL_REFUSE=" + ports}}
+			calls["ports "+ports+" "+strings.Join(args, " ")] = reachCall{args: args, env: []string{noTunnels, "STUB_TUNNEL_REFUSE=" + ports}}
 		}
 	}
 	for i, name := range []string{"it's", "a b", "~x", "#1", "a,b", "a%b", "é", "a\tb", "a=b", "{a}", "a!b", "^", "a\\b", "x~", "a:~b", "*?", "\x1b[1m"} {
-		calls["quote "+strconv.Itoa(i)] = parity{args: []string{name, "80"}, env: []string{noTunnels, "STUB_TUNNEL_REFUSE=off", lookup + `{"data":[{"id":"c1"}]}`}}
+		calls["quote "+strconv.Itoa(i)] = reachCall{args: []string{name, "80"}, env: []string{noTunnels, "STUB_TUNNEL_REFUSE=off", lookup + `{"data":[{"id":"c1"}]}`}}
 	}
 	same(t, "procy-tunnel.sh", calls)
 }
 
 func TestParityTunnelElsewhere(t *testing.T) {
-	calls := map[string]parity{}
+	calls := map[string]reachCall{}
 	for _, name := range []string{"dev1", "far2", "dup", "none"} {
-		calls[name] = parity{args: []string{name}, session: true}
-		calls[name+" yes"] = parity{args: []string{name}, session: true, typed: "y"}
-		calls[name+" org"] = parity{args: []string{name}, session: true, env: []string{"PROCY_ORG=beta"}}
+		calls[name] = reachCall{args: []string{name}, session: true}
+		calls[name+" yes"] = reachCall{args: []string{name}, session: true, typed: "y"}
+		calls[name+" org"] = reachCall{args: []string{name}, session: true, env: []string{"PROCY_ORG=beta"}}
 	}
 	for _, answer := range []string{"n", "", "Yes", "yes!", " y"} {
-		calls["answer "+answer] = parity{args: []string{"far2"}, session: true, typed: answer + " "[:0]}
+		calls["answer "+answer] = reachCall{args: []string{"far2"}, session: true, typed: answer + " "[:0]}
 	}
 	delete(calls, "answer ")
 	for i, flaky := range []string{
@@ -266,17 +266,17 @@ func TestParityTunnelElsewhere(t *testing.T) {
 	} {
 		glob, seq, _ := strings.Cut(flaky, "|")
 		for _, typed := range []string{"", "y"} {
-			calls["flaky "+strconv.Itoa(i)+typed] = parity{args: []string{"far2"}, session: true, typed: typed, env: []string{"STUB_FLAKY=" + glob, "STUB_FLAKY_SEQ=" + seq}}
+			calls["flaky "+strconv.Itoa(i)+typed] = reachCall{args: []string{"far2"}, session: true, typed: typed, env: []string{"STUB_FLAKY=" + glob, "STUB_FLAKY_SEQ=" + seq}}
 		}
 	}
-	calls["denied"] = parity{args: []string{"far2"}, session: true, env: []string{"STUB_MINT_DENY=o2"}}
-	calls["no orgs"] = parity{args: []string{"far2"}, session: true, env: []string{"STUB_NO_ORGS=1"}}
+	calls["denied"] = reachCall{args: []string{"far2"}, session: true, env: []string{"STUB_MINT_DENY=o2"}}
+	calls["no orgs"] = reachCall{args: []string{"far2"}, session: true, env: []string{"STUB_NO_ORGS=1"}}
 	same(t, "procy-tunnel.sh", calls)
 }
 
 // reachCalls are the calls that ssh, scp, rsync and sshfs have in common; args are for the device dev1.
-func reachCalls(args ...string) map[string]parity {
-	calls := map[string]parity{
+func reachCalls(args ...string) map[string]reachCall {
+	calls := map[string]reachCall{
 		"connect":           {env: []string{viaConnect, ubuntu}},
 		"connect vault":     {env: []string{viaConnect}},
 		"old":               {env: []string{noTunnels, ubuntu}},
@@ -314,7 +314,7 @@ func reachCalls(args ...string) map[string]parity {
 	// ids that a shell, ssh, rsync or sshfs could take for something else
 	for i, id := range []string{`it's`, `-oX=y`, `a b;$(touch x)`, `100%h`, `a,b\\c`, `q\"q`, `a|b`} {
 		e := []string{viaConnect, lookup + `{"data":[{"id":"` + id + `"}]}`, `FAKE_2=*/ssh-username|200|{"data":{"username":"u"}}`}
-		calls["id "+strconv.Itoa(i)] = parity{env: e, odd: true}
+		calls["id "+strconv.Itoa(i)] = reachCall{env: e, odd: true}
 	}
 	for name, p := range calls {
 		p.args = args
@@ -325,22 +325,22 @@ func reachCalls(args ...string) map[string]parity {
 		for i := range args {
 			far[i] = strings.ReplaceAll(args[i], "dev1", "far2")
 		}
-		calls["far "+typed] = parity{args: far, env: []string{viaConnect, ubuntu}, session: true, typed: typed}
-		calls["far old "+typed] = parity{args: far, session: true, typed: typed}
+		calls["far "+typed] = reachCall{args: far, env: []string{viaConnect, ubuntu}, session: true, typed: typed}
+		calls["far old "+typed] = reachCall{args: far, session: true, typed: typed}
 	}
 	return calls
 }
 
 // with adds calls that differ in their arguments only.
-func with(calls map[string]parity, all ...[]string) map[string]parity {
+func withArgs(calls map[string]reachCall, all ...[]string) map[string]reachCall {
 	for _, args := range all {
-		calls["args "+strings.Join(args, " ")] = parity{args: args, env: []string{viaConnect, ubuntu}}
+		calls["args "+strings.Join(args, " ")] = reachCall{args: args, env: []string{viaConnect, ubuntu}}
 	}
 	return calls
 }
 
 func TestParitySSH(t *testing.T) {
-	calls := with(reachCalls("dev1", "uptime", "a b", "-x"),
+	calls := withArgs(reachCalls("dev1", "uptime", "a b", "-x"),
 		nil, []string{"-h"}, []string{"-v", "--help"}, []string{"--"}, []string{"-v"}, []string{"dev1"}, []string{"--", "dev1", "--", "ls"},
 		[]string{"-v", "dev1"}, []string{"--verbose", "--", "dev1", "-v"}, []string{"dev1", "-v", "--help"}, []string{"-x", "dev1"},
 		[]string{"--", "-x"}, []string{"-v", "--", "-x"}, []string{""}, []string{"dev1", ""})
@@ -351,20 +351,20 @@ func TestParitySSH(t *testing.T) {
 }
 
 func TestParitySCP(t *testing.T) {
-	same(t, "procy-scp.sh", with(reachCalls("dev1:/a b/$(c)", "DIR/x"),
+	same(t, "procy-scp.sh", withArgs(reachCalls("dev1:/a b/$(c)", "DIR/x"),
 		nil, []string{"-h"}, []string{"--help", "x"}, []string{"--"}, []string{"a"}, []string{"a", "b"}, []string{"a:b", "c:d"}, []string{"a", "b", "c"},
 		[]string{"--", "x", "dev1:"}, []string{"-x", "dev1:/y"}, []string{"dev1:a:b", "y"}, []string{":x", "y"}, []string{"--", "-x:/y", "z"}))
 }
 
 func TestParityRsync(t *testing.T) {
-	same(t, "procy-rsync.sh", with(reachCalls("DIR/x", "dev1:/a b/"),
+	same(t, "procy-rsync.sh", withArgs(reachCalls("DIR/x", "dev1:/a b/"),
 		nil, []string{"-h"}, []string{"--help"}, []string{"-d"}, []string{"-dh"}, []string{"-dx", "a", "dev1:b"}, []string{"--delete", "a", "dev1:b"},
 		[]string{"-dd", "a", "dev1:b"}, []string{"-d", "-d", "--", "a", "dev1:b"}, []string{"--", "-d", "dev1:b"}, []string{"-", "dev1:b"},
 		[]string{"a", "b"}, []string{"a:b", "c:d"}, []string{"-d", "--help"}, []string{"a", "dev1:b", "-d"}, []string{"-é"}))
 }
 
 func TestParitySSHFS(t *testing.T) {
-	same(t, "procy-sshfs.sh", with(reachCalls("dev1:/a, b", "DIR/mnt"),
+	same(t, "procy-sshfs.sh", withArgs(reachCalls("dev1:/a, b", "DIR/mnt"),
 		nil, []string{"-h"}, []string{"--help"}, []string{"--"}, []string{"dev1", "DIR/mnt"}, []string{"dev1:/x", "DIR/none"},
 		[]string{"dev1:/x", "DIR/bin/curl"}, []string{"--", "-x:/y", "DIR/mnt"}, []string{"-x:/y", "DIR/mnt"}, []string{"dev1:a:b", "DIR/mnt"}))
 }
@@ -372,11 +372,11 @@ func TestParitySSHFS(t *testing.T) {
 func TestParityRDP(t *testing.T) {
 	const creds = `STUB_CREDENTIALS=[{"id":1,"type":"ssh","username":"x","default":true},{"id":2,"type":"rdp","username":"","default":true},` +
 		`{"id":3,"type":"rdp","username":"jo","domain":"CORP","default":true}]`
-	calls := map[string]parity{"none installed": {args: []string{"dev1"}}}
+	calls := map[string]reachCall{"none installed": {args: []string{"dev1"}}}
 	for _, only := range []string{"mstsc.exe", "xfreerdp3", "xfreerdp", "remmina", "krdc", "rdesktop"} {
 		for name, env := range map[string][]string{"connect": {viaConnect}, "old": {noTunnels}, "exit": {viaConnect, "FAKE_EXIT=9"}, "old exit": {"FAKE_EXIT=9", noTunnels}} {
-			calls[only+" "+name] = parity{args: []string{"dev1"}, env: env, only: only}
-			calls[only+" saved "+name] = parity{args: []string{"dev1"}, env: append([]string{creds}, env...), only: only}
+			calls[only+" "+name] = reachCall{args: []string{"dev1"}, env: env, only: only}
+			calls[only+" saved "+name] = reachCall{args: []string{"dev1"}, env: append([]string{creds}, env...), only: only}
 		}
 	}
 	for name, env := range map[string][]string{
@@ -387,20 +387,20 @@ func TestParityRDP(t *testing.T) {
 		"odd saved": {viaConnect, `STUB_CREDENTIALS=[{"type":"rdp","username":"a\nb","default":true}]`}, "credentials down": {viaConnect, "STUB_ROUTE_ERR=down"},
 		"credentials forbidden": {viaConnect, "STUB_ROUTE_ERR=forbidden"}, "profile": {"PROCY_PROFILE=ci", "PROCY_CREDENTIALS=", noTunnels},
 	} {
-		calls[name] = parity{args: []string{"dev1"}, env: env, only: "xfreerdp"}
+		calls[name] = reachCall{args: []string{"dev1"}, env: env, only: "xfreerdp"}
 	}
 	for _, args := range [][]string{
 		nil, {"-h"}, {"-u"}, {"-u", ""}, {"--user", "x"}, {"--user=", "dev1"}, {"--user=a b", "dev1"}, {"-u", "-x", "dev1"}, {"-u", "a\nb", "dev1"},
 		{"-x", "dev1"}, {"-"}, {"--", "-x"}, {"--", "dev1"}, {"dev1", ""}, {"dev1", "3390"}, {"dev1", "", "2001:db8::5"}, {"dev1", "3389", "a b"},
 		{"dev1", "1", "2", "3"}, {"-u", `CORP\é&x`, "dev1"}, {"dev1", "abc"}, {"-h", "x"}, {"dev1", "-h"},
 	} {
-		calls["args "+strings.Join(args, " ")] = parity{args: args, env: []string{viaConnect, creds}, only: "remmina"}
-		calls["old args "+strings.Join(args, " ")] = parity{args: args, env: []string{noTunnels, creds}, only: "remmina"}
+		calls["args "+strings.Join(args, " ")] = reachCall{args: args, env: []string{viaConnect, creds}, only: "remmina"}
+		calls["old args "+strings.Join(args, " ")] = reachCall{args: args, env: []string{noTunnels, creds}, only: "remmina"}
 	}
 	for _, typed := range []string{"y", "n"} {
-		calls["far "+typed] = parity{args: []string{"far2"}, session: true, typed: typed, env: []string{viaConnect}, only: "xfreerdp"}
-		calls["far old "+typed] = parity{args: []string{"far2"}, session: true, typed: typed, only: "xfreerdp"}
+		calls["far "+typed] = reachCall{args: []string{"far2"}, session: true, typed: typed, env: []string{viaConnect}, only: "xfreerdp"}
+		calls["far old "+typed] = reachCall{args: []string{"far2"}, session: true, typed: typed, only: "xfreerdp"}
 	}
-	calls["session"] = parity{args: []string{"dev1"}, session: true, env: []string{viaConnect}, only: "xfreerdp"}
+	calls["session"] = reachCall{args: []string{"dev1"}, session: true, env: []string{viaConnect}, only: "xfreerdp"}
 	same(t, "procy-rdp.sh", calls)
 }

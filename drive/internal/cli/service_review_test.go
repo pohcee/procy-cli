@@ -304,30 +304,6 @@ func TestNoSudoHere(t *testing.T) {
 	require.Contains(t, out, "There is no sudo here. Run this as root: /opt/procy/procy service restart")
 }
 
-// As root, procy runs nothing of a person, whose HOME sudo may have kept.
-func TestHandoffAsRoot(t *testing.T) {
-	onDevice(t, "linux")
-	deviceSystem = devicesvc.Host
-	data := t.TempDir()
-	t.Setenv("XDG_DATA_HOME", data)
-	t.Setenv("PROCY_HANDOFF", "")
-	script := filepath.Join(data, "procy", "cli", "procy.sh")
-	require.NoError(t, os.MkdirAll(filepath.Dir(script), 0o755)) //nolint:gosec // a folder
-	require.NoError(t, os.WriteFile(script, []byte("echo ran\n"), 0o600))
-	runsAsRoot = func() bool { return true }
-	out, code := procy("servic", "restart")
-	require.Equal(t, 1, code)
-	require.NotContains(t, out, "ran\n")
-	if devicesvc.Host.GOOS == "windows" {
-		return // there is no Bash procy
-	}
-	require.Contains(t, out, "Run it without sudo.")
-	runsAsRoot = func() bool { return false }
-	out, code = procy("servic", "restart")
-	require.Equal(t, 0, code, out)
-	require.Equal(t, "ran\n", out)
-}
-
 func TestStatusLikeJQ(t *testing.T) {
 	raw := `{"a":"R\u0026D \u003cb\u003e \u2028 é \ud83d\ude00","esc":"\u0001\u007f\"\\\/\b\f\n\r\t","\u0026k":[],"o":{},"n":[1,2.5,null,true],"deep":{"x":[{"y":"a: b, c"}]}}`
 	got, err := likeJQ([]byte(raw))

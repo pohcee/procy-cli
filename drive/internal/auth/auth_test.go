@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -112,7 +111,7 @@ func TestOtherOrganization(t *testing.T) {
 }
 
 func TestEndOfSession(t *testing.T) {
-	s, api, dir := setup(t)
+	s, _, dir := setup(t)
 	signIn(t, s.URL)
 	// What another version wrote stays.
 	path := filepath.Join(dir, "session.json")
@@ -134,13 +133,7 @@ func TestEndOfSession(t *testing.T) {
 	require.NoError(t, err)
 	old, err := auth.DropSession()
 	require.NoError(t, err)
-	done, all := old.Revoke(t.Context())
-	require.Equal(t, 2, done)
-	require.Equal(t, 2, all)
-	api.Change(func() {
-		slices.Sort(api.Revoked)
-		require.Equal(t, []string{"minted-1", "session"}, api.Revoked)
-	})
+	require.Equal(t, []string{"session", "minted-1"}, old.AllTokens(), "what a logout revokes (TestLogoutRevokesAll)")
 	old, err = auth.DropSession()
 	require.NoError(t, err)
 	require.Nil(t, old)

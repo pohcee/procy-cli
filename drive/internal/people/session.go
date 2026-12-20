@@ -119,18 +119,22 @@ func CachedToken(s *auth.Session, org string) string {
 	return ""
 }
 
+// ChangeSession changes the stored session.
+func ChangeSession(do func(*auth.Session)) error {
+	if err := auth.Change(do); err != nil {
+		return sessionError(err)
+	}
+	return nil
+}
+
 // CacheToken stores a token for an organization.
 func CacheToken(org, token string, expires int64) error {
-	err := auth.Change(func(s *auth.Session) {
+	return ChangeSession(func(s *auth.Session) {
 		if s.Tokens == nil {
 			s.Tokens = map[string]auth.Token{}
 		}
 		s.Tokens[org] = auth.Token{Token: token, Expires: expires}
 	})
-	if err != nil {
-		return sessionError(err)
-	}
-	return nil
 }
 
 // Mint makes a token for an organization. Lifetime is in seconds; with 0 it is the server's default, a short one. If
@@ -187,17 +191,17 @@ func FetchOrgs(ctx context.Context, s *auth.Session, r Request) ([]auth.Org, err
 		if a.Data(&orgs) != nil {
 			return nil, Failf("Unexpected answer from %s for /me/organizations.", s.Host)
 		}
+		if orgs == nil { // "data": null
+			orgs = []auth.Org{}
+		}
 	}
 	s.Orgs = orgs
-	if err := auth.Change(func(s *auth.Session) { s.Orgs = orgs }); err != nil {
-		return nil, sessionError(err)
-	}
-	return orgs, nil
+	return orgs, ChangeSession(func(s *auth.Session) { s.Orgs = orgs })
 }
 
 // ResolveOrg is the id of an organization by its id or name: in the stored list, then in a fresh one.
 func (l *Login) ResolveOrg(ctx context.Context, s *auth.Session, value string) (string, error) {
-	if len(s.Orgs) > 0 {
+	if s.Orgs != nil {
 		if id := matchOrg(s.Orgs, value); id != "" {
 			return id, nil
 		}
@@ -216,11 +220,21 @@ func (l *Login) ResolveOrg(ctx context.Context, s *auth.Session, value string) (
 	return "", Failf("You are not a member of an organization '%s' ('procy orgs' lists yours).", value)
 }
 
+// lower is jq's ascii_downcase.
+func lower(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		return r
+	}, s)
+}
+
 func matchOrg(orgs []auth.Org, value string) string {
 	for _, same := range []func(auth.Org) bool{
 		func(o auth.Org) bool { return o.ID == value },
 		func(o auth.Org) bool { return o.Name == value },
-		func(o auth.Org) bool { return strings.EqualFold(o.Name, value) },
+		func(o auth.Org) bool { return lower(o.Name) == lower(value) },
 	} {
 		id, n := "", 0
 		for _, o := range orgs {

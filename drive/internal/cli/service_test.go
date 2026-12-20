@@ -42,17 +42,17 @@ func onDevice(t *testing.T, goos string) *fakedevice.Device {
 		}()
 		return nil
 	}}
-	oldTiming, oldEvery, oldSignals, oldRoot := devicesvc.Timing, workerEvery, ignoreSignals, runsAsRoot
+	oldTiming, oldEvery, oldSignals := devicesvc.Timing, workerEvery, ignoreSignals
 	devicesvc.Timing.Every, devicesvc.Timing.Stable, devicesvc.Timing.AfterError = time.Millisecond, 5*time.Millisecond, 50*time.Millisecond
 	devicesvc.Timing.Start, devicesvc.Timing.Restart, devicesvc.Timing.StartsAgain = 100*time.Millisecond, 200*time.Millisecond, 10*time.Millisecond
-	workerEvery, ignoreSignals, runsAsRoot = time.Millisecond, func() {}, func() bool { return false }
+	workerEvery, ignoreSignals = time.Millisecond, func() {}
 	isTerminal = func() bool { return false }
 	executable = func() (string, error) { return "/opt/procy/procy", nil }
 	t.Setenv("PROCY_NO_SUDO", "")
 	t.Cleanup(func() {
 		workers.Wait()
 		deviceSystem, isTerminal, executable = old, oldTerm, oldExe
-		devicesvc.Timing, workerEvery, ignoreSignals, runsAsRoot = oldTiming, oldEvery, oldSignals, oldRoot
+		devicesvc.Timing, workerEvery, ignoreSignals = oldTiming, oldEvery, oldSignals
 	})
 	return d
 }

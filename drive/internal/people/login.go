@@ -167,6 +167,24 @@ func (l *Login) Check(endpoint string, a *Answer) error {
 	return Failf("API request failed for %s: HTTP %d - %s", endpoint, a.Status, a.ErrorText())
 }
 
+// Unexpected is the error for an answer that can't be read.
+func (l *Login) Unexpected(endpoint string) error {
+	return Failf("Unexpected answer from %s for %s.", l.Host, endpoint)
+}
+
+// GetObject is Get for an answer that is a JSON object.
+func (l *Login) GetObject(ctx context.Context, endpoint string) (*Object, error) {
+	a, err := l.Get(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	o, err := a.Object()
+	if err != nil {
+		return nil, l.Unexpected(endpoint)
+	}
+	return o, nil
+}
+
 // Fatal is the error for a status where no other request may follow: each failed attempt counts toward the server's
 // ban of this address.
 func (l *Login) Fatal(status int) error {

@@ -7,8 +7,6 @@ import (
 	"net/url"
 	"strings"
 	"unicode"
-
-	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
 // SSHUsername is the username for SSH to a device. The server picks it (the default SSH credential, else the ssh-user
@@ -52,16 +50,6 @@ func checkSSHUsername(name, user string) error {
 	return nil
 }
 
-// Printable is a text without its control characters, for a message.
-func Printable(s string) string {
-	return plain.Text(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return -1
-		}
-		return r
-	}, s))
-}
-
 // vaultValue is the value of a device's vault entry.
 func (l *Login) vaultValue(ctx context.Context, id, key string) (string, error) {
 	a, err := l.Get(ctx, "/vault?filter%5Bclient_id%5D="+url.QueryEscape(id))
@@ -96,7 +84,7 @@ func (l *Login) vaultValue(ctx context.Context, id, key string) (string, error) 
 	}
 	value := ""
 	if data.Value != nil && data.Value != false {
-		value = strings.TrimRight(text(data.Value), "\n")
+		value = strings.TrimRight(Raw(data.Value), "\n")
 	}
 	if value == "" {
 		return "", Failf("Client %s: Vault key '%s' has no value.", id, key)

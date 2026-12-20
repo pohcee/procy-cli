@@ -199,5 +199,5 @@ func URI(s string) string {
 
 // CantReachTo is CantReach for a request that was to do something.
 func CantReachTo(host, do string, err error) error {
-	return cantReach(fmt.Sprintf("Cannot reach %s to %s (%v).", host, do, err), err)
+	return NoAnswer(fmt.Sprintf("Cannot reach %s to %s (%v).", host, do, err), err)
 }
