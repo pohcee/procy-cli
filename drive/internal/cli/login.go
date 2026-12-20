@@ -56,6 +56,9 @@ func goodPage(page, host string) bool {
 }
 
 func (a *app) login(ctx context.Context, p *params) error {
+	if err := notDeviceAccount(); err != nil {
+		return err
+	}
 	lifetime, noBrowser := "30d", os.Getenv("PROCY_NO_BROWSER") != ""
 	err := p.parse(false, func(name string) (ok bool, err error) {
 		switch name {
