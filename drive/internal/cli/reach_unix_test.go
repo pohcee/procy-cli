@@ -81,7 +81,7 @@ func TestSSHReplacesProcy(t *testing.T) {
 // Without another program, the check and the ProxyCommand are this one.
 func TestSSHThroughItself(t *testing.T) {
 	dir, start := reached(t, map[string]string{"ssh": fakeProgram})
-	cmd, out := start("ssh", "pacs-gateway", "uptime")
+	cmd, out := start("ssh", "erp-gateway", "uptime")
 	_ = cmd.Wait()
 	require.Equal(t, 0, cmd.ProcessState.ExitCode(), out.String())
 	self, err := filepath.EvalSymlinks(cmd.Path)
@@ -192,10 +192,10 @@ func TestTunnel(t *testing.T) {
 	signIn(t, s)
 	c := s.Connect(api)
 	t.Cleanup(c.CloseAll)
-	first := ok(t, "tunnel", "pacs-gateway", "3389")
+	first := ok(t, "tunnel", "erp-gateway", "3389")
 	require.Regexp(t, `^\|\S+\|[0-9]+\n$`, first)
-	require.Equal(t, first, ok(t, "tunnel", "pacs-gateway", "3389"))
-	require.Regexp(t, `^[^|\s]+\|[0-9]+\n$`, ok(t, "tunnel", "pacs-gateway", "443", "192.0.2.5"))
+	require.Equal(t, first, ok(t, "tunnel", "erp-gateway", "3389"))
+	require.Regexp(t, `^[^|\s]+\|[0-9]+\n$`, ok(t, "tunnel", "erp-gateway", "443", "192.0.2.5"))
 	d := c.Devices["p1"]
 	c.Change(func() {
 		require.Len(t, d.TunnelQ, 2)
@@ -203,7 +203,7 @@ func TestTunnel(t *testing.T) {
 		require.Equal(t, "192.0.2.5:443", d.TunnelQ[1].Get("remote"))
 		c.PublicPorts = "off"
 	})
-	out, status := procy("tunnel", "pacs-gateway", "8080", "192.0.2.5")
+	out, status := procy("tunnel", "erp-gateway", "8080", "192.0.2.5")
 	require.Equal(t, 2, status)
-	require.Equal(t, "❌ Error: Public ports are off in your organization. Use procy forward pacs-gateway 192.0.2.5:8080 instead.\n", out)
+	require.Equal(t, "❌ Error: Public ports are off in your organization. Use procy forward erp-gateway 192.0.2.5:8080 instead.\n", out)
 }

@@ -36,14 +36,14 @@ func TestParseTarget(t *testing.T) {
 
 // Only these sentences are said about a connection.
 func TestSentences(t *testing.T) {
-	i := connect.Info{ClientName: "pacs-gateway", User: "jason", Encrypted: true}
-	require.Equal(t, "Connected to pacs-gateway as jason. Encrypted from this computer to pacs-gateway.", connect.Connected(i))
+	i := connect.Info{ClientName: "erp-gateway", User: "jason", Encrypted: true}
+	require.Equal(t, "Connected to erp-gateway as jason. Encrypted from this computer to erp-gateway.", connect.Connected(i))
 	i.Plain = true
-	require.Equal(t, "Encrypted from this computer to pacs-gateway.", connect.Sentence(i))
+	require.Equal(t, "Encrypted from this computer to erp-gateway.", connect.Sentence(i))
 	i.Encrypted = false
 	require.Equal(t, "Not encrypted between this computer and Procy.", connect.Sentence(i))
 	i.Plain = false
-	require.Equal(t, "Encrypted to Procy, and from Procy to pacs-gateway.", connect.Sentence(i))
+	require.Equal(t, "Encrypted to Procy, and from Procy to erp-gateway.", connect.Sentence(i))
 }
 
 // The Windows commands use Open in their own process.
@@ -60,11 +60,11 @@ func TestOpenInProcess(t *testing.T) {
 	port := fakeserver.EchoServer(t)
 	a := &auth.Auth{Host: s.URL, From: auth.FromToken, Secret: "session"}
 	var out bytes.Buffer
-	conn, info, err := connect.Open(t.Context(), a, connect.Options{Device: "pacs-gateway", Port: port, Scheme: "rdp", Out: &out})
+	conn, info, err := connect.Open(t.Context(), a, connect.Options{Device: "erp-gateway", Port: port, Scheme: "rdp", Out: &out})
 	require.NoError(t, err)
 	require.True(t, info.Encrypted)
 	require.Equal(t, "p1", info.ClientID)
-	require.Equal(t, "Connected to pacs-gateway as user. Encrypted from this computer to pacs-gateway.\n", out.String())
+	require.Equal(t, "Connected to erp-gateway as user. Encrypted from this computer to erp-gateway.\n", out.String())
 	_, err = conn.Write([]byte("ping"))
 	require.NoError(t, err)
 	require.NoError(t, conn.(*connect.Stream).CloseWrite())
@@ -76,7 +76,7 @@ func TestOpenInProcess(t *testing.T) {
 	require.Equal(t, "rdp", c.LastQuery().Get("scheme"))
 
 	c.Change(func() { c.RefuseSocket = "not_allowed" })
-	_, _, err = connect.Open(t.Context(), a, connect.Options{Device: "pacs-gateway", Port: port})
+	_, _, err = connect.Open(t.Context(), a, connect.Options{Device: "erp-gateway", Port: port})
 	var e *connect.Error
 	require.ErrorAs(t, err, &e)
 	require.Equal(t, connect.ExitRefused, e.Exit)
