@@ -796,7 +796,7 @@ if bash_only "the download of the program"; then
 # A release with a program that prints its arguments, one to a line.
 DRIVES="${WORK}/drives"
 mkdir -p "${DRIVES}/bin" "${DRIVES}/release"
-DRIVE_VERSION="$(jq -r .version "${ROOT}/package.json")"
+DRIVE_VERSION="$(jq -r .version "${BASH_COMMANDS}/package.json")"
 cat >"${DRIVES}/release/procy-drive-linux-amd64" <<EOF2
 #!/bin/bash
 if [ "\$1" == version ]; then echo "${DRIVE_VERSION}"; exit; fi
@@ -1038,6 +1038,8 @@ done
 run "$P" help tunnel
 assert_contains "procy help tunnel shows procy-tunnel's help" "$OUT" "Create or reuse a tunnel"
 VERSION="$(jq -r .version "${ROOT}/package.json")"
+# the Bash files stay at their last release
+[ -z "${PROCY_TEST_BASH:-}" ] || VERSION="$(jq -r .version "${BASH_COMMANDS}/package.json")"
 run "$P" version
 assert_eq "procy version prints the version" "0:${VERSION}" "$RC:$OUT"
 run "$P" --version

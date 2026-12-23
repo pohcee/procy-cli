@@ -25,7 +25,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 )
 
-const marker = "PATIENT^MARKER"
+const marker = "INVOICE-MARKER"
 
 // useSession makes the session work in tests until the session module has its TLS: then FakeDial is used, and the
 // bytes are readable on the server.
@@ -75,10 +75,10 @@ func TestConnectStdioDevice(t *testing.T) {
 	_, c, port := connectServer(t)
 	realSession := useSession(t)
 	data := strings.Repeat("hello "+marker+" ", 1000)
-	out, errs, status := procyIn(strings.NewReader(data), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	out, errs, status := procyIn(strings.NewReader(data), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, data, out)
-	require.Equal(t, "Connected to pacs-gateway as user. Encrypted from this computer to pacs-gateway.", firstLine(errs))
+	require.Equal(t, "Connected to erp-gateway as user. Encrypted from this computer to erp-gateway.", firstLine(errs))
 	q := c.LastQuery()
 	require.Equal(t, "p1", q.Get("client_id"))
 	require.Equal(t, "127.0.0.1", q.Get("host"))
@@ -92,7 +92,7 @@ func TestConnectStdioDevice(t *testing.T) {
 	require.NotContains(t, string(c.Seen()), marker)
 	require.NotEmpty(t, c.Seen())
 
-	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "--quiet", "--scheme", "ssh", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "--quiet", "--scheme", "ssh", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Empty(t, errs)
 	require.Equal(t, "ssh", c.LastQuery().Get("scheme"))
@@ -207,7 +207,7 @@ func TestEndToEndOldDevice(t *testing.T) {
 
 	// A server that answers mode server anyway: nothing is sent.
 	c.Change(func() { c.ServerMode = true })
-	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "--end-to-end", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "--end-to-end", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 4, status, errs)
 	require.Contains(t, errs, "Nothing was sent.")
 	time.Sleep(100 * time.Millisecond)
@@ -251,7 +251,7 @@ func TestEndToEndNodeUpdating(t *testing.T) {
 	}
 	// the server's own refusal during the update says it once
 	c.Change(func() { c.PreflightReason, c.RefuseSocket = "", "node_updating" })
-	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs)
 	require.Equal(t, 1, strings.Count(errs, "Try again in a few minutes."), errs)
 }
@@ -289,13 +289,13 @@ func TestLyingServerKey(t *testing.T) {
 		func() { c.NamedKey = other.Key }, // throughout: the device doesn't prove it
 	} {
 		c.Change(func() { c.LieKey, c.NamedKey = "", ""; lie() })
-		_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+		_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 		require.Equal(t, 2, status, errs)
 		require.Contains(t, errs, "key")
 	}
 	// The server names another target to the device than procy put inside the session.
 	c.Change(func() { c.LieKey, c.NamedKey, c.LieTarget = "", "", "127.0.0.1:1" })
-	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs)
 	time.Sleep(100 * time.Millisecond)
 	require.Zero(t, got.Load())
@@ -310,7 +310,7 @@ func TestNoRetryAfterRefusal(t *testing.T) {
 	} {
 		for _, before := range []bool{false, true} {
 			c.Change(func() { c.RefuseSocket, c.RefuseBefore, c.Sockets, c.Preflights = code, before, 0, 0 })
-			_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+			_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 			require.Equal(t, 2, status, "%s %v: %s", code, before, errs)
 			preflights, sockets, tunnels := c.Counts()
 			require.Equal(t, 1, sockets, code)
@@ -319,14 +319,14 @@ func TestNoRetryAfterRefusal(t *testing.T) {
 		}
 	}
 	c.Change(func() { c.RefuseSocket, c.RefuseBefore, c.Refuse, c.Sockets = "", false, "no_access", 0 })
-	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status)
 	require.Contains(t, errs, "There is no such device, or you don't have access to it.")
 	_, sockets, _ := c.Counts()
 	require.Zero(t, sockets)
 
 	c.Change(func() { c.Refuse = "restricted_tunnels" })
-	_, errs, status = procyIn(nil, "connect", "--check", "pacs-gateway", "22")
+	_, errs, status = procyIn(nil, "connect", "--check", "erp-gateway", "22")
 	require.Equal(t, 2, status)
 	require.Contains(t, errs, "Use procy tunnel.")
 }
@@ -335,16 +335,16 @@ func TestOldServer(t *testing.T) {
 	_, c, port := connectServer(t)
 	useSession(t)
 	c.Change(func() { c.Old = true })
-	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 3, status, errs)
 	require.Contains(t, errs, "This Procy server can't connect through a sign-in yet.")
-	_, _, status = procyIn(nil, "connect", "--check", "pacs-gateway", "22")
+	_, _, status = procyIn(nil, "connect", "--check", "erp-gateway", "22")
 	require.Equal(t, 3, status)
-	_, _, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "--end-to-end", "pacs-gateway", strconv.Itoa(port))
+	_, _, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "--end-to-end", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 4, status)
 
 	c.Change(func() { c.Old, c.Foreign = false, 403 })
-	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 1, status, errs)
 	require.Contains(t, errs, "403")
 	require.Contains(t, errs, "proxy")
@@ -367,7 +367,7 @@ func TestHalfClose(t *testing.T) {
 		_, _ = c.Write(big)
 		_ = c.CloseWrite()
 	})
-	out, errs, status := procyIn(strings.NewReader("request"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	out, errs, status := procyIn(strings.NewReader("request"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, len(big), len(out))
 	require.True(t, bytes.Equal(big, []byte(out)))
@@ -382,7 +382,7 @@ func TestEndFrame(t *testing.T) {
 	c.Change(func() { c.End = "signed_out" })
 	in, w := io.Pipe()
 	defer func() { _ = w.Close() }()
-	_, errs, status := procyIn(in, "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(in, "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 1, status, errs)
 	require.Contains(t, errs, "You signed out.")
 }
@@ -400,11 +400,11 @@ func TestOrgAndProfile(t *testing.T) {
 
 	t.Setenv("PROCY_TOKEN", "nope")
 	t.Setenv("PROCY_HOST", s.URL)
-	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs)
 	require.Contains(t, errs, "PROCY_TOKEN")
 	t.Setenv("PROCY_TOKEN", "session")
-	out, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	out, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, "x", out)
 
@@ -412,7 +412,7 @@ func TestOrgAndProfile(t *testing.T) {
 	dir, err := auth.ConfigDir()
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "credentials"), []byte("[ci]\nhost="+s.URL+"\ncredentials=ci:secret\n"), 0o600))
-	_, errs, status = procyIn(strings.NewReader("x"), "--profile", "ci", "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "--profile", "ci", "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs) // the fake server knows no such user
 	require.Contains(t, errs, `profile "ci"`)
 }
@@ -421,7 +421,7 @@ func TestPersonKeyKept(t *testing.T) {
 	_, c, port := connectServer(t)
 	useSession(t)
 	for range 2 {
-		_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+		_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 		require.Equal(t, 0, status, errs)
 	}
 	require.Len(t, c.Queries, 2)
@@ -438,17 +438,17 @@ func TestPersonKeyKept(t *testing.T) {
 func TestConnectCheck(t *testing.T) {
 	_, c, _ := connectServer(t)
 	useSession(t)
-	out, errs, status := procyIn(nil, "connect", "--check", "pacs-gateway", "22")
+	out, errs, status := procyIn(nil, "connect", "--check", "erp-gateway", "22")
 	require.Equal(t, 0, status, errs)
 	require.Contains(t, out, `"client_id":"p1"`)
 	require.Contains(t, out, `"encrypted":true`)
 	_, sockets, _ := c.Counts()
 	require.Zero(t, sockets)
-	for _, args := range [][]string{{"connect", "pacs-gateway", "22"}, {"connect", "--stdio", "pacs-gateway"}, {"connect", "--stdio", "--check", "a", "1"}} {
+	for _, args := range [][]string{{"connect", "erp-gateway", "22"}, {"connect", "--stdio", "erp-gateway"}, {"connect", "--stdio", "--check", "a", "1"}} {
 		_, _, status = procyIn(nil, args...)
 		require.Equal(t, 2, status, args)
 	}
-	_, errs, status = procyIn(nil, "connect", "--check", "pacs-gateway", "99999")
+	_, errs, status = procyIn(nil, "connect", "--check", "erp-gateway", "99999")
 	require.Equal(t, 1, status)
 	require.Contains(t, errs, "isn't a port")
 }
@@ -501,14 +501,14 @@ func TestConnectThroughProxy(t *testing.T) {
 	require.NoError(t, err)
 	proxy, asked := connectProxy(t, s.Listener.Addr().String(), 0)
 	t.Setenv("HTTPS_PROXY", "http://"+proxy)
-	out, errs, status := procyIn(strings.NewReader("through"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	out, errs, status := procyIn(strings.NewReader("through"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, "through", out)
 	require.NotZero(t, asked.Load())
 
 	refusing, _ := connectProxy(t, s.Listener.Addr().String(), 403)
 	t.Setenv("HTTPS_PROXY", "http://user:pw@"+refusing)
-	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 1, status, errs)
 	require.Contains(t, errs, "The proxy at "+refusing+" refused the connection (403).")
 	require.NotContains(t, errs, "pw")
@@ -516,7 +516,7 @@ func TestConnectThroughProxy(t *testing.T) {
 	// A proxy that inspects TLS, without its certificate in PROCY_CA_FILE.
 	t.Setenv("HTTPS_PROXY", "http://"+proxy)
 	t.Setenv("PROCY_CA_FILE", "")
-	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 1, status, errs)
 	require.Contains(t, errs, "PROCY_CA_FILE")
 }
@@ -549,25 +549,25 @@ func TestLyingServerText(t *testing.T) {
 		require.NotContains(t, s, "\u202e", "%q", s)
 	}
 	c.Change(func() { c.LieText = lie })
-	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	clean(t, errs)
-	require.Contains(t, errs, "Connected to pacs-gateway[2KEncrypted")
+	require.Contains(t, errs, "Connected to erp-gateway[2KEncrypted")
 
 	c.Change(func() { c.RefuseSocket = "not_allowed" })
-	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs)
 	clean(t, errs)
 
 	c.Change(func() { c.RefuseSocket, c.End = "", "signed_out" })
 	in, w := io.Pipe()
 	defer func() { _ = w.Close() }()
-	_, errs, status = procyIn(in, "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(in, "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 1, status, errs)
 	clean(t, errs)
 
 	c.Change(func() { c.End = "" })
-	r := start(t, "forward", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", "0", "erp-gateway", strconv.Itoa(port))
 	lines := r.lines(t, 2)
 	clean(t, strings.Join(lines, "\n"))
 }
@@ -579,14 +579,14 @@ func TestWrongDevice(t *testing.T) {
 	c.AddDevice("p3", "other", "o1", true)
 	port, got := target(t)
 	c.Change(func() { c.LieID = "p3" })
-	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(strings.NewReader("secret"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, connect.ExitRefused, status, errs)
 	require.Contains(t, errs, "another device")
 	c.Change(func() { c.LieID, c.PreflightID = "", "p3" })
-	_, errs, status = procyIn(strings.NewReader("secret"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(strings.NewReader("secret"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, connect.ExitRefused, status, errs)
 	require.Contains(t, errs, "another device")
-	_, errs, status = procyIn(nil, "connect", "--check", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status = procyIn(nil, "connect", "--check", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, connect.ExitRefused, status, errs)
 	require.Contains(t, errs, "another device")
 	time.Sleep(100 * time.Millisecond)
@@ -597,7 +597,7 @@ func TestWrongDevice(t *testing.T) {
 // A device that refuses people's connections ([connections] accept_people = false): the server's message, exit 2,
 // at most one websocket, and never a port tunnel.
 func TestDeviceRefuses(t *testing.T) {
-	const why = "pacs-gateway doesn't accept connections from people's procy (its [connections] accept_people setting)."
+	const why = "erp-gateway doesn't accept connections from people's procy (its [connections] accept_people setting)."
 	_, c, port := connectServer(t)
 	useSession(t)
 	for _, how := range []string{"preflight", "before", "answer"} {
@@ -611,12 +611,12 @@ func TestDeviceRefuses(t *testing.T) {
 					c.RefuseSocket, c.RefuseBefore = "device_refuses", how == "before"
 				}
 			})
-			args := []string{"connect", "--stdio", "pacs-gateway", strconv.Itoa(port)}
+			args := []string{"connect", "--stdio", "erp-gateway", strconv.Itoa(port)}
 			var r *running
 			var errs string
 			var status int
 			if command == "forward" {
-				r = start(t, "forward", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+				r = start(t, "forward", "--local", "0", "erp-gateway", strconv.Itoa(port))
 				if how != "preflight" {
 					// the preflight passes: it listens, and the first connection is refused
 					line := r.lines(t, 2)[1]
@@ -651,7 +651,7 @@ func TestDeviceRefusesOnAnOlderServer(t *testing.T) {
 		"procy-refused: server": "The device doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).",
 	} {
 		c.Change(func() { c.RefuseSocket, c.RefuseMessage, c.Tunnels = "unreachable", refused, 0 })
-		_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "pacs-gateway", strconv.Itoa(port))
+		_, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 		require.Equal(t, 2, status, errs)
 		require.Equal(t, "Error: "+want+"\n", errs)
 		_, _, tunnels := c.Counts()
