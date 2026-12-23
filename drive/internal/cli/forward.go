@@ -15,7 +15,7 @@ const usageForward = `Usage: NAME forward [options] [--] DEVICE [HOST:]PORT
 Makes a port of a device, or of a computer it reaches, a port of this computer, through the Procy server and signed
 in as you. Each connection to localhost:PORT here is one to the device; nothing listens on the network.
 
-  NAME forward pacs-gateway 11112              localhost:11112 to port 11112 of the device
+  NAME forward erp-gateway 11112               localhost:11112 to port 11112 of the device
   NAME forward --local 8443 web-01 10.0.0.5:443
 
 DEVICE is a name or an id in Procy; HOST is 127.0.0.1 unless you give one.

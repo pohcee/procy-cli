@@ -72,7 +72,7 @@ func TestStatusLaptopSignedIn(t *testing.T) {
 func TestStatusDevice(t *testing.T) {
 	d := onDevice(t, "linux")
 	d.Admin = true
-	onComputer(t, "pacs-gateway")
+	onComputer(t, "erp-gateway")
 	d.Install(t, "systemd", "0.30.3")
 	d.Write(t, "/var/lib/rport-update/status.json", lastUpdate, 0o644)
 	out, code := procyStatus("--switches")
@@ -85,7 +85,7 @@ func TestStatusDeviceAsUser(t *testing.T) {
 		t.Skip("root reads every file")
 	}
 	d := onDevice(t, "linux")
-	onComputer(t, "pacs-gateway")
+	onComputer(t, "erp-gateway")
 	d.Install(t, "systemd", "0.30.3")
 	d.Write(t, "/var/lib/rport-update/status.json", lastUpdate, 0o644)
 	require.NoError(t, os.Chmod(d.System.Path("/etc/rport/rport.conf"), 0o000))
@@ -106,7 +106,7 @@ func TestStatusDeviceAsUserFromTheClientsReport(t *testing.T) {
 		t.Skip("root reads every file")
 	}
 	d := onDevice(t, "linux")
-	onComputer(t, "pacs-gateway")
+	onComputer(t, "erp-gateway")
 	d.Install(t, "systemd", "0.30.3")
 	require.NoError(t, os.Chmod(d.System.Path("/etc/rport/rport.conf"), 0o000))
 	report := func(version string) {
@@ -137,7 +137,7 @@ func TestStatusDeviceAsUserFromTheClientsReport(t *testing.T) {
 func TestStatusBoth(t *testing.T) {
 	d := onDevice(t, "linux")
 	d.Admin = true
-	onComputer(t, "pacs-gateway")
+	onComputer(t, "erp-gateway")
 	signedInAs(t)
 	d.Install(t, "systemd", "0.30.3")
 	out, code := procyStatus("--switches")
@@ -167,7 +167,7 @@ func TestStatusNeverShowsSecret(t *testing.T) {
 func TestStatusJSON(t *testing.T) {
 	d := onDevice(t, "linux")
 	d.Admin = true
-	onComputer(t, "pacs-gateway")
+	onComputer(t, "erp-gateway")
 	d.Install(t, "systemd", "0.30.3")
 	d.Write(t, "/var/lib/rport-update/status.json", lastUpdate, 0o644)
 	out, code := procyStatus("--switches", "--json")
@@ -196,7 +196,7 @@ func TestStatusJSON(t *testing.T) {
 		Details    string                                  `json:"details"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(out), &j), out)
-	require.Equal(t, "pacs-gateway", j.Computer)
+	require.Equal(t, "erp-gateway", j.Computer)
 	require.False(t, j.ConnectOut.On)
 	require.True(t, j.Accept.On)
 	require.Equal(t, "https://connect.procy.example", j.Accept.Device.Server)

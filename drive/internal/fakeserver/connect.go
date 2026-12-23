@@ -228,10 +228,10 @@ type Connect struct {
 	listeners []net.Listener
 }
 
-// Connect adds procy connect to the server, with the device pacs-gateway (p1) in o1, updated and online.
+// Connect adds procy connect to the server, with the device erp-gateway (p1) in o1, updated and online.
 func (s *Server) Connect(a *API) *Connect {
 	c := &Connect{s: s, api: a, Devices: map[string]*ConnectDevice{}, open: map[*websocket.Conn]struct{}{}}
-	c.AddDevice("p1", "pacs-gateway", "o1", true)
+	c.AddDevice("p1", "erp-gateway", "o1", true)
 	s.Mux.HandleFunc("/api/v1/connect", c.preflight)
 	s.Mux.HandleFunc("/api/v1/ws/connect", c.socket)
 	s.Mux.HandleFunc("GET /api/v1/me/ip", func(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +314,7 @@ var messages = map[string]string{
 	"unreachable":        "The device can't reach the target.",
 	"limit":              "Too many connections.",
 	"signed_out":         "You signed out.",
-	"device_refuses":     "pacs-gateway doesn't accept connections from people's procy (its [connections] accept_people setting).",
+	"device_refuses":     "erp-gateway doesn't accept connections from people's procy (its [connections] accept_people setting).",
 }
 
 // who checks the token and finds the device, as the server does for both routes.

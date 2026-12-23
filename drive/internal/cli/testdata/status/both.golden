@@ -1,6 +1,6 @@
-This computer: pacs-gateway
+This computer: erp-gateway
   Connect out          on    Signed in to procy.example as jason (Acme) until 2027-01-18.
-  Accept connections   on    Device pacs-gateway on connect.procy.example. The client is running.
+  Accept connections   on    Device erp-gateway on connect.procy.example. The client is running.
                              Only these services: 127.0.0.1:22, 127.0.0.1:11112
   Be managed           on    Commands on, scripts off, file reception on.
 Client: rport 0.30.3 (/usr/local/bin/rport, systemd). Last update: none recorded.

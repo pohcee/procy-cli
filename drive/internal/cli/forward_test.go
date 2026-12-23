@@ -137,11 +137,11 @@ func TestForwardPrints(t *testing.T) {
 	_, _, port := connectServer(t)
 	useSession(t)
 	local := freePort(t)
-	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	lines := r.lines(t, 2)
 	require.Equal(t, []string{
-		"Connected to pacs-gateway as user. Encrypted from this computer to pacs-gateway.",
-		"localhost:" + strconv.Itoa(local) + " → pacs-gateway 127.0.0.1:" + strconv.Itoa(port) + "        Ctrl+C to stop",
+		"Connected to erp-gateway as user. Encrypted from this computer to erp-gateway.",
+		"localhost:" + strconv.Itoa(local) + " → erp-gateway 127.0.0.1:" + strconv.Itoa(port) + "        Ctrl+C to stop",
 	}, lines)
 	talk(t, "127.0.0.1:"+strconv.Itoa(local), "hello")
 }
@@ -150,7 +150,7 @@ func TestForwardLoopbackOnly(t *testing.T) {
 	_, _, port := connectServer(t)
 	useSession(t)
 	local := freePort(t)
-	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
 	talk(t, "127.0.0.1:"+strconv.Itoa(local), "v4")
 	if c, err := net.Dial("tcp6", "[::1]:"+strconv.Itoa(local)); err == nil {
@@ -186,7 +186,7 @@ func TestForwardPortTaken(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = l.Close() }()
 	taken := l.Addr().(*net.TCPAddr).Port
-	out, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(taken), "pacs-gateway", strconv.Itoa(port))
+	out, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(taken), "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 1, status, out)
 	require.Contains(t, errs, "Port "+strconv.Itoa(taken)+" is in use on this computer. Choose another with --local.")
 	_, sockets, _ := c.Counts()
@@ -206,7 +206,7 @@ func TestForwardEachConnection(t *testing.T) {
 		_, _ = io.Copy(tc, tc)
 	})
 	local := freePort(t)
-	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
 	var locals []net.Conn
 	for range 3 {
@@ -238,7 +238,7 @@ func TestForwardRefusedAtStart(t *testing.T) {
 	useSession(t)
 	c.Change(func() { c.Refuse = "no_access" })
 	local := freePort(t)
-	_, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs)
 	_, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
 	require.Error(t, err)
@@ -253,7 +253,7 @@ func TestForwardSignedOut(t *testing.T) {
 			defer close(hold)
 			port := fakeserver.TargetServer(t, func(*net.TCPConn) { <-hold })
 			local := freePort(t)
-			r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+			r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 			r.lines(t, 2)
 			open, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
 			require.NoError(t, err)
@@ -285,7 +285,7 @@ func TestForwardCtrlC(t *testing.T) {
 	defer close(hold)
 	port := fakeserver.TargetServer(t, func(*net.TCPConn) { <-hold })
 	local := freePort(t)
-	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
 	open, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
 	require.NoError(t, err)
@@ -307,13 +307,13 @@ func TestForwardCtrlC(t *testing.T) {
 func TestForwardPrintPort(t *testing.T) {
 	_, _, port := connectServer(t)
 	useSession(t)
-	r := start(t, "forward", "--local", "0", "--print-port", "--scheme", "rdp", "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", "0", "--print-port", "--scheme", "rdp", "erp-gateway", strconv.Itoa(port))
 	lines := r.lines(t, 1)
 	local, err := strconv.Atoi(lines[0])
 	require.NoError(t, err, lines)
 	require.NotZero(t, local)
 	talk(t, "127.0.0.1:"+lines[0], "rdp")
-	require.Contains(t, r.err.String(), "localhost:"+lines[0]+" → pacs-gateway")
+	require.Contains(t, r.err.String(), "localhost:"+lines[0]+" → erp-gateway")
 	require.Len(t, strings.Split(strings.TrimSpace(r.out.String()), "\n"), 1)
 }
 
@@ -321,18 +321,18 @@ func TestForwardModeChanges(t *testing.T) {
 	_, c, port := tlsServer(t)
 	useSession(t)
 	local := freePort(t)
-	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
 	talk(t, "127.0.0.1:"+strconv.Itoa(local), "a")
 	c.Change(func() { c.ServerMode = true })
 	talkPlain(t, "127.0.0.1:"+strconv.Itoa(local), "b")
 	talkPlain(t, "127.0.0.1:"+strconv.Itoa(local), "c")
-	require.Equal(t, "Encrypted to Procy, and from Procy to pacs-gateway.\n", r.err.String())
+	require.Equal(t, "Encrypted to Procy, and from Procy to erp-gateway.\n", r.err.String())
 
 	// With --end-to-end, those connections are refused, and the forward goes on.
 	c.Change(func() { c.ServerMode = false })
 	local2 := freePort(t)
-	r2 := start(t, "forward", "--end-to-end", "--local", strconv.Itoa(local2), "pacs-gateway", strconv.Itoa(port))
+	r2 := start(t, "forward", "--end-to-end", "--local", strconv.Itoa(local2), "erp-gateway", strconv.Itoa(port))
 	r2.lines(t, 2)
 	c.Change(func() { c.ServerMode = true })
 	lc, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local2))
@@ -340,7 +340,7 @@ func TestForwardModeChanges(t *testing.T) {
 	b, _ := io.ReadAll(lc)
 	_ = lc.Close()
 	require.Empty(t, b)
-	require.Contains(t, r2.err.String(), "isn't encrypted to pacs-gateway")
+	require.Contains(t, r2.err.String(), "isn't encrypted to erp-gateway")
 	c.Change(func() { c.ServerMode = false })
 	talk(t, "127.0.0.1:"+strconv.Itoa(local2), "d")
 
@@ -369,10 +369,10 @@ func TestForwardOldServer(t *testing.T) {
 	c.Change(func() { c.Old = true })
 	t.Cleanup(c.CloseAll)
 	local := freePort(t)
-	r := start(t, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	lines := r.lines(t, 2)
 	require.Regexp(t, `^This Procy server can't connect through a sign-in yet\. Using a tunnel on 127\.0\.0\.1:\d+, open to 127\.0\.0\.1 only\.$`, lines[0])
-	require.Equal(t, "localhost:"+strconv.Itoa(local)+" → pacs-gateway 127.0.0.1:"+strconv.Itoa(port)+"        Ctrl+C to stop", lines[1])
+	require.Equal(t, "localhost:"+strconv.Itoa(local)+" → erp-gateway 127.0.0.1:"+strconv.Itoa(port)+"        Ctrl+C to stop", lines[1])
 	talk(t, "127.0.0.1:"+strconv.Itoa(local), "through a tunnel")
 	d := c.Devices["p1"]
 	c.Change(func() { require.Len(t, d.TunnelQ, 1) })
@@ -381,18 +381,18 @@ func TestForwardOldServer(t *testing.T) {
 	r.wait(t)
 
 	// The same tunnel again.
-	r = start(t, "forward", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+	r = start(t, "forward", "--local", "0", "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
 	c.Change(func() { require.Len(t, d.TunnelQ, 1) })
 
 	// Never with --end-to-end.
-	_, errs, status := procyIn(nil, "forward", "--end-to-end", "--local", "0", "pacs-gateway", strconv.Itoa(port))
+	_, errs, status := procyIn(nil, "forward", "--end-to-end", "--local", "0", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 4, status, errs)
 	c.Change(func() { require.Len(t, d.TunnelQ, 1) })
 
 	// A refused tunnel request is shown.
 	c.Change(func() { c.RefuseTunnel = "Tunnels are off in this organization." })
-	_, errs, status = procyIn(nil, "forward", "--local", "0", "pacs-gateway", "8080")
+	_, errs, status = procyIn(nil, "forward", "--local", "0", "erp-gateway", "8080")
 	require.Equal(t, 2, status, errs)
 	require.Contains(t, errs, "Tunnels are off in this organization.")
 }
@@ -404,7 +404,7 @@ func TestForwardOldServerPortsOff(t *testing.T) {
 	c.Change(func() { c.Old, c.PublicPorts = true, "off" })
 	t.Cleanup(c.CloseAll)
 	for _, target := range []string{strconv.Itoa(port), "3389", "22"} {
-		_, errs, status := procyIn(nil, "forward", "--local", "0", "pacs-gateway", target)
+		_, errs, status := procyIn(nil, "forward", "--local", "0", "erp-gateway", target)
 		require.Equal(t, 2, status, errs)
 		require.Equal(t, "Error: This Procy server can't connect through a sign-in, and public ports are off in your organization. Ask an administrator.\n", errs)
 		require.NotContains(t, strings.ToLower(errs), "ssh", "nothing about SSH: the device may be Windows")
@@ -413,9 +413,9 @@ func TestForwardOldServerPortsOff(t *testing.T) {
 	require.Equal(t, 3, tunnels, "one request each, never again")
 
 	c.Change(func() { c.PublicPorts, c.RefusesServer = "", true })
-	_, errs, status := procyIn(nil, "forward", "--local", "0", "pacs-gateway", "8080")
+	_, errs, status := procyIn(nil, "forward", "--local", "0", "erp-gateway", "8080")
 	require.Equal(t, 2, status, errs)
-	require.Equal(t, "Error: pacs-gateway doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).\n", errs)
+	require.Equal(t, "Error: erp-gateway doesn't accept connections made by the Procy server (its [connections] accept_from_server setting).\n", errs)
 }
 
 // On a server before half-close, a plain connection (an old device) can't be half-closed: the server ignores procy's
@@ -483,7 +483,7 @@ func TestForwardRefusedByPreflight(t *testing.T) {
 	useSession(t)
 	c.Change(func() { c.Refuse = "forbidden" })
 	local := freePort(t)
-	out, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(local), "pacs-gateway", strconv.Itoa(port))
+	out, errs, status := procyIn(nil, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 2, status, errs)
 	require.Empty(t, out)
 	require.NotContains(t, errs, "Connected")
