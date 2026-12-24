@@ -120,12 +120,16 @@ func (a *Agent) signStored(k Key, data []byte, flags agent.SignatureFlags) (*ssh
 	a.mu.Lock()
 	passphrase := a.passphrases[k.ID]
 	a.mu.Unlock()
-	asked := 0
+	asked, wrong := 0, false
 	ask := func() error {
 		if a.Prompt == nil {
 			return errors.New("no terminal to ask for the passphrase")
 		}
-		p, err := a.Prompt(fmt.Sprintf("Passphrase of SSH key %q (stored in Procy): ", k.Name))
+		question := fmt.Sprintf("Passphrase of SSH key %q (stored in Procy): ", k.Name)
+		if wrong {
+			question = "Wrong passphrase, try again. " + question
+		}
+		p, err := a.Prompt(question)
 		if err != nil {
 			return err
 		}
@@ -162,7 +166,8 @@ func (a *Agent) signStored(k Key, data []byte, flags agent.SignatureFlags) (*ssh
 			a.mu.Lock()
 			delete(a.passphrases, k.ID)
 			a.mu.Unlock()
-			if code == CodeWrongPassphrase && asked > 0 {
+			wrong = code == CodeWrongPassphrase && asked > 0
+			if wrong {
 				a.log("Wrong passphrase of SSH key %q", k.Name)
 			}
 			if asked < MaxPassphraseTries {

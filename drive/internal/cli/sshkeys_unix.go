@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -111,6 +112,9 @@ func (a *app) offerKeys(ctx context.Context, v *sshVia, verbose bool) {
 			tell("Your own SSH agent's keys are offered after those stored in Procy")
 		}
 	}
+	// x/crypto's agent server writes each refused request (a wrong passphrase, a key no longer for the CLI) to the
+	// standard logger, on stderr with a timestamp; tell has already said what happened, if verbose.
+	log.SetOutput(io.Discard)
 	if k.running, err = sshkeys.Listen(ag); err != nil {
 		tell("SSH keys stored in Procy: no agent for them: %v", err)
 		k.closeUpstream()

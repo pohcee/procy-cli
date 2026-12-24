@@ -256,8 +256,8 @@ func TestPassphrase(t *testing.T) {
 		require.NoError(t, stored.PublicKey().Verify(data, sig))
 		require.Equal(t, []string{
 			`Passphrase of SSH key "laptop" (stored in Procy): `,
-			`Passphrase of SSH key "laptop" (stored in Procy): `,
-			`Passphrase of SSH key "laptop" (stored in Procy): `,
+			`Wrong passphrase, try again. Passphrase of SSH key "laptop" (stored in Procy): `,
+			`Wrong passphrase, try again. Passphrase of SSH key "laptop" (stored in Procy): `,
 		}, asked)
 		require.Len(t, f.signed, 3, "asked before the first request")
 		_, err = client.Sign(stored.PublicKey(), data)
