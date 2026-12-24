@@ -53,26 +53,20 @@ main() {
 
     # 1. Remove symbolic links from BIN_DIR
     info "Removing script symlinks from '${BIN_DIR}'..."
-    local script_path
-    for script_path in "${SRC_DIR}"/procy.sh "${SRC_DIR}"/procy-*.sh "${SRC_DIR}"/rport-*.sh; do
-        if [ -f "${script_path}" ]; then
-            local command_name
-            command_name=$(basename "${script_path}" .sh)
-            # Don't try to uninstall utility scripts that were never installed as commands
-            if [[ "${command_name}" == "procy-utils" || "${command_name}" == "procy-run" ]]; then
-                continue
-            fi
-            local symlink_path="${BIN_DIR}/${command_name}"
-            if [ -L "${symlink_path}" ]; then
-                if is_ours "${symlink_path}" "${script_path}" ${programs[@]+"${programs[@]}"}; then
-                    rm -f "${symlink_path}"
-                    info "  - Removed '${command_name}'"
-                else
-                    warn "  - '${symlink_path}' stays: it leads to $(readlink "${symlink_path}"), which isn't of this installation."
-                fi
+    local command_name
+    while read -r command_name; do
+        [ -n "${command_name}" ] || continue
+        local symlink_path="${BIN_DIR}/${command_name}"
+        if [ -L "${symlink_path}" ]; then
+            # A clone before 1.11.0 linked each command to a file of its name, which is gone now.
+            if is_ours "${symlink_path}" "${SRC_DIR}/procy.sh" "${SRC_DIR}/${command_name}.sh" ${programs[@]+"${programs[@]}"}; then
+                rm -f "${symlink_path}"
+                info "  - Removed '${command_name}'"
+            else
+                warn "  - '${symlink_path}' stays: it leads to $(readlink "${symlink_path}"), which isn't of this installation."
             fi
         fi
-    done
+    done <"${SRC_DIR}/commands.txt"
     echo
 
     # 2. Remove shell completion from profile

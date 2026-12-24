@@ -1,6 +1,6 @@
 // Package people is what the commands for people share: one request to the server, its errors, and the sign-in. It
-// keeps to what procy-utils.sh did, word for word, as scripts read the output of these commands: the same settings,
-// messages, exit statuses, retries and session file. test/run.sh runs the same checks against both
+// keeps to what the Bash commands (test/bash/procy-utils.sh) did, word for word, as scripts read the output of these
+// commands: the same settings, messages, exit statuses, retries and session file. test/run.sh runs the same checks against both
 // (PROCY_TEST_PROGRAM), with the build tag procytest, which sends the requests through the curl of the tests.
 package people
 

@@ -47,8 +47,9 @@ drives, for which Windows asks for an administrator.
 Both short addresses lead to the files `install.sh` and `install.ps1` of the
 [newest release](https://github.com/pohcee/procy-cli/releases/latest), in case you want to read them first.
 
-To install from a clone of this repository instead, run `./install.sh` in it. The commands of a clone download the program
-of its version the first time.
+To install from a clone of this repository instead, run `./install.sh` in it. The commands of a clone are links to its
+`procy.sh`, which downloads the program of its version the first time. If you installed from a clone before 1.11.0, run
+`./install.sh` again after you pull: the commands were links to files that are gone now.
 
 ### Completion
 

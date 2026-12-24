@@ -35,7 +35,7 @@ PROGRAMS=(procy-linux-amd64 procy-linux-arm64 procy-linux-armv6 procy-linux-armv
     procy-darwin-arm64 procy-freebsd-amd64 procy-freebsd-arm64 procy-windows-amd64.exe procy-windows-arm64.exe)
 sed "s/@VERSION@/${VERSION}/" install.ps1 >"${OUT}/install.ps1"
 sed "s/@VERSION@/${VERSION}/" ../web-install.sh >"${OUT}/install.sh"
-(cd .. && tar -czf "${OUT}/procy-cli.tar.gz" --owner=0 --group=0 procy*.sh rport-*.sh completion.sh install.sh uninstall.sh \
+(cd .. && tar -czf "${OUT}/procy-cli.tar.gz" --owner=0 --group=0 procy.sh procy-run.sh commands.txt completion.sh install.sh uninstall.sh \
     package.json LICENSE README.md)
 cp internal/licenses/third-party.txt "${OUT}/THIRD-PARTY.txt"
 cd "$OUT"

@@ -61,7 +61,7 @@ type Info struct {
 func (o Options) endToEnd() bool { return o.EndToEnd || EnvEndToEnd() }
 
 // EnvEndToEnd tells whether PROCY_END_TO_END (legacy name: RPORT_END_TO_END) asks for connections encrypted to the
-// device only. procy_end_to_end in procy-utils.sh reads them the same way.
+// device only. procy_end_to_end of the Bash commands (test/bash/procy-utils.sh) read them the same way.
 func EnvEndToEnd() bool {
 	v := strings.ToLower(strings.TrimSpace(auth.Env("END_TO_END")))
 	return v != "" && v != "0" && v != "false" && v != "no"

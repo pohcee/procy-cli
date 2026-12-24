@@ -88,7 +88,8 @@ var replaceSelf = func(args, env []string) error {
 	if err != nil {
 		return people.FailWith(127, "%s is not installed on this computer.", args[0])
 	}
-	finishUpgradeCheck() // the program in this one's place ends it
+	// The program in this one's place would end the daily check.
+	finishUpgradeCheck()
 	return people.FailWith(126, "%s can't be run: %v.", path, syscall.Exec(path, args, env)) //nolint:gosec // G204: no shell
 }
 
