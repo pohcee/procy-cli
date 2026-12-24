@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,12 +159,14 @@ func setupAgent(t *testing.T, f *fake, upstream agent.ExtendedAgent, prompt func
 	r, err := Listen(ag)
 	require.NoError(t, err)
 	t.Cleanup(r.Close)
-	st, err := os.Stat(filepath.Dir(r.Socket))
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o700), st.Mode().Perm())
-	st, err = os.Stat(r.Socket)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	if runtime.GOOS != "windows" { // Windows has no unix permission bits
+		st, err := os.Stat(filepath.Dir(r.Socket))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o700), st.Mode().Perm())
+		st, err = os.Stat(r.Socket)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o600), st.Mode().Perm())
+	}
 	conn, err := net.Dial("unix", r.Socket)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
