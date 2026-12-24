@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"time"
 
+	"github.com/pohcee/procy-cli/drive/internal/again"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/connect"
 )
@@ -26,6 +28,9 @@ Options:
   --end-to-end    Only connect if it is encrypted from this computer to the device (also PROCY_END_TO_END=1).
   --scheme S      What the connection is for, as Tunnel Activity shows it: ssh, rdp, scp, rsync, sshfs or forward.
   --quiet         Say nothing about the connection, unless it isn't encrypted to the device.
+  --wait SECONDS  How long to wait while connecting when the server or the device is away for a moment (a restart,
+                  an update): 60 unless PROCY_CONNECT_WAIT says another time; 0 doesn't wait. A device that has
+                  been offline for longer isn't waited for. --check waits only with --wait or PROCY_CONNECT_WAIT.
 
 Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
 `
@@ -43,6 +48,7 @@ func connectArgs(words []string, o *connect.Options) error {
 
 func (a *app) connect(ctx context.Context, p *params) error {
 	var stdio, check bool
+	var wait *time.Duration
 	o := connect.Options{}
 	err := p.parse(false, func(name string) (ok bool, err error) {
 		switch name {
@@ -58,6 +64,13 @@ func (a *app) connect(ctx context.Context, p *params) error {
 			o.Quiet = true
 		case "--scheme":
 			o.Scheme, err = p.value(name)
+		case "--wait":
+			var v string
+			var d time.Duration
+			if v, err = p.value(name); err == nil {
+				d, err = waitOption(v)
+				wait = &d
+			}
 		default:
 			return a.global(p, name)
 		}
@@ -80,8 +93,16 @@ func (a *app) connect(ctx context.Context, p *params) error {
 	if err != nil {
 		return err
 	}
+	limit, err := patience(wait)
+	if err != nil {
+		return err
+	}
 	if check {
-		info, err := connect.Check(ctx, au, o)
+		// At once, as always, unless a wait was asked for: procy ssh, scp, rsync and sshfs ask for one.
+		if _, set, _ := again.Wait(); wait == nil && !set {
+			limit = 0
+		}
+		info, err := connect.CheckWaiting(ctx, au, o, connect.Patience{Limit: limit, Out: a.err})
 		if info.ClientID != "" {
 			b, _ := json.Marshal(info)
 			a.say("%s", b)
@@ -89,16 +110,40 @@ func (a *app) connect(ctx context.Context, p *params) error {
 		return err
 	}
 	o.Out = a.err
-	d, err := connect.Prepare(ctx, au, o)
+	// Only the opening is tried again: once a byte has passed, a lost connection ends this one (procy ssh, scp and
+	// rsync decide what to do then, by the report).
+	p2 := connect.Patience{Limit: limit, Out: a.err}
+	d, err := connect.PrepareWaiting(ctx, au, o, p2, false)
 	if err != nil {
+		reportEnd(false, connect.Classify(err), connectError(err))
 		return err
 	}
-	s, err := d.Open(ctx)
+	s, err := d.OpenWaiting(ctx, p2)
 	if err != nil {
+		reportEnd(false, connect.Classify(err), connectError(err))
 		return err
 	}
+	reportLine("open")
 	defer func() { _ = s.Close() }()
-	return pipe(ctx, s, a.in, a.out)
+	err = pipe(ctx, s, a.in, a.out)
+	kind, e := s.End()
+	if ctx.Err() != nil {
+		kind, e = connect.Closed, nil
+	}
+	reportEnd(true, kind, e)
+	if kind == connect.Passing {
+		return &connect.Error{Exit: connect.ExitError, Code: e.Code, Message: lostMessage(s.Info.ClientName, e.Message)}
+	}
+	return err
+}
+
+// connectError is err as a *connect.Error, or nil.
+func connectError(err error) *connect.Error {
+	var e *connect.Error
+	if errors.As(err, &e) {
+		return e
+	}
+	return nil
 }
 
 // pipe copies in to s and s to out, until s ends: an end of in only ends this computer's direction.

@@ -100,7 +100,9 @@ func (l *Login) selectOrg(ctx context.Context, s *auth.Session, org string) erro
 	}
 	if why != "" {
 		if rest, ok := strings.CutPrefix(why, "no answer, "); ok {
-			return Failf("Cannot reach %s (%s).", s.Host, rest)
+			f := Failf("Cannot reach %s (%s).", s.Host, rest).(*Fail)
+			f.Passing = true
+			return f
 		}
 		return Failf("Cannot use organization %s: %s", org, why)
 	}

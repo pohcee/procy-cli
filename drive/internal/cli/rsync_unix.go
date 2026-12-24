@@ -55,7 +55,7 @@ func (a *app) unixRsync(ctx context.Context, args []string) error {
 	if remove {
 		options = append(options, "--delete")
 	}
-	return c.run(a.err, "syncing", append(options, "-e", v.rsyncShell()), v, env)
+	return c.run(ctx, a.err, "syncing", append(options, "-e", v.rsyncShell()), v, env)
 }
 
 // rsyncShell is the ssh command for rsync's -e. rsync splits it into words itself: in "...", a " is written "" and a

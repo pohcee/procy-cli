@@ -36,6 +36,9 @@ func setup(t *testing.T) (*fakeserver.Server, *fakeserver.API) {
 	t.Setenv("PROCY_DRIVES_DIR", t.TempDir())
 	t.Setenv("PROCY_NO_BROWSER", "1")
 	t.Setenv("PROCY_TEST_QUICK", "1")
+	// No waiting for a server or device that is away for a moment, but in the tests of it (again_test.go).
+	t.Setenv("PROCY_CONNECT_WAIT", "0")
+	t.Setenv("RPORT_CONNECT_WAIT", "")
 	s := fakeserver.New(t)
 	return s, s.API()
 }

@@ -365,6 +365,8 @@ func NoAnswer(message string, err error) error {
 	var cert *netcfg.CertError
 	var proxy *netcfg.ProxyError
 	var socks *netcfg.SocksError
+	var ne *NetError
+	passing := errors.As(err, &ne) && ne.Passing()
 	if errors.As(err, &cert) {
 		message += "\n" + plain.Text(cert.Error())
 	} else if errors.As(err, &proxy) {
@@ -372,7 +374,10 @@ func NoAnswer(message string, err error) error {
 	} else if errors.As(err, &socks) {
 		message += "\n" + plain.Text(socks.Error())
 	}
-	return &Fail{Status: 1, Message: message}
+	if errors.As(err, &cert) || errors.As(err, &proxy) || errors.As(err, &socks) {
+		passing = false
+	}
+	return &Fail{Status: 1, Message: message, Passing: passing}
 }
 
 // Quote is a word for a shell, as bash's printf %q writes it.

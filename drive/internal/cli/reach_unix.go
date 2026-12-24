@@ -60,9 +60,10 @@ func connectProgram() (string, error) {
 	return path, nil
 }
 
-// childEnv is the environment for the programs that a command starts, with the options before the command.
+// childEnv is the environment for the programs that a command starts, with the options before the command. It sets
+// the wait of connections (PROCY_CONNECT_WAIT) when nothing does, so that connect --check waits too.
 func childEnv(c auth.Choice) []string {
-	env := os.Environ()
+	env := waitEnv(os.Environ())
 	for _, v := range []struct{ name, value string }{{"PROCY_ORG", c.Org}, {"PROCY_PROFILE", c.Profile}, {"PROCY_HOST_ARG", c.Host}} {
 		if v.value != "" {
 			env = setEnv(env, v.name, v.value)
@@ -262,7 +263,12 @@ func (a *app) viaTunnel(ctx context.Context, to said, c auth.Choice, name string
 // sshWay is how scp, rsync and sshfs reach a device, with the environment for them.
 func (a *app) sshWay(ctx context.Context, name, scheme string) (*sshVia, []string, error) {
 	to := sayTo(a.err)
-	v, c, err := a.viaConnect(ctx, to, name, scheme)
+	var v *sshVia
+	c := a.choice
+	err := waitSaid(ctx, to, func(ctx context.Context, to said) (err error) {
+		v, c, err = a.viaConnect(ctx, to, name, scheme)
+		return err
+	})
 	if err == nil && v == nil {
 		v, err = a.viaTunnel(ctx, to, c, name)
 	}
@@ -306,13 +312,21 @@ func (a *app) copyArgs(src, dst, example string, usage func() error) (copying, e
 	return copying{}, usage()
 }
 
-// run says what is copied, and runs the program with its options in the place of this one.
-func (c copying) run(w io.Writer, doing string, options []string, v *sshVia, env []string) error {
+// run says what is copied, and runs the program with its options: in the place of this one, or, through connect,
+// as its child, to copy again after a connection that was lost on its way (repeat.go), when that is safe.
+func (c copying) run(ctx context.Context, w io.Writer, doing string, options []string, v *sshVia, env []string) error {
 	remote, there := v.target()+":"+c.path, c.client+":"+c.path
 	from, to, src, dst := c.local, there, c.local, remote
 	if c.toLocal {
 		from, to, src, dst = there, c.local, remote, c.local
 	}
 	_, _ = fmt.Fprintf(w, "%s: %s from %s to %s\n", options[0], doing, from, to)
-	return replaceSelf(append(options, src, dst), env)
+	if v.proxy == "" || !repeats() {
+		return replaceSelf(append(options, src, dst), env)
+	}
+	status, err := repeater{ctx: ctx, notes: w, run: runAttached, again: copies(doing, unrepeatable(c.local, c.path))}.do(append(options, src, dst), env)
+	if err != nil {
+		return err
+	}
+	return exitWith(status)
 }
