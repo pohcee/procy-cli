@@ -155,12 +155,25 @@ func (a *app) connect(ctx context.Context, p *params) error {
 	}
 	reportEnd(true, kind, e)
 	if kind == connect.Passing {
-		return &connect.Error{Exit: connect.ExitError, Code: e.Code, Message: lostMessage(s.Info.ClientName, e.Message)}
-	}
-	if ctx.Err() != nil && outer.Err() == nil {
+		err = &connect.Error{Exit: connect.ExitError, Code: e.Code, Message: lostMessage(s.Info.ClientName, e.Message)}
+	} else if ctx.Err() != nil && outer.Err() == nil {
 		return nil // SIGHUP: ssh is done with its ProxyCommand
 	}
-	return err
+	if ctx.Err() != nil {
+		return err
+	}
+	return a.endedError(err)
+}
+
+// endedError shows the error of a connection that was open, like the lines about a pause: ssh may have its terminal in
+// raw mode, where a line ends with \r\n and starts on a line of its own.
+func (a *app) endedError(err error) error {
+	var ce *connect.Error
+	if !errors.As(err, &ce) || ce.Exit == 0 {
+		return err
+	}
+	connect.WriteNote(a.err, "Error: "+plain(err.Error()))
+	return exitWith(ce.Exit)
 }
 
 // connectError is err as a *connect.Error, or nil.

@@ -732,6 +732,9 @@ func (n *notes) over(k *keeper, continued bool) {
 	}
 }
 
+// WriteNote is writeNote, for the program's own last line about a connection that was open.
+func WriteNote(w io.Writer, line string) { writeNote(w, line) }
+
 // writeNote writes a line where a program may be using the terminal: in raw mode (an interactive ssh), a line ends
 // with \r\n, and it starts on a line of its own.
 func writeNote(w io.Writer, line string) {
