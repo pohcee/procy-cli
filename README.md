@@ -4,7 +4,7 @@ The Procy command line: one program, with completion, that targets a [Procy](htt
 
 It works the same with both kinds of server:
 
-- **Hosted (preview):** we run the server for you at [procy.sh](https://procy.sh). Sign up with Google and start with a free trial,
+- **Hosted (preview):** we run the server for you at [procy.sh](https://procy.sh). Sign up with Google or Microsoft and start with a free trial,
   no payment method needed. See [getting started on procy.sh](https://procy.sh/docs/hosted/getting-started/).
 - **Self-hosted:** run the open source [Procy server](https://github.com/pohcee/procy-server) yourself. See the
   [quick start](https://procy.sh/docs/self-hosting/quick-start/).
@@ -90,7 +90,7 @@ Signed in to procy.example.com as you@example.com in organization Example (org-1
 - `--lifetime 30d` sets how long the session lasts (default 30 days; `12h`, `90m` or seconds work too; the server
   may cap it). `--no-browser` (or `PROCY_NO_BROWSER=1`) never opens a browser.
 - The session is approved in the organization you are signed in to in the browser. It follows that organization's
-  sign-in rules (for example Google-only sign-in) and is listed with your other sessions in the web UI, where you can
+  sign-in rules (for example single sign-on only) and is listed with your other sessions in the web UI, where you can
   revoke it.
 - `procy logout` revokes the session on the server (and the organization tokens made from it) and deletes it.
 - `procy whoami` shows the server, user, organization and credentials in use.
