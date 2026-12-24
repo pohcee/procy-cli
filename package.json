@@ -1,6 +1,6 @@
 {
   "name": "@pohcee/procy-cli",
-  "version": "1.11.1",
+  "version": "1.12.0",
   "description": "Procy command line: procy (ssh, scp, forward, mount, ...) with command line completion, for a Procy server. Sometimes it's just better to do things via the CLI.",
   "scripts": {
     "release": "release-it --ci",
