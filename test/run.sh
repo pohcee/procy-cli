@@ -25,7 +25,7 @@ if [ -z "${PROCY_TEST_BASH:-}" ]; then
             -ldflags "-X github.com/pohcee/procy-cli/drive/internal/cli.Version=$(jq -r .version ../package.json)" ./cmd/procy-drive) || exit 1
     fi
     PROCY_TEST_PROGRAM="$(readlink -f "$PROCY_TEST_PROGRAM")"
-    for f in "${ROOT}"/procy*.sh "${ROOT}"/rport-*.sh; do ln -s "$PROCY_TEST_PROGRAM" "${CMD}/${f##*/}"; done
+    while read -r c; do ln -s "$PROCY_TEST_PROGRAM" "${CMD}/${c}.sh"; done <"${ROOT}/commands.txt"
 fi
 
 # bash_only WHAT, go_only WHAT: whether to run checks that are about the old Bash files, or about the files of today.
@@ -93,10 +93,11 @@ NEW=(PROCY_HOST=new.example PROCY_CREDENTIALS=newuser:newpass "${GO[@]}")
 OLD=(RPORT_HOST=old.example RPORT_CREDENTIALS=olduser:oldpass "${GO[@]}")
 mkdir -p "${WORK}/home"
 
-echo "# the library that other scripts source"
-run "${NEW[@]}" bash -c 'source "$1"; procy_require_env; procy_get_client_id_by_name dev1; procy_api_raw GET /clients' _ "${ROOT}/procy-utils.sh"
+if bash_only "the library that other scripts sourced"; then
+run "${NEW[@]}" bash -c 'source "$1"; procy_require_env; procy_get_client_id_by_name dev1; procy_api_raw GET /clients' _ "${BASH_COMMANDS}/procy-utils.sh"
 assert_eq "its functions are there" "0:c1" "$RC:$(head -n 1 <<<"$OUT")"
 assert_contains "and ask the server" "$CURL_LOG" "GET https://new.example/api/v1/clients -u newuser:newpass"
+fi
 
 echo "# secrets that end with a line break"
 if go_only "secrets that end with a line break"; then
@@ -1456,7 +1457,7 @@ if go_only "the files of a clone"; then
     CLONE="${WORK}/clone"
     CREL="${WORK}/clone-release"
     mkdir -p "${CLONE}" "${CREL}" "${WORK}/clone-bin"
-    cp "${ROOT}"/*.sh "${ROOT}/package.json" "$CLONE"
+    cp "${ROOT}"/*.sh "${ROOT}/commands.txt" "${ROOT}/package.json" "$CLONE"
     CVERSION="$(jq -r .version "${ROOT}/package.json")"
     # A program that tells its name and arguments. Its last line says what it is: "SYSTEM VERSION". (A script wouldn't
     # do: it can't see the name that it was started with.)
@@ -1509,14 +1510,15 @@ EOF2
     assert_eq "procy.sh runs the program with all arguments" "0:linux-amd64 procy.sh|<--org><Beta><ssh><--><-x><a b>" "$RC:$(paste -sd'|' <<<"$OUT")"
     assert_contains "it downloads that of this version" "$CURL_LOG" "https://github.com/pohcee/procy-cli/releases/download/${CVERSION}/procy-linux-amd64"
     assert_eq "with nothing left but the program" "${CDATA}/procy/bin/procy-drive" "$(find "$CDATA" -type f)"
-    clone "${CLONE}/procy-tunnel.sh" dev1
-    assert_eq "the second time it is there" "0::linux-amd64 procy-tunnel.sh|<dev1>" "$RC:$CURL_LOG:$(paste -sd'|' <<<"$OUT")"
-    ln -s "${CLONE}/procy-ssh.sh" "${WORK}/rport-ssh"
+    ln -s "${CLONE}/procy.sh" "${WORK}/procy-tunnel"
+    clone "${WORK}/procy-tunnel" dev1
+    assert_eq "the second time it is there" "0::linux-amd64 procy-tunnel|<dev1>" "$RC:$CURL_LOG:$(paste -sd'|' <<<"$OUT")"
+    ln -s "${CLONE}/procy.sh" "${WORK}/rport-ssh"
     clone "${WORK}/rport-ssh" dev1
     assert_contains "a link's name is the command" "$OUT" "linux-amd64 rport-ssh"
-    ln -s "${CLONE}/procy-ssh.sh" "${WORK}/pssh"
+    ln -s "${CLONE}/procy.sh" "${WORK}/pssh"
     clone "${WORK}/pssh" dev1
-    assert_contains "unless it is none of ours" "$OUT" "linux-amd64 procy-ssh.sh"
+    assert_contains "unless it is none of ours" "$OUT" "linux-amd64 procy.sh"
     printf '\nlinux-amd64 0.0.1' >>"${CDATA}/procy/bin/procy-drive"
     clone "${CLONE}/procy.sh" mounts
     assert_contains "a program of another version is replaced" "$RC:$CURL_LOG" "procy-linux-amd64"
@@ -1541,6 +1543,22 @@ EOF2
     rm "${CLONE}/package.json"
     clone "${CLONE}/procy.sh" version
     assert_contains "without package.json it says what is missing" "$RC:$ERR" "1:❌ Error: package.json is missing"
+    # install.sh of a clone links the commands of commands.txt to its procy.sh.
+    CHOME="${WORK}/clone-home"
+    mkdir -p "$CHOME"
+    HOME="$CHOME" SHELL=/bin/bash PATH="${WORK}/clone-bin:/usr/bin:/bin" bash "${CLONE}/install.sh" >/dev/null 2>&1
+    assert_eq "install.sh of a clone exits 0" 0 "$?"
+    links=""
+    for x in "${CHOME}/.local/bin/"*; do [ "$(readlink "$x")" == "${CLONE}/procy.sh" ] && links+=x; done
+    assert_eq "every command of a clone is a link to its procy.sh" "$(wc -l <"${ROOT}/commands.txt") $(wc -l <"${ROOT}/commands.txt")" \
+        "${#links} $(find "${CHOME}/.local/bin" -mindepth 1 | wc -l)"
+    chmod +x "${CREL}/procy-linux-amd64"
+    clone PATH="${CHOME}/.local/bin:${WORK}/clone-bin:/usr/bin:/bin" PROCY_DRIVE_PROGRAM="${CREL}/procy-linux-amd64" procy-scp a b
+    assert_contains "and runs as the command of its name" "$OUT" " procy-scp"
+    # A clone before 1.11.0 linked each command to a file of its name, which is gone now.
+    ln -sfn "${CLONE}/procy-scp.sh" "${CHOME}/.local/bin/procy-scp"
+    HOME="$CHOME" SHELL=/bin/bash PATH="${WORK}/clone-bin:/usr/bin:/bin" bash "${CLONE}/uninstall.sh" >/dev/null 2>&1
+    assert_eq "uninstall.sh of a clone removes all its links, also those to the files of before" "" "$(find "${CHOME}/.local/bin" -mindepth 1)"
 fi
 
 echo "# the installer of a release"
@@ -1550,7 +1568,7 @@ if go_only "the installer"; then
     WDIR="${WHOME}/.local/share/procy"
     mkdir -p "${WHOME}" "${REL}"
     sed 's/@VERSION@/1.2.3/' "${ROOT}/web-install.sh" >"${REL}/install.sh"
-    (cd "$ROOT" && tar -czf "${REL}/procy-cli.tar.gz" ./*.sh package.json)
+    (cd "$ROOT" && tar -czf "${REL}/procy-cli.tar.gz" ./*.sh commands.txt package.json)
     # The program under test, as version 1.2.3.
     for sys in linux-amd64 linux-arm64; do
         printf '#!/bin/bash\nif [ "$*" == version ]; then echo 1.2.3; exit; fi\nexec -a "$0" %q "$@"\n' "$PROCY_TEST_PROGRAM" >"${REL}/procy-${sys}"
@@ -1597,7 +1615,7 @@ if go_only "the installer"; then
     # A clone of another version gets its program, and leaves that of the commands.
     CLONE2="${WORK}/clone2"
     mkdir "$CLONE2"
-    cp "${ROOT}"/*.sh "$CLONE2"
+    cp "${ROOT}"/*.sh "${ROOT}/commands.txt" "$CLONE2"
     printf '{\n  "version": "4.5.6"\n}\n' >"${CLONE2}/package.json"
     mkdir "${WORK}/rel2" "${WORK}/clone2-bin"
     printf '#!/bin/bash\n[ "$*" == "mounts --json" ] && echo "[]" || echo 4.5.6\n' >"${WORK}/rel2/procy-linux-amd64"
@@ -1625,7 +1643,7 @@ EOF2
     for x in procy procy-ssh rport-ssh; do ln -s "${WDIR}/cli/${x}.sh" "${WHOME}/.local/bin/${x}"; done
     web_install
     assert_eq "an update from the Bash commands replaces their links and files" "${WDIR}/bin/procy ${WDIR}/bin/procy no" \
-        "$(readlink "${WHOME}/.local/bin/procy") $(readlink "${WHOME}/.local/bin/rport-ssh") $(grep -q jq "${WDIR}/cli/procy-clients.sh" && echo yes || echo no)"
+        "$(readlink "${WHOME}/.local/bin/procy") $(readlink "${WHOME}/.local/bin/rport-ssh") $(grep -qs jq "${WDIR}/cli/procy-clients.sh" && echo yes || echo no)"
     mkdir "${WORK}/other-bin"
     printf '#!/bin/bash\n' >"${WORK}/other-bin/procy"
     chmod +x "${WORK}/other-bin/procy"

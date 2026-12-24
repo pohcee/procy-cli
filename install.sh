@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # Installs the procy commands (procy, the procy-* names and the deprecated rport-* ones) to a local bin directory, and
-# helps configure the shell environment. From a release (web-install.sh), PROCY_PROGRAM names the program, and the
-# commands are links to it. From a clone, they are links to its files, which get the program when they are first used.
+# helps configure the shell environment. The commands are those of commands.txt. From a release (web-install.sh),
+# PROCY_PROGRAM names the program, and the commands are links to it. From a clone, they are links to its procy.sh, which
+# gets the program when it is first used, and runs it as the command of the link's name.
 
 set -euo pipefail
 
@@ -51,25 +52,16 @@ main() {
     # 3. Symbolic links: procy (the one command), the procy-* commands, then the deprecated rport-* names, so that
     # existing callers keep working. The program knows the command by the name it is called by.
     info "Installing the commands..."
-    local script_path
-    for script_path in "${SRC_DIR}"/procy.sh "${SRC_DIR}"/procy-*.sh "${SRC_DIR}"/rport-*.sh; do
-        if [ -f "${script_path}" ]; then
-            local script_filename
-            script_filename=$(basename "${script_path}")
-            # Don't install utility scripts as commands
-            if [[ "${script_filename}" == "procy-utils.sh" || "${script_filename}" == "procy-run.sh" ]]; then
-                continue
-            fi
-            local command_name="${script_filename%.sh}"
-            chmod +x "${script_path}"
-            ln -sfn "${PROCY_PROGRAM:-${script_path}}" "${BIN_DIR}/${command_name}"
-            if [[ "${command_name}" == rport-* ]]; then
-                info "  - Installed '${command_name}' (deprecated alias of 'procy-${command_name#rport-}')"
-            else
-                info "  - Installed '${command_name}'"
-            fi
+    local command_name
+    while read -r command_name; do
+        [ -n "${command_name}" ] || continue
+        ln -sfn "${PROCY_PROGRAM:-${SRC_DIR}/procy.sh}" "${BIN_DIR}/${command_name}"
+        if [[ "${command_name}" == rport-* ]]; then
+            info "  - Installed '${command_name}' (deprecated alias of 'procy-${command_name#rport-}')"
+        else
+            info "  - Installed '${command_name}'"
         fi
-    done
+    done <"${SRC_DIR}/commands.txt"
     echo
 
     # 4. Install shell completion

@@ -1,8 +1,8 @@
 #!/bin/bash
 
-# For the procy*.sh and rport-*.sh files of a clone of this repository: the commands are all in one program (drive/).
-# This gets it from the release of this version, and runs it. Installed from a release, procy is the program itself.
-# (procy-utils.sh is the library of the commands when they were in Bash, for scripts that source it.)
+# For procy.sh of a clone of this repository, and the links to it that install.sh makes (commands.txt): the commands are
+# all in one program (drive/). This gets it from the release of this version, and runs it as the command of the link's
+# name. Installed from a release, procy is the program itself.
 
 # shellcheck disable=SC2317 # used by the files that source this one
 fail() {

@@ -1,7 +1,7 @@
 {
   "name": "@pohcee/procy-cli",
   "version": "1.10.0",
-  "description": "Procy command line: bash helper scripts (procy-ssh, procy-scp, procy-tunnel, ...) with integrated command line completion that target a Procy server. Sometimes it's just better to do things via the CLI.",
+  "description": "Procy command line: procy (ssh, scp, forward, mount, ...) with command line completion, for a Procy server. Sometimes it's just better to do things via the CLI.",
   "scripts": {
     "release": "release-it --ci",
     "test": "bash test/run.sh"
