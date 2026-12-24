@@ -514,13 +514,13 @@ func (d *Device) resume(ctx context.Context, k *keeper) error {
 		_ = c.Close()
 		var r *session.Refused
 		if errors.As(err, &r) {
+			if r.Code == session.CodeWrongKey {
+				// What answered didn't prove the key of the first connection: final, as on a first connection.
+				// Nothing was sent to it (the handshake comes first).
+				return refusal(r.Code, "What answered for "+name+" didn't prove the device's key, the one this "+
+					"connection began with. Nothing was sent to it.", false)
+			}
 			return refusal(r.Code, r.Message, false)
-		}
-		if wrongKeyInHandshake(err) {
-			// Whatever answered didn't prove the key of the first connection: final, as on a first connection.
-			// Nothing was sent to it (the handshake comes first).
-			return refusal(session.CodeWrongKey, "What answered for "+name+" didn't prove the device's key, the one "+
-				"this connection began with. Nothing was sent to it.", false)
 		}
 		if e := c.endErr(); e != nil {
 			return e
@@ -532,17 +532,6 @@ func (d *Device) resume(ctx context.Context, k *keeper) error {
 	k.ws = c
 	k.mu.Unlock()
 	return nil
-}
-
-// wrongKeyInHandshake says if a failed Reattach is the device's key proven wrong in the TLS handshake, rather than
-// a handshake that broke on its way. session.Reattach returns the handshake's error as text, without the
-// *session.Refused of VerifyConnection in its chain; then that refusal's text is the only sign of it.
-func wrongKeyInHandshake(err error) bool {
-	var r *session.Refused
-	if errors.As(err, &r) {
-		return r.Code == session.CodeWrongKey
-	}
-	return strings.Contains(err.Error(), "attaching: "+session.CodeWrongKey+":")
 }
 
 // gate spreads the attempts of one device's streams: at most a few at once, and after a failure all of them wait
