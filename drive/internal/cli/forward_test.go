@@ -429,7 +429,7 @@ func TestForwardPlainHalfCloseOldServer(t *testing.T) {
 	local := freePort(t)
 	r := start(t, "forward", "--local", strconv.Itoa(local), "old-box", strconv.Itoa(port))
 	r.lines(t, 2)
-	before := runtime.NumGoroutine()
+	before := goroutines()
 
 	lc, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
 	require.NoError(t, err)
@@ -467,7 +467,7 @@ func TestForwardPlainHalfClose(t *testing.T) {
 	local := freePort(t)
 	r := start(t, "forward", "--local", strconv.Itoa(local), "old-box", strconv.Itoa(port))
 	r.lines(t, 2)
-	before := runtime.NumGoroutine()
+	before := goroutines()
 	for _, size := range []int{64 << 10, 1 << 20} {
 		talk(t, "127.0.0.1:"+strconv.Itoa(local), strings.Repeat("e", size))
 	}
@@ -495,15 +495,28 @@ func TestForwardRefusedByPreflight(t *testing.T) {
 	require.Zero(t, sockets+tunnels)
 }
 
+// goroutines counts the goroutines that run, without those of an idle keep-alive connection of an HTTP client (its
+// read and write loops): one stays in the pool until it times out, and a slow runner may open one at any time.
+func goroutines() int {
+	buf := make([]byte, 1<<20)
+	n := 0
+	for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if !strings.Contains(g, "net/http.(*persistConn)") {
+			n++
+		}
+	}
+	return n
+}
+
 // settled waits until no more goroutines run than before.
 func settled(t *testing.T, before int) {
 	t.Helper()
 	for range 500 {
-		if runtime.NumGoroutine() <= before {
+		if goroutines() <= before {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	buf := make([]byte, 1<<20)
-	t.Fatalf("goroutines were left: %d, before %d\n%s", runtime.NumGoroutine(), before, buf[:runtime.Stack(buf, true)])
+	t.Fatalf("goroutines were left: %d, before %d\n%s", goroutines(), before, buf[:runtime.Stack(buf, true)])
 }
