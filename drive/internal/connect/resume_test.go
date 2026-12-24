@@ -7,11 +7,13 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
@@ -240,7 +242,6 @@ func TestResumeRefused(t *testing.T) {
 		}, connect.Final, "device_paused"},
 		{"device restarted", func(r *resumeRig) { r.c.RestartDevice("p1") }, connect.Passing, "resume_unknown"},
 		{"server rolled back", func(r *resumeRig) { r.c.Change(func() { r.c.ResumeOld = true }) }, connect.Passing, "resume_unsupported"},
-		{"another device key", func(r *resumeRig) { r.c.Change(func() { r.c.LieKey = "SHA256:" + strings.Repeat("B", 43) }) }, connect.Final, "wrong_key"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newResumeRig(t)
@@ -253,9 +254,6 @@ func TestResumeRefused(t *testing.T) {
 			kind, e := s.End()
 			require.Equal(t, tc.kind, kind, e)
 			require.Equal(t, tc.code, e.Code, e.Message)
-			if tc.code == "wrong_key" {
-				require.Equal(t, 1, r.c.ResumeCount(), "never tried again")
-			}
 		})
 	}
 }
@@ -498,25 +496,62 @@ func TestResumeWrittenBytesAtTheEnd(t *testing.T) {
 	}
 }
 
-// A device key proven wrong in the TLS handshake of an attachment ends the stream at once, as on a first connection;
-// a handshake that breaks on its way is tried again.
+// Another key than the device's, named by the server or presented in the handshake of an attachment, is a failed
+// attempt: nothing is sent, and the keeper goes on within its time (whoever relays an attachment can present any key,
+// so one forged attempt doesn't end the stream). If it gives up then, the end says so, and is final.
+func TestResumeWrongKey(t *testing.T) {
+	other := "SHA256:" + strings.Repeat("B", 43)
+	named := func(r *resumeRig, on bool) {
+		r.c.Change(func() {
+			r.c.LieKey = ""
+			if on {
+				r.c.LieKey = other
+			}
+		})
+	}
+	presented := func(r *resumeRig, on bool) { r.c.Change(func() { r.c.ResumeImpostor = on }) }
+	for _, tc := range []struct {
+		name string
+		set  func(r *resumeRig, on bool)
+		says string
+	}{
+		{"named by the server", named, "The server named another key for erp-gateway than before"},
+		{"presented in the handshake", presented, "didn't prove the device's key"},
+	} {
+		t.Run(tc.name+", then the right one again", func(t *testing.T) {
+			r := newResumeRig(t)
+			s := r.open(fakeserver.EchoServer(t))
+			echo(t, s, "x")
+			tc.set(r, true)
+			r.c.CutAll()
+			require.Eventually(t, func() bool { return r.c.ResumeCount() >= 3 }, 10*time.Second, 5*time.Millisecond)
+			tc.set(r, false)
+			echo(t, s, "goes on")
+			require.NoError(t, s.Close())
+			kind, e := s.End()
+			require.Equal(t, connect.Closed, kind, e)
+		})
+		t.Run(tc.name+" until the end", func(t *testing.T) {
+			r := newResumeRig(t)
+			r.c.Change(func() { r.c.Devices["p1"].HolderOptions.Hold = time.Second })
+			s := r.open(fakeserver.EchoServer(t))
+			echo(t, s, "x")
+			tc.set(r, true)
+			r.c.CutAll()
+			_, err := io.ReadAll(s)
+			require.Error(t, err)
+			kind, e := s.End()
+			require.Equal(t, connect.Final, kind, e)
+			require.Equal(t, "wrong_key", e.Code, e.Message)
+			require.Contains(t, e.Message, "couldn't be continued within 1 s")
+			require.Contains(t, e.Message, tc.says)
+			require.Greater(t, r.c.ResumeCount(), 2, "tried again")
+		})
+	}
+}
+
+// A handshake of an attachment that breaks on its way is tried again.
 func TestResumeHandshake(t *testing.T) {
-	t.Run("another key proven", func(t *testing.T) {
-		r := newResumeRig(t)
-		s := r.open(fakeserver.EchoServer(t))
-		echo(t, s, "x")
-		r.c.Change(func() { r.c.ResumeImpostor = true })
-		began := time.Now()
-		r.c.CutAll()
-		_, err := io.ReadAll(s)
-		require.Error(t, err)
-		require.Less(t, time.Since(began), 3*time.Second, "not tried until the deadline")
-		kind, e := s.End()
-		require.Equal(t, connect.Final, kind, e)
-		require.Equal(t, "wrong_key", e.Code, e.Message)
-		require.Contains(t, e.Message, "didn't prove the device's key")
-		require.Equal(t, 1, r.c.ResumeCount(), "never tried again")
-	})
 	t.Run("cut in the handshake", func(t *testing.T) {
 		r := newResumeRig(t)
 		s := r.open(fakeserver.EchoServer(t))
@@ -529,4 +564,69 @@ func TestResumeHandshake(t *testing.T) {
 		kind, e := s.End()
 		require.Equal(t, connect.Closed, kind, e)
 	})
+}
+
+// Every resumable stream ends, and gives its memory back: also one dropped at once, without a byte.
+func TestResumeBudgetGivenBack(t *testing.T) {
+	r := newResumeRig(t)
+	port := fakeserver.EchoServer(t)
+	d, err := connect.Prepare(t.Context(), r.a, connect.Options{Device: "erp-gateway", Port: port, Quiet: true})
+	require.NoError(t, err)
+	before := runtime.NumGoroutine()
+	n := 2000
+	if testing.Short() {
+		n = 200
+	}
+	var wg sync.WaitGroup
+	work := make(chan int)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range work {
+				s, err := d.Open(t.Context())
+				if !assert.NoError(t, err) {
+					continue
+				}
+				assert.True(t, s.Resumable())
+				switch i % 3 {
+				case 0: // dropped before it was used
+				case 1:
+					echo(t, s, "x")
+				case 2:
+					_ = s.CloseWrite() // and dropped at once: FIN and ABORT
+				}
+				_ = s.Close()
+			}
+		}()
+	}
+	for i := range n {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
+	require.Eventually(t, func() bool { return connect.BudgetUsed() == 0 }, 10*time.Second, 10*time.Millisecond,
+		"budget held: %d", connect.BudgetUsed())
+	require.Eventually(t, func() bool { return runtime.NumGoroutine() < before+20 }, 10*time.Second, 10*time.Millisecond,
+		"goroutines: %d, before %d", runtime.NumGoroutine(), before)
+	require.Eventually(t, func() bool { used, _ := r.c.Holder("p1").Used(); return used == 0 }, 10*time.Second,
+		10*time.Millisecond, "the device holds no stream")
+}
+
+// The process may end right after Close: the device has been told by then (ABORT went out), so that it doesn't hold
+// the stream and its target's connection for its hold time.
+func TestResumeCloseThenExit(t *testing.T) {
+	r := newResumeRig(t)
+	port := fakeserver.EchoServer(t)
+	for i := range 20 {
+		s := r.open(port)
+		echo(t, s, "x")
+		if i%2 == 1 {
+			_ = s.CloseWrite() // half done: still ABORT
+		}
+		require.NoError(t, s.Close())
+		connect.ExitNow(s)
+		require.Eventually(t, func() bool { used, _ := r.c.Holder("p1").Used(); return used == 0 }, 3*time.Second,
+			10*time.Millisecond, "the device holds no stream (%d)", i)
+	}
 }

@@ -787,11 +787,12 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 				_ = deviceEnd.Close()
 				return
 			}
-			if _, ok := inner.(*session.Stream); ok {
-				l.resumable.Store(true)
-			}
+			_, resumable := inner.(*session.Stream)
+			l.resumable.Store(resumable)
 			relay(inner, up.(session.Conn))
-			_ = deviceEnd.Close()
+			if !resumable {
+				_ = deviceEnd.Close()
+			} // as the device does: a resumable stream closes its attachment itself when it ends (its last ACK, END)
 		}()
 	} else {
 		answer["mode"] = "server"

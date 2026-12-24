@@ -66,6 +66,8 @@ type times struct {
 	// acknowledgements when every byte written is known to have arrived (only an acknowledgement of the end is in
 	// doubt); dataWait how long when bytes written may not have arrived yet.
 	ackGrace, dataWait time.Duration
+	// abortFlush is how long an ABORT may take to go out before the process may end.
+	abortFlush time.Duration
 	// Of the sleep watcher (sleep.go): how often it looks, how far the wall clock must run ahead, and how soon a
 	// websocket must answer after a sleep.
 	watchEvery, sleptOver, probeWait time.Duration
@@ -76,7 +78,7 @@ var timesNow atomic.Pointer[times]
 func init() {
 	timesNow.Store(&times{ping: 10 * time.Second, silence: 20 * time.Second, beyondHold: 15 * time.Second,
 		firstTry: 250 * time.Millisecond, maxTry: 2 * time.Second, quietPause: 3 * time.Second, closeWait: 3 * time.Second,
-		ackGrace: time.Second, dataWait: 10 * time.Second,
+		ackGrace: time.Second, dataWait: 10 * time.Second, abortFlush: 500 * time.Millisecond,
 		watchEvery: 2 * time.Second, sleptOver: 5 * time.Second, probeWait: 5 * time.Second})
 }
 
@@ -152,7 +154,7 @@ func (k *keeper) run() {
 			// The server ended it (access lost, signed out, a transfer limit): final, never attached again. The
 			// server tells the device to drop its side.
 			k.finish(Classify(e), e)
-			k.rs.Abort()
+			k.abort()
 			return
 		}
 		if k.closing() && !k.s.gracefulEnd() {
@@ -230,10 +232,12 @@ func (k *keeper) pause(why string) bool {
 		if !attachAgain(e, unauthorized) {
 			k.d.notes.over(k, false)
 			k.finish(endKind(e, k.rs), e)
-			k.rs.Abort()
+			k.abort()
 			return false
 		}
-		last = e
+		if last == nil || time.Now().Before(deadline) {
+			last = e // not an attempt that the deadline cut short: it says nothing new
+		}
 		if !time.Now().Before(deadline) {
 			break
 		}
@@ -248,9 +252,58 @@ func (k *keeper) pause(why string) bool {
 	if last != nil {
 		msg = strings.TrimSuffix(msg, ".") + ": " + last.Message
 	}
-	k.finish(Passing, &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: msg})
-	k.rs.Abort()
+	if last != nil && last.Code == session.CodeWrongKey {
+		// The last attempts met another key than the device's: said as such, and final (a new connection would
+		// trust the key that the server names then).
+		k.finish(Final, &Error{Exit: ExitRefused, Code: session.CodeWrongKey, Message: msg})
+	} else {
+		k.finish(Passing, &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: msg})
+	}
+	k.abort()
 	return false
+}
+
+// dialBudget is the memory of this process's resumable streams: what they keep to send again, and their windows.
+// Each stream gives its part back when it ends.
+var dialBudget = session.NewBudget(session.DefaultDialMemory)
+
+// abort ends the stream at once, and waits a moment for its ABORT to go out to the device (the stream sends it in
+// the background): the process may end right after, and the device would hold the stream for its hold time.
+func (k *keeper) abort() {
+	ws := k.current()
+	before := ws.writes.Load()
+	attached := true
+	select {
+	case <-k.rs.Detached():
+		attached = false
+	default:
+	}
+	k.rs.Abort()
+	if !attached {
+		return
+	}
+	// ABORT is the last write of the stream, but the stream's writer may still be writing before it (a FIN): wait
+	// for a write after Abort and then a quiet moment, at most abortFlush.
+	limit := time.Now().Add(tm().abortFlush)
+	last, quietSince := before, time.Now()
+	for !ws.isClosed() && time.Now().Before(limit) {
+		time.Sleep(2 * time.Millisecond)
+		if n := ws.writes.Load(); n != last {
+			last, quietSince = n, time.Now()
+		} else if last != before && time.Since(quietSince) >= abortQuiet {
+			return
+		}
+	}
+}
+
+// abortQuiet is how long no write must follow the last one for ABORT to count as gone out.
+const abortQuiet = 30 * time.Millisecond
+
+// keyUnproven is an attempt to attach that met another key than the device's, named by the server or presented in
+// the handshake. Nothing was sent; it is a failed attempt, not an end: whoever relays the attachment can present any
+// key, and one forged attempt mustn't end the stream.
+func keyUnproven(message string) *Error {
+	return &Error{Exit: ExitRefused, Code: session.CodeWrongKey, Passing: true, Message: message}
 }
 
 // abortPaused ends a paused stream for Close: one quick attempt to attach, so that ABORT tells the device to close
@@ -260,7 +313,7 @@ func (k *keeper) abortPaused() {
 	_ = k.d.resume(ctx, k)
 	cancel()
 	k.finish(Closed, nil)
-	k.rs.Abort()
+	k.abort()
 }
 
 // finish says how the stream ended, once, before it is ended.
@@ -339,7 +392,7 @@ func (k *keeper) close() {
 		k.finishing()
 	case attached:
 		k.finish(Closed, nil)
-		k.rs.Abort() // ABORT: the device closes its side at once
+		k.abort() // ABORT: the device closes its side at once
 	default:
 		k.nudgeNow()
 		select {
@@ -347,7 +400,7 @@ func (k *keeper) close() {
 		case <-time.After(tm().closeWait):
 		}
 		k.finish(Closed, nil)
-		k.rs.Abort()
+		k.abort()
 	}
 }
 
@@ -369,12 +422,12 @@ func (k *keeper) finishing() {
 		switch {
 		case kept == 0 && waited >= tm().ackGrace:
 			k.finish(Closed, nil) // only the acknowledgement of the end may be lost: the device has every byte
-			k.rs.Abort()
+			k.abort()
 			return
 		case kept > 0 && waited >= tm().dataWait:
 			k.finish(Passing, &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: fmt.Sprintf(
 				"The last %d bytes sent to %s may not have arrived: the connection couldn't be continued.", kept, plain.Text(k.s.Info.ClientName))})
-			k.rs.Abort()
+			k.abort()
 			return
 		}
 	}
@@ -499,11 +552,13 @@ func (d *Device) resume(ctx context.Context, k *keeper) error {
 	switch {
 	case ans.ClientID != d.id:
 		_ = c.Close()
-		return otherDevice(d.id)
+		e := otherDevice(d.id)
+		e.Passing = true // a failed attempt, as another key
+		return e
 	case ans.Mode != "device" || ans.DeviceKey != k.peerKey:
 		// Never anything but the key of the first connection, encrypted to the device.
 		_ = c.Close()
-		return refusal(session.CodeWrongKey, "The server named another key for "+name+" than before. Nothing was sent to it.", false)
+		return keyUnproven("The server named another key for " + name + " than before. Nothing was sent to it.")
 	case ans.Resume < session.ResumeVersion:
 		_ = c.Close()
 		return &Error{Exit: ExitError, Code: codeResumeUnsupported, Message: "The Procy server can't continue connections now."}
@@ -512,14 +567,15 @@ func (d *Device) resume(ctx context.Context, k *keeper) error {
 	err = k.rs.Reattach(ctx, c, session.DialOptions{Key: d.key, PeerKey: k.peerKey, ALPN: session.ALPNPerson})
 	if err != nil {
 		_ = c.Close()
+		var wk *session.WrongKeyError
+		if errors.As(err, &wk) {
+			// Whatever answered didn't prove the key of the first connection. Nothing was sent to it; whoever relays
+			// the attachment can present any key, so this is a failed attempt, not an end.
+			return keyUnproven("What answered for " + name + " didn't prove the device's key, the one this connection " +
+				"began with. Nothing was sent to it.")
+		}
 		var r *session.Refused
-		if errors.As(err, &r) {
-			if r.Code == session.CodeWrongKey {
-				// What answered didn't prove the key of the first connection: final, as on a first connection.
-				// Nothing was sent to it (the handshake comes first).
-				return refusal(r.Code, "What answered for "+name+" didn't prove the device's key, the one this "+
-					"connection began with. Nothing was sent to it.", false)
-			}
+		if errors.As(err, &r) { // the device's refusal, inside TLS with the pinned key: the stream has ended
 			return refusal(r.Code, r.Message, false)
 		}
 		if e := c.endErr(); e != nil {

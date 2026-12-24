@@ -274,9 +274,17 @@ func (f *Forward) shut(why error) {
 		for _, l := range f.listeners {
 			_ = l.Close()
 		}
+		// At once: a connection that goes on after a break finishes for a moment when closed (its last
+		// acknowledgements, or ABORT to the device), each at the same time as the others.
+		var wg sync.WaitGroup
 		for _, c := range conns {
-			_ = c.Close()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = c.Close()
+			}()
 		}
+		wg.Wait()
 	})
 }
 

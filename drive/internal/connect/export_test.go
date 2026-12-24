@@ -11,7 +11,7 @@ func QuickResume(t testing.TB) {
 	old := timesNow.Load()
 	timesNow.Store(&times{ping: 100 * time.Millisecond, silence: 10 * time.Second, beyondHold: 300 * time.Millisecond,
 		firstTry: 20 * time.Millisecond, maxTry: 100 * time.Millisecond, quietPause: 200 * time.Millisecond, closeWait: time.Second,
-		ackGrace: 200 * time.Millisecond, dataWait: time.Second,
+		ackGrace: 200 * time.Millisecond, dataWait: time.Second, abortFlush: 500 * time.Millisecond,
 		watchEvery: 50 * time.Millisecond, sleptOver: time.Second, probeWait: 300 * time.Millisecond})
 	t.Cleanup(func() {
 		timesNow.Store(old)
@@ -51,3 +51,9 @@ func Sleep(d time.Duration) {
 	wallShift.d += d
 	wallShift.Unlock()
 }
+
+// BudgetUsed is the memory that resumable streams of this process hold now.
+func BudgetUsed() int64 { return dialBudget.Used() }
+
+// ExitNow closes the stream's websocket at once, as the end of the process does.
+func ExitNow(s *Stream) { _ = s.keep.current().ws.NetConn().Close() }

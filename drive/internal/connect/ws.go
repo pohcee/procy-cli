@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -62,6 +63,7 @@ type wsConn struct {
 	paused   string // the code of the server's last pause frame
 	closed   bool
 	wroteEOF bool
+	writes   atomic.Int64 // messages written: ABORT, the last one of a stream, is seen to have gone out
 }
 
 func newWSConn(ws *websocket.Conn) *wsConn {
@@ -273,6 +275,7 @@ func (c *wsConn) Write(p []byte) (int, error) {
 		}
 		n += len(part)
 		p = p[len(part):]
+		c.writes.Add(1)
 	}
 	return n, nil
 }
@@ -286,6 +289,13 @@ func (c *wsConn) CloseWrite() error {
 	}
 	c.wroteEOF = true
 	return c.ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"eof"}`))
+}
+
+// isClosed says if nothing more can be written: closed here, or broken.
+func (c *wsConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed || c.err != nil && !errors.Is(c.err, io.EOF)
 }
 
 func (c *wsConn) Close() error {

@@ -533,6 +533,7 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 	_, dial := sessionFuncs()
 	inner, err := dial(ctx, c, session.DialOptions{
 		Key: d.key, PeerKey: ans.DeviceKey, ALPN: session.ALPNPerson, Hello: session.Hello{Target: o.Target()}, Resume: offer,
+		Budget: dialBudget,
 	}, d.keyFP)
 	if err != nil {
 		_ = c.Close()

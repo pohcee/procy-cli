@@ -476,7 +476,9 @@ Connection to web-01 continued after 7 s.
   15 seconds more, a few tries a second at first and then every 2 seconds, spread out across computers.
 - Every new try is checked as a new connection: your sign-in, your access, the device not paused. A refusal ends the
   connection at once, as does the server's end (a sign-out, lost access, the transfer limit). The device must prove the
-  same key as before, and only you (this computer's key, with a secret the server never sees) can continue it.
+  same key as before, and only you (this computer's key, with a secret the server never sees) can continue it. A try
+  that meets another key sends nothing and counts as failed: the next tries go on, and if none works in time, procy
+  says that the key didn't match.
 - Ctrl+C, or the end of the program, ends a paused connection at once: procy tries for up to 3 seconds to tell the
   device to close its side; else the device closes it when its hold time ends.
 - It can't survive a restart of the device's Procy client or of procy itself; then the connection is lost, as below.
