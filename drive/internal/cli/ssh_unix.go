@@ -61,7 +61,8 @@ options:
 	}
 	if v != nil {
 		s.tell("ProxyCommand: %s", v.proxy)
-		return a.runUnixSSH(ctx, name, join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c), len(command) > 0)
+		a.offerKeys(ctx, v, s.verbose)
+		return a.runUnixSSH(ctx, name, v, join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c), len(command) > 0)
 	}
 
 	// A server too old for connections through a sign-in: a tunnel for this computer's address.
@@ -83,17 +84,17 @@ options:
 }
 
 // runUnixSSH runs ssh through connect. A shell for a person at a terminal is opened again, as a new one, after a
-// connection that was lost on its way (repeat.go); ssh runs as a child of procy then. Else ssh takes the place of procy,
+// connection that was lost on its way (repeat.go); ssh runs as a child of procy then. Else ssh runs once (sshVia.run),
 // and a command is never run twice: connect says that the connection was lost, and that the command may or may not
 // have finished.
-func (a *app) runUnixSSH(ctx context.Context, name string, args, env []string, command bool) error {
+func (a *app) runUnixSSH(ctx context.Context, name string, v *sshVia, args, env []string, command bool) error {
 	if command {
 		env = setEnv(env, commandEnv, "1")
 	}
 	if command || !repeats() || !interactive() {
-		return replaceSelf(args, env)
+		return v.run(args, env)
 	}
-	status, err := repeater{ctx: ctx, notes: a.err, run: runAttached, again: newShells(name)}.do(args, env)
+	status, err := v.repeat(repeater{ctx: ctx, notes: a.err, again: newShells(name)}, args, env)
 	if err != nil {
 		return err
 	}

@@ -38,9 +38,17 @@ sh -c "$p" </dev/null >"$FAKE_DIR/out.$n" 2>>"$FAKE_DIR/proxy.err" || exit 255
 // repeating is a device erp-gateway whose port 22 holds the first connections until the test ends them, and ends the
 // later ones itself; ssh, scp and rsync are fakeSSH. It returns the server's connect part and the directory.
 func repeating(t *testing.T, holdFirst int) (*fakeserver.Connect, string) {
+	return repeatingWith(t, holdFirst, nil)
+}
+
+// repeatingWith is repeating, with more set up on the server.
+func repeatingWith(t *testing.T, holdFirst int, more func(*fakeserver.Server, *fakeserver.API)) (*fakeserver.Connect, string) {
 	s, api := setup(t)
 	signIn(t, s)
 	useSession(t)
+	if more != nil {
+		more(s, api)
+	}
 	c := s.Connect(api)
 	t.Cleanup(c.CloseAll)
 	s.Mux.HandleFunc("/api/v1/clients/{id}/ssh-username", func(w http.ResponseWriter, _ *http.Request) {

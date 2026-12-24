@@ -260,6 +260,12 @@ The username is the one of the client's default SSH credential, or else its `ssh
 only the vault entry). `procy-scp`, `procy-rsync`, `procy-sshfs` and `procy-tunnel` use the same one. Only the username
 comes from the server: you sign in with the SSH keys on your machine, and saved passwords and keys are not used.
 
+On Linux and macOS, signed in with `procy login` to a server that can sign with them, `procy ssh`, `procy scp` and
+`procy rsync` also offer the SSH keys of your Procy account that are allowed for the CLI: before those of your own agent,
+through an agent of procy that `ssh` gets as its `IdentityAgent`. The server signs; the private keys never leave it. A key
+with a passphrase asks for it on the terminal, once per command. `PROCY_SSH_KEYS=0` turns this off; `procy ssh -v` says
+what happens. (Not `procy sshfs`, which stays after procy has ended, and not yet on Windows.)
+
 ### procy-rdp
 
 Open this computer's own remote desktop program on a client connected to the Procy server.

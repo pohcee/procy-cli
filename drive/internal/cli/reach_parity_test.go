@@ -129,7 +129,8 @@ func (p reachCall) run(t *testing.T, command, program string) reachResult {
 	}
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=" + bin, "HOME=" + home, "STUB_LOG_DIR=" + logs, "STUBS=" + stubs, "TMPDIR=" + dir, "LANG=C.UTF-8",
-		"PROCY_DRIVE_PROGRAM=" + filepath.Join(stubs, "procy-drive")}
+		"PROCY_DRIVE_PROGRAM=" + filepath.Join(stubs, "procy-drive"),
+		envSSHKeys + "=0"} // the SSH keys stored in Procy are new (sshkeys_unix_test.go)
 	if !p.session {
 		cmd.Env = append(cmd.Env, "PROCY_HOST=new.example", "PROCY_CREDENTIALS=newuser:newpass")
 	}

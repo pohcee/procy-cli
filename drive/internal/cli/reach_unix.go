@@ -99,6 +99,10 @@ type sshVia struct {
 	user, host string
 	proxy      string
 	port       int
+	// Through connect: the sign-in and the device, for the stored SSH keys; and their agent, when they are offered.
+	login *people.Login
+	id    string
+	keys  *keyAgent
 }
 
 // shQuote quotes a word for the shell that runs a ProxyCommand, with % doubled, as ssh expands %h and the like.
@@ -248,7 +252,7 @@ func proxyVia(ctx context.Context, l *people.Login, program, org, scheme, id, na
 	if strings.ContainsFunc(id, unicode.IsControl) {
 		return nil, people.Failf("The id of %s has a control character: %s.", name, people.Printable(id))
 	}
-	return &sshVia{user: user, host: (&device{id: id}).hostAlias(), proxy: sshProxyCommand(program, org, scheme, id)}, nil
+	return &sshVia{user: user, host: (&device{id: id}).hostAlias(), proxy: sshProxyCommand(program, org, scheme, id), login: l, id: id}, nil
 }
 
 // viaTunnel is the way through a tunnel.
@@ -280,10 +284,36 @@ func (v *sshVia) target() string { return v.user + "@" + v.host }
 
 // options are those of ssh and scp for a way; portFlag is for the port of a tunnel. Host keys aren't checked.
 func (v *sshVia) options(portFlag string) []string {
+	var o []string
 	if v.proxy != "" {
-		return []string{"-o", "ProxyCommand=" + v.proxy, "-o", "HostKeyAlias=" + v.host}
+		o = []string{"-o", "ProxyCommand=" + v.proxy, "-o", "HostKeyAlias=" + v.host}
+	} else {
+		o = []string{portFlag, strconv.Itoa(v.port)}
 	}
-	return []string{portFlag, strconv.Itoa(v.port)}
+	if v.keys != nil {
+		o = append(o, "-o", "IdentityAgent="+v.keys.socket())
+	}
+	return o
+}
+
+// run runs ssh, scp or rsync for a way once: in the place of this program, or, while it offers stored keys, as its
+// child.
+func (v *sshVia) run(args, env []string) error {
+	if v.keys == nil {
+		return replaceSelf(args, env)
+	}
+	defer v.keys.close()
+	return runChild(args, env)
+}
+
+// repeat runs ssh, scp or rsync for a way as a child, and again as r says (repeat.go). The agent of the stored keys
+// stays up across the runs, and is closed at the end.
+func (v *sshVia) repeat(r repeater, args, env []string) (int, error) {
+	if v.keys != nil {
+		defer v.keys.close()
+	}
+	r.run = runAttached
+	return r.do(args, env)
 }
 
 // noHostKeys are the options of SSH for not checking host keys, and for saying nothing about that.
@@ -322,9 +352,9 @@ func (c copying) run(ctx context.Context, w io.Writer, doing string, options []s
 	}
 	_, _ = fmt.Fprintf(w, "%s: %s from %s to %s\n", options[0], doing, from, to)
 	if v.proxy == "" || !repeats() {
-		return replaceSelf(append(options, src, dst), env)
+		return v.run(append(options, src, dst), env)
 	}
-	status, err := repeater{ctx: ctx, notes: w, run: runAttached, again: copies(doing, unrepeatable(c.local, c.path))}.do(append(options, src, dst), env)
+	status, err := v.repeat(repeater{ctx: ctx, notes: w, again: copies(doing, unrepeatable(c.local, c.path))}, append(options, src, dst), env)
 	if err != nil {
 		return err
 	}
