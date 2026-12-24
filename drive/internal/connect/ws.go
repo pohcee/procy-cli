@@ -255,6 +255,13 @@ func (c *wsConn) Close() error {
 	return nil
 }
 
+// readErr is why reading the websocket ended, or nil while it goes on.
+func (c *wsConn) readErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
 // endErr returns the end the server sent, or nil.
 func (c *wsConn) endErr() *Error {
 	c.mu.Lock()

@@ -143,10 +143,12 @@ type ConnectDevice struct {
 	Org       string
 	Encrypted bool // it said ConnectVersion 1 and its key
 	Online    bool
-	Key       string           // its fingerprint
-	Tunnels   []map[string]any // its port tunnels, as the server lists them
-	TunnelQ   []url.Values     // the tunnel requests
-	key       session.Key
+	// DisconnectedAt is since when it is offline, as GET /clients/{id} says it; nil says nothing.
+	DisconnectedAt *time.Time
+	Key            string           // its fingerprint
+	Tunnels        []map[string]any // its port tunnels, as the server lists them
+	TunnelQ        []url.Values     // the tunnel requests
+	key            session.Key
 }
 
 // NewTLS starts a server with TLS, at https://127.0.0.1:PORT; CAFile has its certificate.
@@ -219,18 +221,20 @@ type Connect struct {
 	// every one, "off" none, "list" those with an IP list of entries no wider than /8 (IPv4) or /32 (IPv6);
 	// "unknown" is a setting the server couldn't read.
 	PublicPorts string
+	// Port22 is the port on this computer that the devices' port 22 leads to, for SSH; 0 is 22.
+	Port22 int
 	// RefusesServer is a device that refuses connections made by the server ([connections] accept_from_server).
 	RefusesServer bool
 	// Denied is a device id of the organization that the person may not see: GET /clients/{id} answers 403, as
 	// the server does.
 	Denied    string
-	open      map[*websocket.Conn]struct{}
+	open      map[*websocket.Conn]func(code string) // each sends an end with the code, and closes
 	listeners []net.Listener
 }
 
 // Connect adds procy connect to the server, with the device erp-gateway (p1) in o1, updated and online.
 func (s *Server) Connect(a *API) *Connect {
-	c := &Connect{s: s, api: a, Devices: map[string]*ConnectDevice{}, open: map[*websocket.Conn]struct{}{}}
+	c := &Connect{s: s, api: a, Devices: map[string]*ConnectDevice{}, open: map[*websocket.Conn]func(string){}}
 	c.AddDevice("p1", "erp-gateway", "o1", true)
 	s.Mux.HandleFunc("/api/v1/connect", c.preflight)
 	s.Mux.HandleFunc("/api/v1/ws/connect", c.socket)
@@ -242,6 +246,9 @@ func (s *Server) Connect(a *API) *Connect {
 	s.Mux.HandleFunc("PUT /api/v1/clients/{id}/tunnels", c.tunnel)
 	return c
 }
+
+// API is the rest of the server.
+func (c *Connect) API() *API { return c.api }
 
 // Change lets a test change the server while it is used.
 func (c *Connect) Change(f func()) {
@@ -284,6 +291,20 @@ func (c *Connect) OpenSockets() int {
 	return len(c.open)
 }
 
+// EndAll ends every open connection with an end frame of this code, as the server does when the device's
+// connection breaks (device_gone) or it stops (server_stopping).
+func (c *Connect) EndAll(code string) {
+	c.mu.Lock()
+	var ends []func(string)
+	for _, end := range c.open {
+		ends = append(ends, end)
+	}
+	c.mu.Unlock()
+	for _, end := range ends {
+		end(code)
+	}
+}
+
 // CloseAll ends every websocket.
 func (c *Connect) CloseAll() {
 	c.mu.Lock()
@@ -314,6 +335,8 @@ var messages = map[string]string{
 	"unreachable":        "The device can't reach the target.",
 	"limit":              "Too many connections.",
 	"signed_out":         "You signed out.",
+	"device_gone":        "The device is gone.",
+	"server_stopping":    "The server is stopping.",
 	"device_refuses":     "erp-gateway doesn't accept connections from people's procy (its [connections] accept_people setting).",
 }
 
@@ -360,6 +383,9 @@ func (c *Connect) client(w http.ResponseWriter, r *http.Request) {
 			state = "disconnected"
 		}
 		out := map[string]any{"id": d.ID, "name": d.Name, "connection_state": state, "tunnels": append([]map[string]any{}, d.Tunnels...)}
+		if d.DisconnectedAt != nil {
+			out["disconnected_at"] = d.DisconnectedAt.UTC().Format(time.RFC3339)
+		}
 		c.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": out})
 		return
@@ -525,9 +551,9 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 
 func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
-	if c.Foreign != 0 {
+	if foreign := c.Foreign; foreign != 0 {
 		c.mu.Unlock()
-		w.WriteHeader(c.Foreign)
+		w.WriteHeader(foreign)
 		return
 	}
 	if c.Old {
@@ -550,6 +576,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		refuseJSON(w, cmpInt(c.HTTPStatus, 403), c.RefuseSocket, cmpStr(c.RefuseMessage, messages[c.RefuseSocket]))
 		return
 	}
+	online, port22 := d.Online, c.Port22
 	refuse, serverMode, lieKey, lieTarget, end := c.RefuseSocket, c.ServerMode, cmpStr(c.LieKey, c.NamedKey), c.LieTarget, c.End
 	halfClose := !c.NoHalfClose
 	lieText, lieID, nodeOld, refuseMessage := c.LieText, c.LieID, c.PreflightReason == "node_old", c.RefuseMessage
@@ -559,15 +586,6 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	c.mu.Lock()
-	c.open[ws] = struct{}{}
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.open, ws)
-		c.mu.Unlock()
-		_ = ws.Close()
-	}()
 	var writing sync.Mutex
 	send := func(kind int, b []byte) error {
 		writing.Lock()
@@ -578,13 +596,38 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(v)
 		return send(websocket.TextMessage, b)
 	}
+	c.mu.Lock()
+	c.open[ws] = func(code string) {
+		_ = sendJSON(map[string]any{"type": "end", "code": code, "message": messages[code]})
+		writing.Lock()
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+		writing.Unlock()
+		_ = ws.NetConn().Close()
+	}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.open, ws)
+		c.mu.Unlock()
+		_ = ws.Close()
+	}()
 	host := q.Get("host")
 	if host == "" {
 		host = "127.0.0.1"
 	}
 	target := net.JoinHostPort(host, q.Get("port"))
+	// where a target is reached: port 22 is Port22
+	reach := func(t string) string {
+		if h, p, err := net.SplitHostPort(t); err == nil && p == "22" && port22 != 0 {
+			return net.JoinHostPort(h, strconv.Itoa(port22))
+		}
+		return t
+	}
 	device := d.Encrypted && q.Get("key") != "" && !serverMode
 	e2e := q.Get("end_to_end") == "1"
+	if refuse == "" && !online {
+		refuse = "device_offline" // the server knows it isn't connected
+	}
 	if refuse == "" && e2e && !d.Encrypted {
 		refuse = "device_old"
 		if nodeOld { // the device's node can't open sessions, as the real server says
@@ -621,7 +664,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 					return nil
 				},
 				Dial: func(ctx context.Context, t string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", t)
+					return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", reach(t))
 				},
 			}
 			var inner session.Conn
@@ -652,7 +695,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		default:
 			answer["reason"] = "node_old"
 		}
-		up, err := net.DialTimeout("tcp", target, 10*time.Second) //nolint:gosec // a test server dials the target its test chose
+		up, err := net.DialTimeout("tcp", reach(target), 10*time.Second) //nolint:gosec // a test server dials the target its test chose
 		if err != nil {
 			_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": "unreachable", "message": messages["unreachable"]})
 			return

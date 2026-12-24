@@ -107,6 +107,7 @@ type Device struct {
 	info  Info // of the preflight
 	key   session.Key
 	keyFP string
+	seen  seen // when it was last reached, or online
 }
 
 // Check asks the server whether the person may connect to the device (the preflight); it touches no device. With
@@ -156,7 +157,11 @@ func Prepare(ctx context.Context, a *auth.Auth, o Options) (*Device, error) {
 	if err != nil {
 		return nil, &Error{Exit: ExitError, Code: "person_key", Message: err.Error()}
 	}
-	return &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp}, nil
+	d := &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp}
+	if info.Online {
+		d.seen.mark()
+	}
+	return d, nil
 }
 
 // Info is what the preflight said.
@@ -216,7 +221,7 @@ func resolve(ctx context.Context, a *auth.Auth, o Options) (string, error) {
 	for {
 		s, err := a.Server(ctx)
 		if err != nil {
-			return "", &Error{Exit: ExitError, Code: "unauthorized", Message: err.Error()}
+			return "", signInError(err, false)
 		}
 		d, err := FindDevice(ctx, a, s, o.Device)
 		if api.Status(err) == http.StatusUnauthorized {
@@ -226,18 +231,46 @@ func resolve(ctx context.Context, a *auth.Auth, o Options) (string, error) {
 			return "", &Error{Exit: ExitRefused, Code: "unauthorized", Message: capital(a.Why().Error()) + "."}
 		}
 		if err != nil {
-			if api.Status(err) != 0 {
-				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()) + "."}
+			if status := api.Status(err); status != 0 {
+				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()) + ".", Passing: passingStatus(status)}
 			}
 			var pe *netcfg.ProxyError
 			var ce *netcfg.CertError
-			if errors.As(err, &pe) || errors.As(err, &ce) || strings.HasPrefix(err.Error(), "can't reach") {
+			if errors.As(err, &pe) || errors.As(err, &ce) {
 				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error())}
+			}
+			if strings.HasPrefix(err.Error(), "can't reach") {
+				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()), Passing: true}
 			}
 			return "", &Error{Exit: ExitRefused, Code: "no_access", Message: capital(err.Error()) + "."}
 		}
 		return d.ID, nil
 	}
+}
+
+// signInError is an error of the sign-in's header: a session that is over or unreadable, or another server's, is
+// unauthorized; the server or the network failing while a token of the organization is made isn't.
+func signInError(err error, refused bool) *Error {
+	status := api.Status(err)
+	var pe *netcfg.ProxyError
+	var ce *netcfg.CertError
+	switch {
+	case errors.Is(err, auth.ErrSignedOut), status == http.StatusUnauthorized:
+	case errors.As(err, &pe), errors.As(err, &ce):
+		return &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error())}
+	case passingStatus(status), status == 0 && strings.Contains(err.Error(), "can't reach"):
+		return &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()) + ".", Passing: true}
+	}
+	exit := ExitRefused
+	if !refused {
+		exit = ExitError
+	}
+	return &Error{Exit: exit, Code: "unauthorized", Message: capital(err.Error()) + "."}
+}
+
+// passingStatus tells whether an HTTP status of the server may pass: it is restarting, or too busy for a moment.
+func passingStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status >= 500 && status != http.StatusNotImplemented
 }
 
 func capital(s string) string {
@@ -252,7 +285,7 @@ func request(ctx context.Context, a *auth.Auth, do func(http.Header) (*http.Resp
 	for again := true; ; again = false {
 		h, err := a.Header(ctx)
 		if err != nil {
-			return nil, &Error{Exit: ExitRefused, Code: "unauthorized", Message: capital(err.Error()) + "."}
+			return nil, signInError(err, true)
 		}
 		h.Set("User-Agent", "procy-cli")
 		res, err := do(h)
@@ -339,6 +372,8 @@ func httpRefusal(a *auth.Auth, status int, b []byte, endToEnd bool) *Error {
 		code, message = "unauthorized", capital(a.Why().Error())+"."
 	case code == "" && status == http.StatusTooManyRequests:
 		code = "transfer_limit"
+	case code == "" && passingStatus(status):
+		code = "server_error" // the server failed, it didn't refuse
 	case code == "":
 		code = "forbidden"
 	}
@@ -361,7 +396,7 @@ func networkError(host string, err error) *Error {
 	if errors.As(err, &u) {
 		err = u.Err
 	}
-	return &Error{Exit: ExitError, Code: CodeNetwork, Message: fmt.Sprintf("Can't reach %s: %v", host, err)}
+	return &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: fmt.Sprintf("Can't reach %s: %v", host, err)}
 }
 
 // Stream is one connection. It is a net.Conn without deadlines; CloseWrite ends this computer's direction.
@@ -455,6 +490,7 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		}
 		c.start()
 		s := &Stream{Info: info, ws: c, conn: c, plain: !ans.HalfClose}
+		d.seen.mark()
 		d.tell(info)
 		return s, nil
 	case "device":
@@ -490,10 +526,16 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, &Error{Exit: ExitError, Code: CodeNetwork, Message: "The encrypted connection to " + info.ClientName +
+		// The websocket broke during the setup: another try may get through. A failed check of the device's key
+		// isn't passing: it is never tried again.
+		broke := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)
+		var ne net.Error
+		broke = broke || errors.As(err, &ne)
+		return nil, &Error{Exit: ExitError, Code: CodeNetwork, Passing: broke, Message: "The encrypted connection to " + info.ClientName +
 			" didn't open: " + err.Error()}
 	}
 	s := &Stream{Info: info, ws: c, conn: inner}
+	d.seen.mark()
 	d.tell(info)
 	return s, nil
 }
