@@ -119,6 +119,7 @@ func (a *app) connect(ctx context.Context, p *params) error {
 	o.Out = a.err
 	// ssh ends its ProxyCommand with SIGHUP: the connection is closed as for Ctrl+C, so that a paused one ends on the
 	// device at once instead of being held there.
+	outer := ctx
 	ctx, stopHangUp := signal.NotifyContext(ctx, syscall.SIGHUP)
 	defer stopHangUp()
 	// Only the opening is tried again: once a byte has passed, a lost connection ends this one (procy ssh, scp and
@@ -136,7 +137,18 @@ func (a *app) connect(ctx context.Context, p *params) error {
 	}
 	reportLine("open")
 	defer func() { _ = s.Close() }()
-	err = pipe(ctx, s, a.in, a.out)
+	sent, err := pipe(ctx, s, a.in, a.out)
+	if s.Resumable() {
+		// The device's side ended. A program such as ssh ends its side a moment later: then the stream ends
+		// cleanly, after its last acknowledgements (for a moment at most, also when its way is down just then).
+		if err == nil {
+			select {
+			case <-sent:
+			case <-time.After(time.Second):
+			}
+		}
+		_ = s.Close()
+	}
 	kind, e := s.End()
 	if ctx.Err() != nil {
 		kind, e = connect.Closed, nil
@@ -144,6 +156,9 @@ func (a *app) connect(ctx context.Context, p *params) error {
 	reportEnd(true, kind, e)
 	if kind == connect.Passing {
 		return &connect.Error{Exit: connect.ExitError, Code: e.Code, Message: lostMessage(s.Info.ClientName, e.Message)}
+	}
+	if ctx.Err() != nil && outer.Err() == nil {
+		return nil // SIGHUP: ssh is done with its ProxyCommand
 	}
 	return err
 }
@@ -157,12 +172,15 @@ func connectError(err error) *connect.Error {
 	return nil
 }
 
-// pipe copies in to s and s to out, until s ends: an end of in only ends this computer's direction.
+// pipe copies in to s and s to out, until s ends: an end of in only ends this computer's direction. sent is closed
+// when in has ended and s was told so.
 func pipe(ctx context.Context, s interface {
 	io.ReadWriteCloser
 	CloseWrite() error
-}, in io.Reader, out io.Writer) error {
+}, in io.Reader, out io.Writer) (sent <-chan struct{}, err error) {
+	wrote := make(chan struct{})
 	go func() {
+		defer close(wrote)
 		_, _ = io.Copy(s, in)
 		_ = s.CloseWrite()
 	}()
@@ -173,9 +191,9 @@ func pipe(ctx context.Context, s interface {
 	}()
 	select {
 	case err := <-done:
-		return err
+		return wrote, err
 	case <-ctx.Done():
 		_ = s.Close()
-		return ctx.Err()
+		return wrote, ctx.Err()
 	}
 }

@@ -11,6 +11,7 @@ func QuickResume(t testing.TB) {
 	old := timesNow.Load()
 	timesNow.Store(&times{ping: 100 * time.Millisecond, silence: 10 * time.Second, beyondHold: 300 * time.Millisecond,
 		firstTry: 20 * time.Millisecond, maxTry: 100 * time.Millisecond, quietPause: 200 * time.Millisecond, closeWait: time.Second,
+		ackGrace: 200 * time.Millisecond, dataWait: time.Second,
 		watchEvery: 50 * time.Millisecond, sleptOver: time.Second, probeWait: 300 * time.Millisecond})
 	t.Cleanup(func() {
 		timesNow.Store(old)

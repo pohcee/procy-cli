@@ -59,9 +59,13 @@ type times struct {
 	firstTry, maxTry time.Duration
 	// quietPause is how long a pause is said nothing about.
 	quietPause time.Duration
-	// closeWait bounds what Close does for a paused stream: one attempt to attach, to end it with ABORT, or the
-	// last acknowledgements of a stream that ended cleanly.
+	// closeWait bounds what Close does for a paused stream that didn't end both directions: one attempt to attach,
+	// to end it with ABORT.
 	closeWait time.Duration
+	// After the program ended both directions: ackGrace is how long Close waits for the stream's last
+	// acknowledgements when every byte written is known to have arrived (only an acknowledgement of the end is in
+	// doubt); dataWait how long when bytes written may not have arrived yet.
+	ackGrace, dataWait time.Duration
 	// Of the sleep watcher (sleep.go): how often it looks, how far the wall clock must run ahead, and how soon a
 	// websocket must answer after a sleep.
 	watchEvery, sleptOver, probeWait time.Duration
@@ -72,6 +76,7 @@ var timesNow atomic.Pointer[times]
 func init() {
 	timesNow.Store(&times{ping: 10 * time.Second, silence: 20 * time.Second, beyondHold: 15 * time.Second,
 		firstTry: 250 * time.Millisecond, maxTry: 2 * time.Second, quietPause: 3 * time.Second, closeWait: 3 * time.Second,
+		ackGrace: time.Second, dataWait: 10 * time.Second,
 		watchEvery: 2 * time.Second, sleptOver: 5 * time.Second, probeWait: 5 * time.Second})
 }
 
@@ -328,14 +333,10 @@ func (k *keeper) close() {
 	}
 	switch {
 	case k.s.gracefulEnd():
-		// Both directions ended here: the stream finishes by itself, perhaps after a cut. Wait for it a moment.
+		// Both directions ended here: the stream finishes by itself, perhaps after a cut, while the keeper attaches
+		// it again. The program doesn't wait for that long.
 		_ = k.rs.Close()
-		select {
-		case <-k.rs.Done():
-		case <-time.After(tm().closeWait):
-			k.finish(Closed, nil)
-			k.rs.Abort()
-		}
+		k.finishing()
 	case attached:
 		k.finish(Closed, nil)
 		k.rs.Abort() // ABORT: the device closes its side at once
@@ -347,6 +348,35 @@ func (k *keeper) close() {
 		}
 		k.finish(Closed, nil)
 		k.rs.Abort()
+	}
+}
+
+// finishing waits a moment for a stream whose program ended both directions: for its last acknowledgements while
+// every byte written has arrived (ackGrace), longer while bytes written may not have arrived yet (dataWait). Then it
+// ends the stream: a clean end, unless written bytes are still in doubt.
+func (k *keeper) finishing() {
+	began := time.Now()
+	t := time.NewTicker(20 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-k.rs.Done():
+			return
+		case <-t.C:
+		}
+		kept := k.rs.Stats().Kept
+		waited := time.Since(began)
+		switch {
+		case kept == 0 && waited >= tm().ackGrace:
+			k.finish(Closed, nil) // only the acknowledgement of the end may be lost: the device has every byte
+			k.rs.Abort()
+			return
+		case kept > 0 && waited >= tm().dataWait:
+			k.finish(Passing, &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: fmt.Sprintf(
+				"The last %d bytes sent to %s may not have arrived: the connection couldn't be continued.", kept, plain.Text(k.s.Info.ClientName))})
+			k.rs.Abort()
+			return
+		}
 	}
 }
 

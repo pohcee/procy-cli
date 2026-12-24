@@ -437,3 +437,63 @@ func TestResumeErrorsAreErrors(t *testing.T) {
 	var e *connect.Error
 	require.True(t, errors.As(rerr, &e) || errors.As(err, &e), "an Error: %v %v", err, rerr)
 }
+
+// The program ends both directions exactly while the way is down: Close returns promptly and the end is clean when
+// every byte written has arrived (only the last acknowledgement is lost).
+func TestResumeCleanEndWhileDown(t *testing.T) {
+	r := newResumeRig(t)
+	s := r.open(fakeserver.EchoServer(t))
+	echo(t, s, "x")
+	require.NoError(t, s.CloseWrite())
+	_, err := io.ReadAll(s)
+	require.NoError(t, err)
+	r.c.Change(func() { r.c.ResumeRefuse = "server_error" })
+	r.c.CutAll()
+	began := time.Now()
+	require.NoError(t, s.Close())
+	require.Less(t, time.Since(began), time.Second)
+	kind, e := s.End()
+	require.Equal(t, connect.Closed, kind, e)
+}
+
+// Bytes written that may not have arrived are waited for a little longer; if they can't be sent, the end isn't
+// clean. When the way comes back meanwhile, they arrive and it is.
+func TestResumeWrittenBytesAtTheEnd(t *testing.T) {
+	for _, back := range []bool{false, true} {
+		t.Run(map[bool]string{false: "the way stays down", true: "the way comes back"}[back], func(t *testing.T) {
+			r := newResumeRig(t)
+			got := make(chan int, 1)
+			release := make(chan struct{})
+			port := fakeserver.TargetServer(t, func(c *net.TCPConn) {
+				_ = c.CloseWrite() // answers nothing, reads later
+				<-release
+				n, _ := io.Copy(io.Discard, c)
+				got <- int(n)
+			})
+			s := r.open(port)
+			_, err := io.ReadAll(s)
+			require.NoError(t, err)
+			r.c.Change(func() { r.c.ResumeRefuse = "server_error" })
+			r.c.FreezeAll() // nothing written now arrives
+			_, err = s.Write(bytes.Repeat([]byte("d"), 100<<10))
+			require.NoError(t, err)
+			require.NoError(t, s.CloseWrite())
+			r.c.CutAll()
+			close(release)
+			if back {
+				time.AfterFunc(300*time.Millisecond, func() { r.c.Change(func() { r.c.ResumeRefuse = "" }) })
+			}
+			began := time.Now()
+			require.NoError(t, s.Close())
+			require.Less(t, time.Since(began), 2*time.Second)
+			kind, e := s.End()
+			if back {
+				require.Equal(t, connect.Closed, kind, e)
+				require.Equal(t, 100<<10, <-got)
+				return
+			}
+			require.Equal(t, connect.Passing, kind)
+			require.Contains(t, e.Message, "may not have arrived")
+		})
+	}
+}
