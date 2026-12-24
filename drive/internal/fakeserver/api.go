@@ -18,6 +18,7 @@ type API struct {
 	Devices     map[string][]map[string]string // by organization
 	Credentials []map[string]any
 	NoDrives    bool
+	SSHKeys     bool     // the capability ssh_key_signing
 	Login       []string // the codes to answer a login with, before it is approved
 	Revoked     []string
 	minted      int
@@ -69,7 +70,11 @@ func (s *Server) API() *API {
 		return 0
 	}
 	handle("/status", false, func(w http.ResponseWriter, _ *http.Request, _ string) {
-		answer(w, map[string]any{"capabilities": map[string]bool{"drives": !a.NoDrives}})
+		capabilities := map[string]bool{"drives": !a.NoDrives}
+		if a.SSHKeys {
+			capabilities["ssh_key_signing"] = true
+		}
+		answer(w, map[string]any{"capabilities": capabilities})
 	})
 	handle("/me", false, func(w http.ResponseWriter, _ *http.Request, _ string) {
 		answer(w, map[string]string{"username": "user"})

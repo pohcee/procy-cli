@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 )
 
 // asProcy has TestMain run this test program as procy.
@@ -27,8 +29,16 @@ func init() {
 
 // reached is a server with the device nas (c1), and programs that stand in for the others.
 func reached(t *testing.T, programs map[string]string) (dir string, start func(args ...string) (*exec.Cmd, *strings.Builder)) {
+	return reachedWith(t, programs, nil)
+}
+
+// reachedWith is reached, with more of the server.
+func reachedWith(t *testing.T, programs map[string]string, more func(*fakeserver.Server, *fakeserver.API)) (dir string, start func(args ...string) (*exec.Cmd, *strings.Builder)) {
 	s, api := setup(t)
 	signIn(t, s)
+	if more != nil {
+		more(s, api)
+	}
 	t.Cleanup(s.Connect(api).CloseAll)
 	s.Mux.HandleFunc("/api/v1/clients/{id}/ssh-username", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"data":{"username":"ubuntu"}}`))

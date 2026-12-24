@@ -59,7 +59,8 @@ options:
 	}
 	if v != nil {
 		s.tell("ProxyCommand: %s", v.proxy)
-		return replaceSelf(join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c))
+		a.offerKeys(ctx, v, s.verbose)
+		return v.run(join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c))
 	}
 
 	// A server too old for connections through a sign-in: a tunnel for this computer's address.

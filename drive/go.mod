@@ -8,6 +8,7 @@ require (
 	github.com/pohcee/procy-server/share/session v0.1.0
 	github.com/stretchr/testify v1.12.1
 	github.com/winfsp/cgofuse v1.6.1-0.20260531120352-2fa812d1bdc7
+	golang.org/x/crypto v0.58.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.47.0
 )
