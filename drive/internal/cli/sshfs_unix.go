@@ -41,6 +41,7 @@ func (a *app) unixSSHFS(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// No SSH keys stored in Procy (sshkeys_unix.go): sshfs stays after procy has ended, and their agent would not.
 	options := v.options("-p")
 	if v.proxy != "" { // sshfs splits -o at commas; a backslash escapes
 		options[1] = strings.NewReplacer(`\`, `\\`, ",", `\,`).Replace(options[1])

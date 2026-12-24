@@ -51,6 +51,7 @@ func (a *app) unixRsync(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	a.offerKeys(ctx, v, false)
 	options := []string{"rsync", "-a", "--info=progress2"}
 	if remove {
 		options = append(options, "--delete")
