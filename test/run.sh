@@ -1332,7 +1332,7 @@ assert_contains "it says which organization wasn't searched and why" "$ERR" "Som
 assert_not_contains "it doesn't claim that the client doesn't exist" "$ERR" "Unable to find"
 assert_eq "a token request is sent once" 2 "$(grep -c "^${MINT}" <<<"$CURL_LOG")"
 run STUB_FLAKY="${MINT}" STUB_FLAKY_SEQ=ok,503 "$P" tunnel far2
-assert_contains "a client found while another organization failed is still reported" "$ERR" "it is in Beta (o2). To use it, pass --org o2"
+assert_contains "a client found while another organization failed is still reported" "$ERR" "$(if [ -n "${PROCY_TEST_BASH:-}" ]; then echo "it is in Beta (o2). To use it, pass --org o2"; else echo "using the one in Beta (o2)"; fi)"
 assert_contains "with the organization that wasn't searched" "$ERR" "could not be searched (Gamma (o3): HTTP 503"
 for code in 401 423 429; do
     run STUB_FLAKY="${MINT}" STUB_FLAKY_SEQ=$code "$P" tunnel far2
@@ -1341,7 +1341,7 @@ for code in 401 423 429; do
 done
 LOOKUP="GET https://srv.example/api/v1/clients?filter*"
 run STUB_FLAKY="$LOOKUP" STUB_FLAKY_SEQ=ok,e52,cut,ok "$P" tunnel far2
-assert_contains "a passing failure of the search itself is tried again" "$ERR" "it is in Beta (o2). To use it, pass --org o2"
+assert_contains "a passing failure of the search itself is tried again" "$ERR" "$(if [ -n "${PROCY_TEST_BASH:-}" ]; then echo "it is in Beta (o2). To use it, pass --org o2"; else echo "using the one in Beta (o2)"; fi)"
 assert_not_contains "and then every organization was searched" "$ERR" "could not be searched"
 run STUB_FLAKY="$LOOKUP" STUB_FLAKY_SEQ=ok,e7 "$P" tunnel far2
 assert_contains "a lasting failure names every organization that wasn't searched" "$ERR" "(Beta (o2): no answer, curl error 7, Gamma (o3): no answer, curl error 7)"
@@ -1361,6 +1361,7 @@ run STUB_FLAKY="GET */me/organizations" STUB_FLAKY_SEQ=429 "$P" --org Nope clien
 assert_eq "a refused list of organizations is asked for once" 1 "$(grep -c '/me/organizations' <<<"$CURL_LOG")"
 assert_contains "and is the error shown" "$ERR" "(HTTP 429)"
 assert_not_contains "not a missing membership" "$ERR" "not a member"
+if bash_only "asking before another organization's client"; then
 run "$P" tunnel far2
 assert_eq "without a terminal, a client only in another organization is not used" 1 "$RC"
 assert_contains "the error names the organization and --org" "$ERR" "Client 'far2' is not in Acme (o1); it is in Beta (o2). To use it, pass --org o2"
@@ -1402,6 +1403,29 @@ if command -v script >/dev/null 2>&1; then
     assert_contains "and so does the ProxyCommand" "$SSH_LOG" "ProxyCommand='${STUBS}/procy-drive' --org 'o2' connect --stdio --scheme ssh -- 'c1' 22"
 else
     echo "skip interactive cross-organization tests (no script(1))"
+fi
+fi
+if go_only "another organization's client is used and said so"; then
+    run "$P" tunnel far2
+    assert_eq "a client only in another organization is used" 0 "$RC"
+    assert_contains "and said so" "$ERR" "procy: 'far2' is not in Acme (o1); using the one in Beta (o2)."
+    assert_contains "the rest of the command runs in that organization" "$CURL_LOG" "GET https://srv.example/api/v1/clients/c1 -H Bearer orgtok-o2-"
+    assert_not_contains "nothing else runs with the default organization's token" "$CURL_LOG" "clients/c1 -H Bearer sess-tok"
+    assert_contains "search tokens are minted with the server's default (short) lifetime" "$CURL_LOG" "POST https://srv.example/api/v1/me/organization -H Bearer sess-tok"
+    assert_not_contains "search tokens ask for no long lifetime" "$CURL_LOG" "token-lifetime"
+    assert_eq "only the organization used has its token cached" '["o2"]' "$(jq -c '.org_tokens | keys' "${SESSION}")"
+    assert_not_contains "no organization token is on a command line during the lookup" "$ARGV" "orgtok-"
+    assert_not_contains "the session token is not on a command line during the lookup" "$ARGV" "sess-tok"
+    jq '.org_tokens = {}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+    run STUB_FLAKY="${LOOKUP}" STUB_FLAKY_SEQ=ok,ok,403 "$P" tunnel far2
+    rm -f "${WORK}/flaky.count"
+    assert_contains "the notice names the organizations that weren't searched" "$ERR" "could not be searched (Gamma (o3): HTTP 403)."
+    jq '.org_tokens = {}' "${SESSION}" >"${WORK}/s" && cat "${WORK}/s" >"${SESSION}"
+    : >"${WORK}/go.log"
+    run "${GO[@]}" STUB_GO_EXIT=0 STUB_SSH_USERNAME=ubuntu "$P" ssh far2 uptime
+    assert_contains "through connect, the program looks in that organization" "$(cat "${WORK}/go.log")" "<--org><o2><connect><--check><--><c1><22>"
+    assert_contains "and so does the ProxyCommand" "$SSH_LOG" "ProxyCommand='${STUBS}/procy-drive' --org 'o2' connect --stdio --scheme ssh -- 'c1' 22"
+    assert_eq "it says so once" 1 "$(grep -c 'using the one in Beta' <<<"$ERR")"
 fi
 run "$P" tunnel dup
 assert_eq "a client in several other organizations exits 1" 1 "$RC"

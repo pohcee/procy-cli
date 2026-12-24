@@ -1,7 +1,6 @@
 package people
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +11,13 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
+// systemOrg is the organization of the platform operators: it has no devices, and its members may not search it.
+const systemOrg = "_system"
+
 // ResolveClient is the id of the device with exactly this name. With a session and no organization asked for, a device
-// that isn't in the default organization is looked for in the person's other ones. One that is found there is used only
-// if the person says so at the terminal; then this sign-in is for that organization from there on.
+// that isn't in the default organization is looked for in the person's other ones (not the platform operators', which
+// has no devices). One that is found in exactly one of them is used, and said so; then this sign-in is for that
+// organization from there on.
 func (l *Login) ResolveClient(ctx context.Context, name string) (string, error) {
 	endpoint := "/clients?filter%5Bname%5D=" + URI(name)
 	a, err := l.Get(ctx, endpoint)
@@ -70,7 +73,7 @@ func (l *Login) elsewhere(ctx context.Context, name, endpoint string) (string, e
 	miss := func(org, why string) { missed = append(missed, label(org)+": "+why) }
 	tries := 0 // as many as usual
 	for _, o := range orgs {
-		if o.ID == "" || o.ID == l.Org {
+		if o.ID == "" || o.ID == l.Org || o.ID == systemOrg {
 			continue
 		}
 		m := match{org: o.ID, token: s.Token}
@@ -133,25 +136,7 @@ func (l *Login) elsewhere(ctx context.Context, name, endpoint string) (string, e
 		return "", Failf("Client '%s' is not in %s; it is in several organizations: %s. Choose one with --org ORG (or PROCY_ORG).%s", name, here, strings.Join(all, ", "), notSearched)
 	}
 	m := found[0]
-	there := label(m.org)
-	t, err := openAsk()
-	if err != nil {
-		return "", Failf("Client '%s' is not in %s; it is in %s. To use it, pass --org %s (or PROCY_ORG=%s).%s", name, here, there, m.org, m.org, notSearched)
-	}
-	defer t.close()
-	question := fmt.Sprintf("procy: '%s' is not in %s; use the one in %s? [y/N] ", name, here, there)
-	if notSearched != "" {
-		question = "procy:" + notSearched + "\n" + question
-	}
-	answer, err := t.ask(ctx, question)
-	if err != nil {
-		return "", err
-	}
-	switch answer {
-	case "y", "Y", "yes", "YES", "Yes":
-	default:
-		return "", Failf("Not using '%s' in %s. Pass --org to choose an organization.", name, there)
-	}
+	Notice(l.Notice, "'%s' is not in %s; using the one in %s.%s", name, here, label(m.org), notSearched)
 	if m.made {
 		// the search token is kept for as long as the server's default lifetime: 10 minutes
 		if err := CacheToken(m.org, m.token, Now().Unix()+600); err != nil {
@@ -160,27 +145,6 @@ func (l *Login) elsewhere(ctx context.Context, name, endpoint string) (string, e
 	}
 	l.Secret, l.Org = m.token, m.org
 	return m.id, nil
-}
-
-// ask asks at the terminal. An answer that can't be read is none; the error is that of ctx.
-func (t *terminal) ask(ctx context.Context, question string) (string, error) {
-	if _, err := t.out.WriteString(question); err != nil {
-		return "", nil //nolint:nilerr // nobody was asked
-	}
-	answer := make(chan string, 1)
-	go func() {
-		line, err := bufio.NewReader(t.in).ReadString('\n')
-		if err != nil {
-			line = ""
-		}
-		answer <- strings.TrimRight(line, "\r\n")
-	}()
-	select {
-	case s := <-answer:
-		return s, nil
-	case <-ctx.Done():
-		return "", ctx.Err()
-	}
 }
 
 // URI writes a string for a query, as jq's @uri does: only letters, digits and -_.~ stay.

@@ -114,11 +114,11 @@ For each organization other than the session's own, the CLI gets a token from th
 membership and that organization's sign-in rules) and keeps it with the session until shortly before it expires.
 
 Client names are looked up across organizations: with a session and no `--org` / `PROCY_ORG`, a client that is not in
-your default organization is searched for in your other organizations (with short-lived tokens that are not kept).
-A client found there is never used silently:
+your default organization is searched for in your other organizations (with short-lived tokens; only that of the
+organization used is kept, for 10 minutes). The platform operators' organization is not searched. A client found in
+exactly one of them is used, and procy says so on standard error:
+`procy: 'client-01' is not in Example (org-1); using the one in Example Labs (org-2).`
 
-- at a terminal, procy asks: `procy: 'client-01' is not in Example (org-1); use the one in Example Labs (org-2)? [y/N]`;
-- otherwise (scripts, CI) the command stops and names the organization to pass with `--org`;
 - if several organizations have it, the command stops and names them.
 
 ### API tokens and profiles (automation)
