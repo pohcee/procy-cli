@@ -275,6 +275,7 @@ func TestResumeGivesUpAfterHold(t *testing.T) {
 	kind, e := s.End()
 	require.Equal(t, connect.Passing, kind)
 	require.Contains(t, e.Message, "couldn't be continued within 1 s")
+	require.True(t, strings.HasSuffix(e.Message, "."), "a sentence, as other text follows it: %q", e.Message)
 	require.Greater(t, r.c.ResumeCount(), 2)
 	require.Less(t, r.c.ResumeCount(), 40, "spread out")
 }

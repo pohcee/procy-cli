@@ -250,7 +250,7 @@ func (k *keeper) pause(why string) bool {
 	}
 	msg := fmt.Sprintf("The connection to %s couldn't be continued within %s.", plain.Text(k.s.Info.ClientName), seconds(hold+tm().beyondHold))
 	if last != nil {
-		msg = strings.TrimSuffix(msg, ".") + ": " + last.Message
+		msg = strings.TrimSuffix(msg, ".") + ": " + sentence(last.Message)
 	}
 	if last != nil && last.Code == session.CodeWrongKey {
 		// The last attempts met another key than the device's: said as such, and final (a new connection would
