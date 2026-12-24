@@ -130,7 +130,8 @@ func (s Server) Keys(ctx context.Context) (keys []Key, bad []Key, err error) {
 
 // Sign asks the server for the signature of data with a stored key, for SSH to a device.
 func (s Server) Sign(ctx context.Context, k Key, device string, data []byte, flags uint32, passphrase string) (*ssh.Signature, error) {
-	body := map[string]any{"client_id": device, "data": base64.StdEncoding.EncodeToString(data), "flags": flags}
+	// the target of procy connect for SSH (sshProxyCommand): the server checks access to that service
+	body := map[string]any{"client_id": device, "host": "127.0.0.1", "port": 22, "data": base64.StdEncoding.EncodeToString(data), "flags": flags}
 	if passphrase != "" {
 		body["passphrase"] = passphrase
 	}
