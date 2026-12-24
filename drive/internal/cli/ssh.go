@@ -32,8 +32,10 @@ Opens an SSH session on a device, or runs COMMAND there, with the OpenSSH client
 through your sign-in to Procy: no port is opened on the server. The username is the device's SSH credential.
 PROCY_END_TO_END=1: only if the connection is encrypted from this computer to the device.
 
-While connecting, it waits up to 60 s for a server or device that is away for a moment. After a lost connection, a
-shell is opened again (a new one); a command is never run twice. PROCY_CONNECT_WAIT=0 turns both off.
+While connecting, it waits up to 60 s for a server or device that is away for a moment. A short break of the way
+is a pause, and the session goes on, where the server and the device's Procy client can (PROCY_RESUME=0 turns it
+off). Else, after a lost connection, a shell is opened again (a new one); a command is never run twice.
+PROCY_CONNECT_WAIT=0 turns both waiting and new shells off.
 `
 
 const usageSCP = `Usage: NAME scp [--] SOURCE DESTINATION
@@ -43,7 +45,8 @@ Copies files and folders between this computer and a device. One of them is DEVI
   NAME scp report.pdf web-01:/tmp/
   NAME scp web-01:/var/log/syslog .
 
-After a lost connection it copies again from the start (3 times at most), unless a side is a pipe or a special file.
+A short break of the way is a pause, and the copy goes on, where the server and the device's Procy client can. Else,
+after a lost connection, it copies again from the start (3 times at most), unless a side is a pipe or a special file.
 `
 
 // usageDevices lists the commands of this file and of clients.go and rdp.go, for the help of the program.

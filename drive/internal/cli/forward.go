@@ -30,7 +30,8 @@ Options:
                   unless PROCY_CONNECT_WAIT says another time; 0 doesn't wait.
 
 The forward stays until Ctrl+C, your sign-out, the loss of your access, or a refusal by the device or its settings.
-When the server or the device is away for a moment, open connections end, and new ones wait for it (up to --wait).
+When the server or the device is away for a moment, open connections pause and go on where the server and the
+device's Procy client can (else they end), and new ones wait for it (up to --wait). PROCY_RESUME=0: no pauses.
 
 Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
 `
