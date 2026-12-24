@@ -75,6 +75,7 @@ Commands (the procy-* commands, same arguments):
                      A client's saved credentials, without their secrets.
   help [COMMAND]     This help, or a command's.
   version            Show the version of this CLI (also: procy --version).
+  upgrade [--check]  Install the newest release of procy (see procy help upgrade).
   licenses           Show the licenses of what this program contains.
 
 Options:
@@ -286,7 +287,8 @@ func usage() string {
 }
 
 func (a *app) help(command string) error {
-	helps := map[string]string{"": usage(), "connect": usageConnect, "forward": usageForward, "service": usageService}
+	helps := map[string]string{"": usage(), "connect": usageConnect, "forward": usageForward, "service": usageService,
+		"upgrade": usageUpgrade}
 	if drivesBuilt {
 		helps["mount"], helps["unmount"], helps["mounts"] = usageMount, usageUnmount, usageMounts
 	}
@@ -317,6 +319,8 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return exitWith(1)
 	}
 	command, rest := args[0], args[1:]
+	check := a.startUpgradeCheck(command) // upgrade.go
+	defer check.finish()
 	if hiddenCommand(command) {
 		return a.hidden(ctx, command, rest)
 	}
@@ -344,7 +348,8 @@ func (a *app) run(ctx context.Context, args []string) error {
 		_, err := io.WriteString(a.out, licenses.Text)
 		return err
 	}
-	commands := map[string]func(context.Context, *params) error{"connect": a.connect, "forward": a.forward, "service": a.service}
+	commands := map[string]func(context.Context, *params) error{"connect": a.connect, "forward": a.forward, "service": a.service,
+		"upgrade": a.upgrade}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
 	}

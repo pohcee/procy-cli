@@ -160,7 +160,7 @@ type completer struct{ a *app }
 func commandsOf() []string {
 	all := []string{"login", "logout", "whoami", "orgs", "org", "help", "version", "clients", "ssh", "rdp", "scp", "rsync",
 		"sshfs", "forward", "connect", "service", "tunnel", "mount", "unmount", "mounts", "status", "metadata", "credentials",
-		"completion", "licenses"}
+		"completion", "licenses", "upgrade"}
 	return slices.DeleteFunc(all, func(c string) bool {
 		return !drivesBuilt && slices.Contains([]string{"mount", "unmount", "mounts"}, c) ||
 			osName() == "windows" && (c == "rsync" || c == "sshfs")

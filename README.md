@@ -11,17 +11,21 @@ It works the same with both kinds of server:
 
 ## Installation
 
-**Linux, macOS and FreeBSD** (run it again to update):
+**Linux, macOS and FreeBSD**:
 
 ```bash
 curl -fsSL https://procy.sh/install-cli | bash
 ```
 
-**Windows**, in PowerShell (run it again to update):
+**Windows**, in PowerShell:
 
 ```powershell
 irm https://procy.sh/install-cli.ps1 | iex
 ```
+
+To update later, run `procy upgrade` (or the installer again). Once a day procy checks for a newer release and says
+so on the terminal; `PROCY_NO_UPDATE_CHECK=1` turns that off. A `procy` that came with the Procy client of a device is
+updated with the client (`procy service update`).
 
 Then sign in to your server:
 
