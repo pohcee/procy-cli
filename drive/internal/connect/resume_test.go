@@ -497,3 +497,36 @@ func TestResumeWrittenBytesAtTheEnd(t *testing.T) {
 		})
 	}
 }
+
+// A device key proven wrong in the TLS handshake of an attachment ends the stream at once, as on a first connection;
+// a handshake that breaks on its way is tried again.
+func TestResumeHandshake(t *testing.T) {
+	t.Run("another key proven", func(t *testing.T) {
+		r := newResumeRig(t)
+		s := r.open(fakeserver.EchoServer(t))
+		echo(t, s, "x")
+		r.c.Change(func() { r.c.ResumeImpostor = true })
+		began := time.Now()
+		r.c.CutAll()
+		_, err := io.ReadAll(s)
+		require.Error(t, err)
+		require.Less(t, time.Since(began), 3*time.Second, "not tried until the deadline")
+		kind, e := s.End()
+		require.Equal(t, connect.Final, kind, e)
+		require.Equal(t, "wrong_key", e.Code, e.Message)
+		require.Contains(t, e.Message, "didn't prove the device's key")
+		require.Equal(t, 1, r.c.ResumeCount(), "never tried again")
+	})
+	t.Run("cut in the handshake", func(t *testing.T) {
+		r := newResumeRig(t)
+		s := r.open(fakeserver.EchoServer(t))
+		echo(t, s, "x")
+		r.c.Change(func() { r.c.ResumeCutHandshake = 2 })
+		r.c.CutAll()
+		echo(t, s, "after two broken handshakes")
+		require.GreaterOrEqual(t, r.c.ResumeCount(), 3)
+		require.NoError(t, s.Close())
+		kind, e := s.End()
+		require.Equal(t, connect.Closed, kind, e)
+	})
+}

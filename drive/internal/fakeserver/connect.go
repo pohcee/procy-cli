@@ -246,6 +246,11 @@ type Connect struct {
 	ResumeRefuse       string
 	ResumeRefuseBefore bool
 	ResumeHTTP         int
+	// ResumeImpostor: what answers an attachment inside TLS proves another key than the device's (a server that
+	// routes it elsewhere). ResumeCutHandshake cuts that many attachments in their TLS handshake, as a path that
+	// breaks just then.
+	ResumeImpostor     bool
+	ResumeCutHandshake int
 	// ResumeQueries and ResumeAuth are the queries and Authorization headers of the attempts to attach.
 	ResumeQueries []url.Values
 	ResumeAuth    []string
@@ -958,6 +963,20 @@ func (c *Connect) acceptOptions(d *ConnectDevice, personKey, target string, reac
 	}
 }
 
+// otherKey is a device key of no device.
+func otherKey() session.Key {
+	dir, err := os.MkdirTemp("", "impostor")
+	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	k, err := session.LoadOrCreateKey(filepath.Join(dir, "device.key"))
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
 // resume is /ws/resume: the checks of a new connection, then an attachment of the stream that the device holds.
 func (c *Connect) resume(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
@@ -988,6 +1007,10 @@ func (c *Connect) resume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	refuse, online, lieKey, port22 := c.ResumeRefuse, d.Online, cmpStr(c.LieKey, c.NamedKey), c.Port22
+	impostor, cut := c.ResumeImpostor, c.ResumeCutHandshake > 0
+	if cut {
+		c.ResumeCutHandshake--
+	}
 	var holder *session.Holder
 	if d.Resume {
 		holder = d.holderLocked()
@@ -1037,6 +1060,14 @@ func (c *Connect) resume(w http.ResponseWriter, r *http.Request) {
 		"user": "user", "device_key": cmpStr(lieKey, d.Key), "connection_id": connectionID, "resume": 1, "resume_of": resumeOf}
 	if sendJSON(answer) != nil {
 		return
+	}
+	if cut { // the person's first TLS message arrives; then the path breaks
+		_, _, _ = ws.ReadMessage()
+		_ = ws.NetConn().Close()
+		return
+	}
+	if impostor {
+		o.Key = otherKey()
 	}
 	go func() {
 		if err := session.AcceptAttach(context.Background(), deviceEnd, o, resumeOf); err != nil {
