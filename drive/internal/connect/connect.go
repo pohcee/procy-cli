@@ -35,8 +35,11 @@ type Options struct {
 	Scheme   string // for Tunnel Activity: ssh, rdp, scp, rsync, sshfs or forward; "" is forward
 	EndToEnd bool   // only encrypted to the device; also PROCY_END_TO_END=1
 	Out      io.Writer
-	// Quiet leaves out the line about the connection, but never that it isn't encrypted to the device.
+	// Quiet leaves out the line about the connection, but never that it isn't encrypted to the device; and the lines
+	// about pauses of resumable connections.
 	Quiet bool
+	// Pauses gets the lines about pauses of resumable connections; nil: Out.
+	Pauses io.Writer
 }
 
 // Info is what the server says about the device and the connection.
@@ -108,6 +111,9 @@ type Device struct {
 	key   session.Key
 	keyFP string
 	seen  seen // when it was last reached, or online
+	// Of resumable streams: their attempts to attach again, and what is said of their pauses.
+	gate  *gate
+	notes notes
 }
 
 // Check asks the server whether the person may connect to the device (the preflight); it touches no device. With
@@ -157,7 +163,7 @@ func Prepare(ctx context.Context, a *auth.Auth, o Options) (*Device, error) {
 	if err != nil {
 		return nil, &Error{Exit: ExitError, Code: "person_key", Message: err.Error()}
 	}
-	d := &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp}
+	d := &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp, gate: newGate()}
 	if info.Online {
 		d.seen.mark()
 	}
@@ -408,7 +414,17 @@ type Stream struct {
 	// ends the connection both ways, as a port tunnel does. With half_close the eof is sent as in mode device.
 	plain bool
 	ended atomic.Bool // CloseWrite ended a plain stream: reads end as at an end
+	// keep attaches a resumable stream again after its path broke; nil when the connection isn't resumable.
+	keep     *keeper
+	wroteEOF atomic.Bool // CloseWrite was called
+	readEOF  atomic.Bool // Read returned io.EOF
 }
+
+// Resumable tells whether the connection continues after a break of its path.
+func (s *Stream) Resumable() bool { return s.keep != nil }
+
+// gracefulEnd: both directions ended here, so that Close lets the stream finish by itself.
+func (s *Stream) gracefulEnd() bool { return s.wroteEOF.Load() && s.readEOF.Load() }
 
 // Open opens one connection to the device: one websocket, with TLS to the device inside it when the server offers
 // mode device. Nothing else is tried after a refusal.
@@ -509,10 +525,14 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 	}
 	stop() // session.Dial closes raw itself when ctx ends during the setup
 	info.Encrypted, info.DeviceKey = true, ans.DeviceKey
+	// Resuming is offered only when the server routes it for this connection; an old server or device never sees
+	// anything of it.
+	offer := ans.Resume >= session.ResumeVersion && ans.ConnectionID != "" && resumeOn()
+	c.resumable(offer)
 	c.start()
 	_, dial := sessionFuncs()
 	inner, err := dial(ctx, c, session.DialOptions{
-		Key: d.key, PeerKey: ans.DeviceKey, ALPN: session.ALPNPerson, Hello: session.Hello{Target: o.Target()},
+		Key: d.key, PeerKey: ans.DeviceKey, ALPN: session.ALPNPerson, Hello: session.Hello{Target: o.Target()}, Resume: offer,
 	}, d.keyFP)
 	if err != nil {
 		_ = c.Close()
@@ -535,6 +555,12 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 			" didn't open: " + err.Error()}
 	}
 	s := &Stream{Info: info, ws: c, conn: inner}
+	if rs, ok := inner.(*session.Stream); ok {
+		s.keep = newKeeper(d, s, rs, ans.ConnectionID, ans.DeviceKey, c)
+		go s.keep.run()
+	} else if offer {
+		c.resumable(false) // the device didn't agree: the times of other connections
+	}
 	d.seen.mark()
 	d.tell(info)
 	return s, nil
@@ -555,6 +581,17 @@ func (d *Device) tell(i Info) {
 
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.conn.Read(p)
+	if s.keep != nil {
+		switch {
+		case errors.Is(err, io.EOF):
+			s.readEOF.Store(true)
+		case err != nil:
+			if e := s.keep.endError(); e != nil {
+				return n, e
+			}
+		}
+		return n, err
+	}
 	if err != nil && s.ended.Load() && s.ws.endErr() == nil {
 		return n, io.EOF
 	}
@@ -568,6 +605,12 @@ func (s *Stream) Read(p []byte) (int, error) {
 
 func (s *Stream) Write(p []byte) (int, error) {
 	n, err := s.conn.Write(p)
+	if err != nil && s.keep != nil {
+		if e := s.keep.endError(); e != nil {
+			return n, e
+		}
+		return n, err
+	}
 	if err != nil {
 		if e := s.ws.endErr(); e != nil {
 			return n, e
@@ -581,6 +624,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 // A server that didn't ignores the eof, and the device would never learn of it: the stream is closed instead, both
 // ways, and its reads end as at an end.
 func (s *Stream) CloseWrite() error {
+	s.wroteEOF.Store(true)
 	if s.plain {
 		s.ended.Store(true)
 		return s.Close()
@@ -588,15 +632,26 @@ func (s *Stream) CloseWrite() error {
 	return s.conn.CloseWrite()
 }
 
-// Close ends the connection.
+// Close ends the connection. A resumable one that ended both directions here finishes by itself (its last
+// acknowledgements, perhaps after a cut), for a moment at most; else the device is told to close its side at once
+// (ABORT), also while it is paused.
 func (s *Stream) Close() error {
+	if s.keep != nil {
+		s.keep.close() // the stream closes its attachment, after ABORT
+		return nil
+	}
 	err := s.conn.Close()
 	_ = s.ws.Close()
 	return err
 }
 
 // Ended returns how the server ended the connection, or nil.
-func (s *Stream) Ended() *Error { return s.ws.endErr() }
+func (s *Stream) Ended() *Error {
+	if s.keep != nil {
+		return s.keep.current().endErr()
+	}
+	return s.ws.endErr()
+}
 
 // LocalAddr is this computer.
 func (s *Stream) LocalAddr() net.Addr { return addr("procy") }

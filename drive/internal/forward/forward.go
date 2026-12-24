@@ -70,6 +70,7 @@ func Listen(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
 	if notes == nil {
 		notes = o.Out
 	}
+	o.Pauses = notes
 	d, err := connect.PrepareWaiting(ctx, a, o.Options, connect.Patience{Limit: o.Wait, Out: notes}, true)
 	var old *connect.Error
 	if errors.As(err, &old) && old.Exit == connect.ExitOldServer {

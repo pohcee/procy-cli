@@ -9,9 +9,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
-// Times of the websocket, as I-3 has them. Tests shorten them.
+// Times of the websocket, as I-3 has them; a resumable stream's are shorter, so that a dead path is seen well within
+// the device's hold time. Tests shorten them.
 var (
 	pingEvery = 30 * time.Second
 	silence   = 75 * time.Second
@@ -36,6 +39,10 @@ type answer struct {
 	// HalfClose (mode server): the server passes procy's eof on to the device and relays until the device's end.
 	// A server before it leaves it out.
 	HalfClose bool `json:"half_close"`
+	// Resume (mode device): the version of resuming that the server routes for this connection; 0 or left out: none.
+	Resume int `json:"resume"`
+	// ResumeOf, of /ws/resume: the stream's first connection.
+	ResumeOf string `json:"resume_of"`
 }
 
 // wsConn carries the bytes of a connection in binary frames, and its end and the server's messages in text frames.
@@ -47,16 +54,19 @@ type wsConn struct {
 	stop    chan struct{}
 	once    sync.Once
 
+	pingEvery, silence time.Duration
+
 	mu       sync.Mutex
 	err      error // why reading ended: io.EOF, an *Error of an end frame, or the network's
 	ended    *Error
+	paused   string // the code of the server's last pause frame
 	closed   bool
 	wroteEOF bool
 }
 
 func newWSConn(ws *websocket.Conn) *wsConn {
-	c := &wsConn{ws: ws, data: make(chan []byte, 16), stop: make(chan struct{})}
-	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(silence)) }
+	c := &wsConn{ws: ws, data: make(chan []byte, 16), stop: make(chan struct{}), pingEvery: pingEvery, silence: silence}
+	alive := func() { _ = ws.SetReadDeadline(time.Now().Add(c.silenceNow())) }
 	ws.SetPongHandler(func(string) error { alive(); return nil })
 	ws.SetPingHandler(func(m string) error {
 		alive()
@@ -73,9 +83,40 @@ func newWSConn(ws *websocket.Conn) *wsConn {
 	return c
 }
 
+// resumable gives the websocket the times of a resumable stream (on), or the usual ones.
+func (c *wsConn) resumable(on bool) {
+	c.mu.Lock()
+	if on {
+		c.pingEvery, c.silence = tm().ping, tm().silence
+	} else {
+		c.pingEvery, c.silence = pingEvery, silence
+	}
+	c.mu.Unlock()
+}
+
+func (c *wsConn) silenceNow() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.silence
+}
+
+// probe pings at once and takes the websocket for dead unless a frame comes within d: after this computer slept, as
+// the timers of the websocket didn't count the sleep.
+func (c *wsConn) probe(d time.Duration) {
+	_ = c.ws.SetReadDeadline(time.Now().Add(d))
+	_ = c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(d))
+}
+
+// pauseCode is the code of the server's last pause frame, or "".
+func (c *wsConn) pauseCode() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.paused
+}
+
 // readAnswer reads the first frame.
 func (c *wsConn) readAnswer() (*answer, error) {
-	_ = c.ws.SetReadDeadline(time.Now().Add(silence))
+	_ = c.ws.SetReadDeadline(time.Now().Add(c.silenceNow()))
 	kind, b, err := c.ws.ReadMessage()
 	if err != nil {
 		return nil, err
@@ -94,15 +135,18 @@ func (c *wsConn) start() {
 }
 
 func (c *wsConn) ping() {
-	t := time.NewTicker(pingEvery)
-	defer t.Stop()
 	for {
+		c.mu.Lock()
+		every := c.pingEvery
+		c.mu.Unlock()
+		t := time.NewTimer(every)
 		select {
 		case <-t.C:
 			if c.ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)) != nil {
 				return
 			}
 		case <-c.stop:
+			t.Stop()
 			return
 		}
 	}
@@ -119,7 +163,7 @@ func (c *wsConn) read() {
 		close(c.data)
 	}()
 	for {
-		_ = c.ws.SetReadDeadline(time.Now().Add(silence))
+		_ = c.ws.SetReadDeadline(time.Now().Add(c.silenceNow()))
 		kind, b, err := c.ws.ReadMessage()
 		if err != nil {
 			why = err
@@ -165,6 +209,10 @@ func (c *wsConn) read() {
 			c.mu.Unlock()
 			why = e
 			return
+		case "pause": // only on a resumable connection: the server closes it next; the stream goes on elsewhere
+			c.mu.Lock()
+			c.paused = plain.Text(m.Code)
+			c.mu.Unlock()
 		}
 	}
 }
@@ -172,7 +220,7 @@ func (c *wsConn) read() {
 // drain reads after the server's eof, for an end or the close.
 func (c *wsConn) drain() {
 	for {
-		_ = c.ws.SetReadDeadline(time.Now().Add(silence))
+		_ = c.ws.SetReadDeadline(time.Now().Add(c.silenceNow()))
 		kind, b, err := c.ws.ReadMessage()
 		if err != nil {
 			return

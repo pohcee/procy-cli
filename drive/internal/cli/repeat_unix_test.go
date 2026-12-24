@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -261,4 +262,84 @@ func TestSSHWaitsForTheServerAtFirst(t *testing.T) {
 	require.Equal(t, 1, r.status, r.out)
 	require.NotContains(t, r.out, "Trying again")
 	require.Less(t, time.Since(began), 2*time.Second)
+}
+
+// resumingTarget is a device erp-gateway that resumes, whose port 22 holds its connections until release is closed;
+// then it says bye and ends.
+func resumingTarget(t *testing.T) (*fakeserver.Connect, string, chan struct{}) {
+	c, dir := repeating(t, 0)
+	release := make(chan struct{})
+	port := fakeserver.TargetServer(t, func(tc *net.TCPConn) {
+		select {
+		case <-release:
+		case <-time.After(20 * time.Second):
+		}
+		_, _ = tc.Write([]byte("bye\n"))
+		_ = tc.CloseWrite()
+		_, _ = io.Copy(io.Discard, tc)
+	})
+	c.Change(func() {
+		c.Port22 = port
+		c.Resume = true
+		c.Devices["p1"].Resume = true
+	})
+	return c, dir, release
+}
+
+// A shell whose path breaks goes on (resuming): it isn't opened again, nothing is said for a short pause, and the
+// session ends as it ends.
+func TestSSHResumesInsteadOfNewShell(t *testing.T) {
+	c, dir, release := resumingTarget(t)
+	done := goProcy("ssh", "erp-gateway")
+	waitRuns(t, c, dir, 1)
+	require.Eventually(t, func() bool { return c.Resumable() == 1 }, 5*time.Second, 10*time.Millisecond)
+	c.CutAll()
+	require.Eventually(t, func() bool { return c.ResumeCount() > 0 && c.Resumable() == 1 }, 10*time.Second, 10*time.Millisecond)
+	c.PauseAll("server_stopping")
+	require.Eventually(t, func() bool { return c.ResumeCount() > 1 && c.Resumable() == 1 }, 10*time.Second, 10*time.Millisecond)
+	close(release)
+	r := waitProcy(t, done)
+	require.Equal(t, 0, r.status, r.out)
+	require.Equal(t, 1, runs(dir), "not opened again")
+	require.NotContains(t, r.out, "again")
+	b, _ := os.ReadFile(filepath.Join(dir, "out.1")) //nolint:gosec // the test's
+	require.Equal(t, "bye\n", string(b))
+	e, _ := os.ReadFile(filepath.Join(dir, "proxy.err")) //nolint:gosec // the test's
+	require.NotContains(t, string(e), "paused", "a short pause says nothing")
+}
+
+// When the stream can't go on (the device's client restarted), it is a lost connection: a new shell, as before.
+func TestSSHNewShellWhenResumingFails(t *testing.T) {
+	c, dir, release := resumingTarget(t)
+	defer close(release)
+	done := goProcy("ssh", "erp-gateway")
+	waitRuns(t, c, dir, 1)
+	require.Eventually(t, func() bool { return c.Resumable() == 1 }, 5*time.Second, 10*time.Millisecond)
+	c.RestartDevice("p1")
+	waitRuns(t, c, dir, 2)
+	require.GreaterOrEqual(t, c.ResumeCount(), 1)
+	c.Change(func() { c.Resume = false }) // the next one ends at once
+	c.EndAll("signed_out")
+	r := waitProcy(t, done)
+	require.Contains(t, r.out, "Connecting to erp-gateway again (1 of 3). This is a new shell, not the one before.")
+}
+
+// A command whose stream goes on isn't reported lost.
+func TestSSHCommandResumes(t *testing.T) {
+	c, dir, release := resumingTarget(t)
+	self, err := os.Executable()
+	require.NoError(t, err)
+	cmd := exec.Command(self, "ssh", "erp-gateway", "uptime") //nolint:gosec // this test program, as procy
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	require.NoError(t, cmd.Start())
+	waitRuns(t, c, dir, 1)
+	require.Eventually(t, func() bool { return c.Resumable() == 1 }, 5*time.Second, 10*time.Millisecond)
+	c.CutAll()
+	require.Eventually(t, func() bool { return c.ResumeCount() > 0 && c.Resumable() == 1 }, 10*time.Second, 10*time.Millisecond)
+	close(release)
+	_ = cmd.Wait()
+	require.Equal(t, 0, cmd.ProcessState.ExitCode(), out.String())
+	b, _ := os.ReadFile(filepath.Join(dir, "proxy.err")) //nolint:gosec // the test's
+	require.NotContains(t, string(b), "lost")
 }

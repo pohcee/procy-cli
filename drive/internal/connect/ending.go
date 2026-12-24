@@ -59,6 +59,9 @@ func Classify(err error) Kind {
 // End is how a stream ended. The server's end frame says it; else the websocket does: its end (io.EOF, the device's
 // end) or a close by this computer is Closed, and a websocket that broke or fell silent is Passing.
 func (s *Stream) End() (Kind, *Error) {
+	if s.keep != nil {
+		return s.keep.end()
+	}
 	if e := s.Ended(); e != nil {
 		return Classify(e), e
 	}

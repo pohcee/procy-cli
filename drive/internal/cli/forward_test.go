@@ -520,3 +520,42 @@ func settled(t *testing.T, before int) {
 	buf := make([]byte, 1<<20)
 	t.Fatalf("goroutines were left: %d, before %d\n%s", goroutines(), before, buf[:runtime.Stack(buf, true)])
 }
+
+// The open connections of a forward go on after the server stopped (resuming); nothing is said for a short pause.
+func TestForwardResumes(t *testing.T) {
+	_, c, _ := connectServer(t)
+	useSession(t)
+	c.Change(func() {
+		c.Resume = true
+		c.Devices["p1"].Resume = true
+	})
+	port := fakeserver.EchoServer(t)
+	local := freePort(t)
+	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
+	r.lines(t, 2)
+	var locals []net.Conn
+	for range 3 {
+		lc, err := net.Dial("tcp", "127.0.0.1:"+strconv.Itoa(local))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = lc.Close() })
+		locals = append(locals, lc)
+		_, err = lc.Write([]byte("x"))
+		require.NoError(t, err)
+		_, err = io.ReadFull(lc, make([]byte, 1))
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool { return c.Resumable() == 3 }, 5*time.Second, 10*time.Millisecond)
+	c.PauseAll("server_stopping")
+	for _, lc := range locals {
+		_, err := lc.Write([]byte("after"))
+		require.NoError(t, err)
+		b := make([]byte, 5)
+		_ = lc.SetReadDeadline(time.Now().Add(10 * time.Second))
+		_, err = io.ReadFull(lc, b)
+		require.NoError(t, err)
+		require.Equal(t, "after", string(b))
+	}
+	require.Equal(t, 3, c.ResumeCount())
+	require.NotContains(t, r.err.String(), "lost")
+	require.NotContains(t, r.err.String(), "paused")
+}

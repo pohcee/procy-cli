@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,6 +150,10 @@ type ConnectDevice struct {
 	Tunnels        []map[string]any // its port tunnels, as the server lists them
 	TunnelQ        []url.Values     // the tunnel requests
 	key            session.Key
+	// Resume is a device client that holds streams (ResumeVersion 1); HolderOptions are its limits.
+	Resume        bool
+	HolderOptions session.HolderOptions
+	holder        *session.Holder
 }
 
 // NewTLS starts a server with TLS, at https://127.0.0.1:PORT; CAFile has its certificate.
@@ -228,16 +233,43 @@ type Connect struct {
 	// Denied is a device id of the organization that the person may not see: GET /clients/{id} answers 403, as
 	// the server does.
 	Denied    string
-	open      map[*websocket.Conn]func(code string) // each sends an end with the code, and closes
+	open      map[*websocket.Conn]*live
 	listeners []net.Listener
+
+	// Resume is an API process that serves /ws/resume: its answer says resume 1 for a device that holds streams.
+	// Without it, the server is one before resuming: nothing of it in answers, no route.
+	Resume bool
+	// ResumeOld: /ws/resume answers 404 without Procy-Connect, as a server rolled back during a pause.
+	ResumeOld bool
+	// ResumeRefuse refuses attachments with this code: before the upgrade (ResumeHTTP, or 403) with
+	// ResumeRefuseBefore, else in the answer.
+	ResumeRefuse       string
+	ResumeRefuseBefore bool
+	ResumeHTTP         int
+	// ResumeQueries and ResumeAuth are the queries and Authorization headers of the attempts to attach.
+	ResumeQueries []url.Values
+	ResumeAuth    []string
+	// Offers counts the hellos that offered resuming; Hellos all hellos the devices read.
+	Offers, Hellos int
+	thaw           chan struct{}
+	resumes        int
+}
+
+// live is an open websocket.
+type live struct {
+	end       func(code string) // sends an end with the code, and closes
+	pause     func(code string) // sends a pause with the code, and closes
+	resumable atomic.Bool       // the device made the connection resumable
+	frozen    atomic.Bool       // nothing passes, no ping is answered: a path that died silently
 }
 
 // Connect adds procy connect to the server, with the device erp-gateway (p1) in o1, updated and online.
 func (s *Server) Connect(a *API) *Connect {
-	c := &Connect{s: s, api: a, Devices: map[string]*ConnectDevice{}, open: map[*websocket.Conn]func(string){}}
+	c := &Connect{s: s, api: a, Devices: map[string]*ConnectDevice{}, open: map[*websocket.Conn]*live{}, thaw: make(chan struct{})}
 	c.AddDevice("p1", "erp-gateway", "o1", true)
 	s.Mux.HandleFunc("/api/v1/connect", c.preflight)
 	s.Mux.HandleFunc("/api/v1/ws/connect", c.socket)
+	s.Mux.HandleFunc("/api/v1/ws/resume", c.resume)
 	s.Mux.HandleFunc("GET /api/v1/me/ip", func(w http.ResponseWriter, r *http.Request) {
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"ip": host}})
@@ -294,19 +326,74 @@ func (c *Connect) OpenSockets() int {
 // EndAll ends every open connection with an end frame of this code, as the server does when the device's
 // connection breaks (device_gone) or it stops (server_stopping).
 func (c *Connect) EndAll(code string) {
-	c.mu.Lock()
-	var ends []func(string)
-	for _, end := range c.open {
-		ends = append(ends, end)
-	}
-	c.mu.Unlock()
-	for _, end := range ends {
-		end(code)
+	for _, l := range c.lives() {
+		l.end(code)
 	}
 }
 
-// CloseAll ends every websocket.
+func (c *Connect) lives() []*live {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var all []*live
+	for _, l := range c.open {
+		all = append(all, l)
+	}
+	return all
+}
+
+// PauseAll stops as a server with resuming does (server_stopping), or as it does when the device's connection breaks
+// (device_reconnecting): a pause frame and a close for resumable connections, an end frame (server_stopping or
+// device_gone) for the others.
+func (c *Connect) PauseAll(code string) {
+	for _, l := range c.lives() {
+		switch {
+		case l.resumable.Load():
+			l.pause(code)
+		case code == "device_reconnecting":
+			l.end("device_gone")
+		default:
+			l.end(code)
+		}
+	}
+}
+
+// CutAll breaks every websocket, as a load balancer or the network does.
+func (c *Connect) CutAll() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ws := range c.open {
+		_ = ws.NetConn().Close()
+	}
+}
+
+// FreezeAll makes every open websocket silent: nothing passes and no ping is answered, as a path that died without
+// a word (or a laptop's while it sleeps). CloseAll or Thaw ends it.
+func (c *Connect) FreezeAll() {
+	for _, l := range c.lives() {
+		l.frozen.Store(true)
+	}
+}
+
+// Thaw lets frozen websockets go on.
+func (c *Connect) Thaw() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	close(c.thaw)
+	c.thaw = make(chan struct{})
+	for _, l := range c.open {
+		l.frozen.Store(false)
+	}
+}
+
+func (c *Connect) thawed() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.thaw
+}
+
+// CloseAll ends every websocket and tunnel.
 func (c *Connect) CloseAll() {
+	c.Thaw()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for ws := range c.open {
@@ -315,6 +402,50 @@ func (c *Connect) CloseAll() {
 	for _, l := range c.listeners {
 		_ = l.Close()
 	}
+}
+
+// Holder is the device's holder of streams, made the first time.
+func (c *Connect) Holder(id string) *session.Holder {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.Devices[id].holderLocked()
+}
+
+func (d *ConnectDevice) holderLocked() *session.Holder {
+	if d.holder == nil {
+		d.holder = session.NewHolder(d.HolderOptions)
+	}
+	return d.holder
+}
+
+// RestartDevice restarts the device's client: every stream it holds is gone.
+func (c *Connect) RestartDevice(id string) {
+	c.mu.Lock()
+	d := c.Devices[id]
+	h := d.holder
+	d.holder = nil
+	c.mu.Unlock()
+	if h != nil {
+		h.Close()
+	}
+}
+
+// ResumeCount returns the attempts to attach so far.
+func (c *Connect) ResumeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.ResumeQueries)
+}
+
+// Resumable returns how many open websockets carry a resumable stream.
+func (c *Connect) Resumable() int {
+	n := 0
+	for _, l := range c.lives() {
+		if l.resumable.Load() {
+			n++
+		}
+	}
+	return n
 }
 
 func refuseJSON(w http.ResponseWriter, status int, code, title string) {
@@ -579,6 +710,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	online, port22 := d.Online, c.Port22
 	refuse, serverMode, lieKey, lieTarget, end := c.RefuseSocket, c.ServerMode, cmpStr(c.LieKey, c.NamedKey), c.LieTarget, c.End
 	halfClose := !c.NoHalfClose
+	resume := c.Resume && d.Resume
 	lieText, lieID, nodeOld, refuseMessage := c.LieText, c.LieID, c.PreflightReason == "node_old", c.RefuseMessage
 	c.mu.Unlock()
 
@@ -586,31 +718,8 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	var writing sync.Mutex
-	send := func(kind int, b []byte) error {
-		writing.Lock()
-		defer writing.Unlock()
-		return ws.WriteMessage(kind, b)
-	}
-	sendJSON := func(v any) error {
-		b, _ := json.Marshal(v)
-		return send(websocket.TextMessage, b)
-	}
-	c.mu.Lock()
-	c.open[ws] = func(code string) {
-		_ = sendJSON(map[string]any{"type": "end", "code": code, "message": messages[code]})
-		writing.Lock()
-		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
-		writing.Unlock()
-		_ = ws.NetConn().Close()
-	}
-	c.mu.Unlock()
-	defer func() {
-		c.mu.Lock()
-		delete(c.open, ws)
-		c.mu.Unlock()
-		_ = ws.Close()
-	}()
+	l, send, sendJSON := c.track(ws)
+	defer c.untrack(ws)
 	host := q.Get("host")
 	if host == "" {
 		host = "127.0.0.1"
@@ -648,25 +757,19 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		"user": "user" + lieText, "connection_id": "conn-" + strconv.Itoa(connNumber)}
 	if device {
 		answer["mode"], answer["device_key"] = "device", cmpStr(lieKey, d.Key)
+		if resume {
+			answer["resume"] = 1
+		}
 		person, deviceEnd := pipePair()
 		toDevice, fromDevice, closeDevice = person, person, func() { _ = person.TCPConn.Close() }
-		channelTarget := cmpStr(lieTarget, target)
+		connectionID := answer["connection_id"].(string)
+		o := c.acceptOptions(d, q.Get("key"), cmpStr(lieTarget, target), reach)
+		if resume {
+			c.mu.Lock()
+			o.Holder, o.ConnectionID, o.Person = d.holderLocked(), connectionID, "user"
+			c.mu.Unlock()
+		}
 		go func() {
-			o := session.AcceptOptions{
-				Key: d.key, ALPN: session.ALPNPerson,
-				Check: func(fp string, h session.Hello) *session.Refused {
-					if fp != q.Get("key") {
-						return &session.Refused{Code: session.CodeWrongKey}
-					}
-					if h.Target != channelTarget {
-						return &session.Refused{Code: session.CodeBadHello}
-					}
-					return nil
-				},
-				Dial: func(ctx context.Context, t string) (net.Conn, error) {
-					return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", reach(t))
-				},
-			}
 			var inner session.Conn
 			var up net.Conn
 			var err error
@@ -678,6 +781,9 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				_ = deviceEnd.Close()
 				return
+			}
+			if _, ok := inner.(*session.Stream); ok {
+				l.resumable.Store(true)
 			}
 			relay(inner, up.(session.Conn))
 			_ = deviceEnd.Close()
@@ -715,6 +821,12 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 			_ = ws.NetConn().Close()
 		}()
 	}
+	c.pass(ws, l, send, sendJSON, toDevice, fromDevice, closeDevice, device || halfClose)
+}
+
+// pass relays between the websocket and the device until both ends are done. eof: procy's eof frame is passed on.
+func (c *Connect) pass(ws *websocket.Conn, l *live, send func(int, []byte) error, sendJSON func(any) error,
+	toDevice io.WriteCloser, fromDevice io.Reader, closeDevice func(), eof bool) {
 	done := make(chan struct{})
 	go func() { // device → procy
 		defer close(done)
@@ -722,6 +834,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 		for {
 			n, err := fromDevice.Read(b)
 			if n > 0 {
+				c.wait(l)
 				c.relayed(b[:n])
 				if send(websocket.BinaryMessage, b[:n]) != nil {
 					return
@@ -742,6 +855,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 				closeDevice()
 				return
 			}
+			c.wait(l)
 			if kind == websocket.BinaryMessage {
 				c.relayed(b)
 				if _, err := toDevice.Write(b); err != nil {
@@ -756,7 +870,7 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 				c.mu.Lock()
 				c.eofs++
 				c.mu.Unlock()
-				if device || halfClose {
+				if eof {
 					_ = toDevice.Close()
 				}
 			}
@@ -768,6 +882,168 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	case <-time.After(5 * time.Second):
 	}
 	_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+}
+
+// track adds an open websocket, with its end and pause, and the functions that send on it.
+func (c *Connect) track(ws *websocket.Conn) (*live, func(int, []byte) error, func(any) error) {
+	var writing sync.Mutex
+	send := func(kind int, b []byte) error {
+		writing.Lock()
+		defer writing.Unlock()
+		return ws.WriteMessage(kind, b)
+	}
+	sendJSON := func(v any) error {
+		b, _ := json.Marshal(v)
+		return send(websocket.TextMessage, b)
+	}
+	closeWith := func(v any) {
+		_ = sendJSON(v)
+		writing.Lock()
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+		writing.Unlock()
+		_ = ws.NetConn().Close()
+	}
+	l := &live{
+		end:   func(code string) { closeWith(map[string]any{"type": "end", "code": code, "message": messages[code]}) },
+		pause: func(code string) { closeWith(map[string]any{"type": "pause", "code": code}) },
+	}
+	ws.SetPingHandler(func(m string) error {
+		if l.frozen.Load() {
+			return nil
+		}
+		return ws.WriteControl(websocket.PongMessage, []byte(m), time.Now().Add(time.Second))
+	})
+	c.mu.Lock()
+	c.open[ws] = l
+	c.mu.Unlock()
+	return l, send, sendJSON
+}
+
+func (c *Connect) untrack(ws *websocket.Conn) {
+	c.mu.Lock()
+	delete(c.open, ws)
+	c.mu.Unlock()
+	_ = ws.Close()
+}
+
+// wait holds a frozen websocket's bytes until it thaws.
+func (c *Connect) wait(l *live) {
+	for l.frozen.Load() {
+		<-c.thawed()
+	}
+}
+
+// acceptOptions are the device's side of a connection for the person's key, to target.
+func (c *Connect) acceptOptions(d *ConnectDevice, personKey, target string, reach func(string) string) session.AcceptOptions {
+	return session.AcceptOptions{
+		Key: d.key, ALPN: session.ALPNPerson,
+		Check: func(fp string, h session.Hello) *session.Refused {
+			c.mu.Lock()
+			c.Hellos++
+			if h.Resume != nil {
+				c.Offers++
+			}
+			c.mu.Unlock()
+			if fp != personKey {
+				return &session.Refused{Code: session.CodeWrongKey}
+			}
+			if h.Target != target {
+				return &session.Refused{Code: session.CodeBadHello}
+			}
+			return nil
+		},
+		Dial: func(ctx context.Context, t string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", reach(t))
+		},
+	}
+}
+
+// resume is /ws/resume: the checks of a new connection, then an attachment of the stream that the device holds.
+func (c *Connect) resume(w http.ResponseWriter, r *http.Request) {
+	c.mu.Lock()
+	if c.Old || c.ResumeOld || !c.Resume {
+		c.mu.Unlock()
+		http.NotFound(w, r)
+		return
+	}
+	q := r.URL.Query()
+	c.ResumeQueries = append(c.ResumeQueries, q)
+	c.ResumeAuth = append(c.ResumeAuth, r.Header.Get("Authorization"))
+	c.resumes++
+	connectionID := "conn-r" + strconv.Itoa(c.resumes)
+	w.Header().Set("Procy-Connect", "1")
+	d, ok := c.who(w, r)
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	if q.Get("key") == "" || q.Get("resume_of") == "" {
+		c.mu.Unlock()
+		refuseJSON(w, 400, "bad_request", "key and resume_of are required")
+		return
+	}
+	if c.ResumeRefuseBefore {
+		c.mu.Unlock()
+		refuseJSON(w, cmpInt(c.ResumeHTTP, 403), c.ResumeRefuse, messages[c.ResumeRefuse])
+		return
+	}
+	refuse, online, lieKey, port22 := c.ResumeRefuse, d.Online, cmpStr(c.LieKey, c.NamedKey), c.Port22
+	var holder *session.Holder
+	if d.Resume {
+		holder = d.holderLocked()
+	}
+	c.mu.Unlock()
+	ws, err := (&websocket.Upgrader{}).Upgrade(w, r, http.Header{"Procy-Connect": {"1"}})
+	if err != nil {
+		return
+	}
+	l, send, sendJSON := c.track(ws)
+	defer c.untrack(ws)
+	host := q.Get("host")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	target := net.JoinHostPort(host, q.Get("port"))
+	resumeOf := q.Get("resume_of")
+	if refuse == "" && !online {
+		refuse = "device_offline"
+	}
+	if refuse == "" {
+		// The device checks the channel before it accepts it: its person key and target. A stream it doesn't hold
+		// (any more) is for AcceptAttach to answer inside TLS: resume_closed after a clean end, else resume_unknown.
+		if holder == nil {
+			refuse = session.CodeResumeUnknown
+		} else if pk, t, ok := holder.Find(resumeOf); ok && (pk != q.Get("key") || t != target) {
+			refuse = session.CodeResumeUnknown
+		}
+	}
+	if refuse != "" {
+		_ = sendJSON(map[string]any{"type": "answer", "v": 1, "ok": false, "code": refuse, "message": messages[refuse]})
+		_ = ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(1000, ""), time.Now().Add(time.Second))
+		return
+	}
+	reach := func(t string) string {
+		if h, p, err := net.SplitHostPort(t); err == nil && p == "22" && port22 != 0 {
+			return net.JoinHostPort(h, strconv.Itoa(port22))
+		}
+		return t
+	}
+	person, deviceEnd := pipePair()
+	defer func() { _ = person.TCPConn.Close() }()
+	o := c.acceptOptions(d, q.Get("key"), target, reach)
+	o.Holder, o.ConnectionID, o.Person = holder, resumeOf, "user"
+	l.resumable.Store(true)
+	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "mode": "device", "client_id": d.ID, "client_name": d.Name,
+		"user": "user", "device_key": cmpStr(lieKey, d.Key), "connection_id": connectionID, "resume": 1, "resume_of": resumeOf}
+	if sendJSON(answer) != nil {
+		return
+	}
+	go func() {
+		if err := session.AcceptAttach(context.Background(), deviceEnd, o, resumeOf); err != nil {
+			_ = deviceEnd.Close()
+		}
+	}()
+	c.pass(ws, l, send, sendJSON, person, person, func() { _ = person.TCPConn.Close() }, true)
 }
 
 func (c *Connect) relayed(b []byte) {

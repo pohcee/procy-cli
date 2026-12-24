@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/again"
@@ -31,6 +33,11 @@ Options:
   --wait SECONDS  How long to wait while connecting when the server or the device is away for a moment (a restart,
                   an update): 60 unless PROCY_CONNECT_WAIT says another time; 0 doesn't wait. A device that has
                   been offline for longer isn't waited for. --check waits only with --wait or PROCY_CONNECT_WAIT.
+
+A connection encrypted to the device goes on after a short break of its way (a server restart, the network, this
+computer sleeping) when the server and the device's Procy client can: the device holds it for a while (90 s unless its
+settings say otherwise), and procy connects again by itself. Pauses over 3 s are said on standard error.
+PROCY_RESUME=0 turns this off; PROCY_CONNECT_WAIT doesn't change it.
 
 Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
 `
@@ -110,6 +117,10 @@ func (a *app) connect(ctx context.Context, p *params) error {
 		return err
 	}
 	o.Out = a.err
+	// ssh ends its ProxyCommand with SIGHUP: the connection is closed as for Ctrl+C, so that a paused one ends on the
+	// device at once instead of being held there.
+	ctx, stopHangUp := signal.NotifyContext(ctx, syscall.SIGHUP)
+	defer stopHangUp()
 	// Only the opening is tried again: once a byte has passed, a lost connection ends this one (procy ssh, scp and
 	// rsync decide what to do then, by the report).
 	p2 := connect.Patience{Limit: limit, Out: a.err}
