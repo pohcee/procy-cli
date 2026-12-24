@@ -251,25 +251,13 @@ func TestParityTunnel(t *testing.T) {
 
 func TestParityTunnelElsewhere(t *testing.T) {
 	calls := map[string]reachCall{}
-	for _, name := range []string{"dev1", "far2", "dup", "none"} {
+	// A device found in one other organization: the Bash commands asked first, procy uses it (test/run.sh has it).
+	for _, name := range []string{"dev1", "dup", "none"} {
 		calls[name] = reachCall{args: []string{name}, session: true}
 		calls[name+" yes"] = reachCall{args: []string{name}, session: true, typed: "y"}
 		calls[name+" org"] = reachCall{args: []string{name}, session: true, env: []string{"PROCY_ORG=beta"}}
 	}
-	for _, answer := range []string{"n", "", "Yes", "yes!", " y"} {
-		calls["answer "+answer] = reachCall{args: []string{"far2"}, session: true, typed: answer + " "[:0]}
-	}
-	delete(calls, "answer ")
-	for i, flaky := range []string{
-		"GET */me/organizations|e6", "GET */me/organizations|500", "GET */me/organizations|403", "POST *|e7", "POST *|403,ok", "POST *|401",
-		"GET *filter*|ok,e7", "GET *filter*|ok,403,ok", "GET *filter*|ok,ok,500",
-		// not "ok,401": the Bash command blamed the session for the refused token of another organization (test/run.sh has it)
-	} {
-		glob, seq, _ := strings.Cut(flaky, "|")
-		for _, typed := range []string{"", "y"} {
-			calls["flaky "+strconv.Itoa(i)+typed] = reachCall{args: []string{"far2"}, session: true, typed: typed, env: []string{"STUB_FLAKY=" + glob, "STUB_FLAKY_SEQ=" + seq}}
-		}
-	}
+	calls["far2 org"] = reachCall{args: []string{"far2"}, session: true, env: []string{"PROCY_ORG=beta"}}
 	calls["denied"] = reachCall{args: []string{"far2"}, session: true, env: []string{"STUB_MINT_DENY=o2"}}
 	calls["no orgs"] = reachCall{args: []string{"far2"}, session: true, env: []string{"STUB_NO_ORGS=1"}}
 	same(t, "procy-tunnel.sh", calls)
@@ -320,14 +308,6 @@ func reachCalls(args ...string) map[string]reachCall {
 	for name, p := range calls {
 		p.args = args
 		calls[name] = p
-	}
-	for _, typed := range []string{"y", "n"} {
-		far := make([]string, len(args))
-		for i := range args {
-			far[i] = strings.ReplaceAll(args[i], "dev1", "far2")
-		}
-		calls["far "+typed] = reachCall{args: far, env: []string{viaConnect, ubuntu}, session: true, typed: typed}
-		calls["far old "+typed] = reachCall{args: far, session: true, typed: typed}
 	}
 	return calls
 }
@@ -397,10 +377,6 @@ func TestParityRDP(t *testing.T) {
 	} {
 		calls["args "+strings.Join(args, " ")] = reachCall{args: args, env: []string{viaConnect, creds}, only: "remmina"}
 		calls["old args "+strings.Join(args, " ")] = reachCall{args: args, env: []string{noTunnels, creds}, only: "remmina"}
-	}
-	for _, typed := range []string{"y", "n"} {
-		calls["far "+typed] = reachCall{args: []string{"far2"}, session: true, typed: typed, env: []string{viaConnect}, only: "xfreerdp"}
-		calls["far old "+typed] = reachCall{args: []string{"far2"}, session: true, typed: typed, only: "xfreerdp"}
 	}
 	calls["session"] = reachCall{args: []string{"dev1"}, session: true, env: []string{viaConnect}, only: "xfreerdp"}
 	same(t, "procy-rdp.sh", calls)
