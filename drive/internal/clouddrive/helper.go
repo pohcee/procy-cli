@@ -113,13 +113,14 @@ type config struct {
 	location    storage.Location
 	cacheDir    string
 	credentials string
+	fed         *fedTokens // where the tokens of its location and access come, from rport
 }
 
 // key is what needs another mount when it changes.
 func (c *config) key() string {
 	b, _ := json.Marshal([]any{
-		c.drive.Mount, c.drive.LocationID, c.drive.Prefix, c.drive.ReadOnly, c.drive.AllUsers, c.location.Bucket,
-		c.location.Prefix, c.location.Access, c.cacheDir, c.credentials,
+		c.drive.Mount, c.drive.LocationID, c.drive.Prefix, c.drive.ReadOnly, c.drive.AllUsers, c.location.ID,
+		c.location.Bucket, c.location.Prefix, c.location.Access, c.cacheDir, c.credentials, // all of tokenFor
 	})
 	return string(b)
 }
@@ -208,7 +209,7 @@ type helper struct {
 	out   *json.Encoder
 
 	mu        sync.Mutex // the fields below
-	tokens    *fedTokens // for the location of the last config; a new one comes with each other location
+	tokens    *fedTokens // for the location of the last config read; each location and access has its own
 	cfg       *config
 	d         *running
 	state     string
@@ -229,7 +230,7 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 		env: env, log: env.Log, tokens: newFedTokens(env.TokenWait), out: json.NewEncoder(out),
 		state: storage.DriveNotMounted, changed: make(chan struct{}, 1),
 	}
-	msgs := make(chan storage.HelperMessage)
+	msgs := make(chan inMsg)
 	go h.read(in, msgs)
 	defer h.stopSweep()
 	tick := time.NewTicker(env.StatusEvery)
@@ -252,7 +253,7 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 			}
 			switch m.Type {
 			case storage.HelperConfig:
-				if h.configure(ctx, &m) != nil {
+				if h.configure(ctx, &m.HelperMessage, m.fed) != nil {
 					retryAt = time.Now().Add(env.RetryEvery)
 				}
 			case storage.HelperStop:
@@ -296,12 +297,18 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 	}
 }
 
+// inMsg is a message of stdin; a config has the tokens of its location and access with it.
+type inMsg struct {
+	storage.HelperMessage
+	fed *fedTokens
+}
+
 // read passes the messages of in, and closes msgs when it ends.
-func (h *helper) read(in io.Reader, msgs chan<- storage.HelperMessage) {
+func (h *helper) read(in io.Reader, msgs chan<- inMsg) {
 	defer close(msgs)
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
-	tokenFor := ""
+	holders := map[string]*fedTokens{} // by tokenFor: a drive that goes back to a location gets the tokens sent for it
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -322,19 +329,30 @@ func (h *helper) read(in io.Reader, msgs chan<- storage.HelperMessage) {
 			}
 			continue
 		case storage.HelperConfig:
-			// A token is for one location and access: the tokens that come after a config of another one are for that.
-			// The drive keeps those of its location (the old one, until it moved). This is done here, before the next
-			// line is read, so that a token that follows the config is never taken for the old location.
-			if c, err := checkConfig(&m); err == nil && c.tokenFor() != tokenFor {
-				if tokenFor != "" {
+			// A token is for one location and access: the tokens that come after a config are for its location. The
+			// config takes the holder of its tokens along, and a drive keeps the one it was mounted with (the old
+			// location's, until it moved). This is done here, before the next line is read, so that a token that
+			// follows the config is never taken for the old location.
+			if c, err := checkConfig(&m); err == nil {
+				f := holders[c.tokenFor()]
+				if f == nil && len(holders) == 0 {
 					h.mu.Lock()
-					h.tokens = newFedTokens(h.env.TokenWait)
+					f = h.tokens // the first location: tokens that came before its config are for it
 					h.mu.Unlock()
+					holders[c.tokenFor()] = f
 				}
-				tokenFor = c.tokenFor()
+				if f == nil {
+					f = newFedTokens(h.env.TokenWait)
+					holders[c.tokenFor()] = f
+				}
+				h.mu.Lock()
+				h.tokens = f
+				h.mu.Unlock()
+				msgs <- inMsg{m, f}
+				continue
 			}
 		}
-		msgs <- m
+		msgs <- inMsg{HelperMessage: m}
 	}
 	if err := sc.Err(); err != nil {
 		h.log.Warn("stdin", "err", err)
@@ -371,7 +389,7 @@ func (h *helper) addError(path, message string) {
 }
 
 // configure takes new settings: it mounts the drive, or mounts it again elsewhere, or changes what can change.
-func (h *helper) configure(ctx context.Context, m *storage.HelperMessage) error {
+func (h *helper) configure(ctx context.Context, m *storage.HelperMessage, fed *fedTokens) error {
 	c, err := checkConfig(m)
 	if err != nil {
 		h.log.Error("config", "err", err)
@@ -379,6 +397,7 @@ func (h *helper) configure(ctx context.Context, m *storage.HelperMessage) error 
 		h.set(storage.DriveNotMounted, err.Error())
 		return err
 	}
+	c.fed = fed
 	h.mu.Lock()
 	d := h.d
 	h.cfg = c
@@ -413,7 +432,7 @@ func (h *helper) move(ctx context.Context, c *config) error {
 	if err != nil && cacheFolder(d.cfg) != cacheFolder(c) {
 		files, bytes := d.v.Cache().Unsaved()
 		h.mu.Lock()
-		gone := d.fed != nil && d.fed != h.tokens && !d.fed.usable() // rport sends no token for the old location
+		gone := d.fed != nil && d.fed != c.fed && !d.fed.usable() // rport sends no token for the old location
 		h.mu.Unlock()
 		if !gone {
 			h.log.Warn("the drive moves when the files that wait are uploaded to its old place", "files", files, "bytes", bytes, "err", err)
@@ -448,9 +467,7 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 			h.set(storage.DriveNotMounted, err.Error())
 		}
 	}()
-	h.mu.Lock()
-	fed := h.tokens
-	h.mu.Unlock()
+	fed := c.fed
 	var tokens gcs.TokenSource = fed
 	if c.location.Access == storage.AccessDevice {
 		fed = nil
@@ -667,7 +684,7 @@ func (h *helper) stop(wait time.Duration) error {
 func unsavedIn(cacheDir string) (n int) {
 	dirs, _ := filepath.Glob(filepath.Join(cacheDir, "*", "cache"))
 	for _, d := range dirs {
-		n += cache.Left(d)
+		n += waiting(filepath.Dir(d))
 	}
 	return n
 }

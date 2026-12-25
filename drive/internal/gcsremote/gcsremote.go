@@ -832,9 +832,9 @@ func (r *Remote) Put(ctx context.Context, path string, size, mtime int64, x *rem
 		r.forget(name)
 		return nil, changed()
 	case err != nil:
+		r.forget(name) // it may be ours now (a lost answer, or a cancel after the last chunk): a Stat finds out
 		err = fail(err)
 		if errors.Is(err, remote.ErrOffline) {
-			r.forget(name) // it may be ours now: the cache's Stat finds out
 			return nil, fmt.Errorf("%w: %w", remote.ErrUnknown, err)
 		}
 		return nil, err
@@ -884,14 +884,19 @@ func redact(err error) error {
 	if err == nil {
 		return nil
 	}
-	if msg := err.Error(); urlQuery.MatchString(msg) {
-		return redacted{err, urlQuery.ReplaceAllString(msg, "$1")}
+	msg := err.Error()
+	if clean := uploadID.ReplaceAllString(urlQuery.ReplaceAllString(msg, "$1"), "upload_id=…"); clean != msg {
+		return redacted{err, clean}
 	}
 	return err
 }
 
-// urlQuery is the query of an address in a message (up to a space or quote).
-var urlQuery = regexp.MustCompile(`(https?://[^\s"'?]*)\?[^\s"']*`)
+// urlQuery is the query of an address in a message (up to a space or quote); uploadID the id of a session anywhere,
+// as in an address without a scheme.
+var (
+	urlQuery = regexp.MustCompile(`(?i)(https?://[^\s"'?]*)\?[^\s"']*`)
+	uploadID = regexp.MustCompile(`(?i)upload_id=[^&\s"']+`)
+)
 
 type redacted struct {
 	err error

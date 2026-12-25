@@ -485,3 +485,15 @@ func TestSetTimeOfARewriteIsAChange(t *testing.T) {
 	_, err = r.SetTime(t.Context(), "f", time.Unix(2_000_000_000, 0).UnixNano(), s.Expected())
 	require.NoError(t, err, "the version found after the change")
 }
+
+func TestRedact(t *testing.T) {
+	for _, msg := range []string{
+		`Put "HTTPS://storage.example/upload/b/o?uploadType=resumable&upload_id=SECRET": reset`,
+		`gcs: upload: a session address that isn't Google's: "/upload/b/o?name=x&upload_id=SECRET"`,
+	} {
+		err := redact(errors.New(msg))
+		require.NotContains(t, err.Error(), "SECRET", msg)
+	}
+	plain := errors.New("no address")
+	require.Same(t, plain, redact(plain))
+}

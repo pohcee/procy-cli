@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pohcee/procy-server/share/storage"
 	"github.com/pohcee/procy-server/share/storage/gcs"
@@ -181,10 +182,24 @@ func (h *helper) waitSweep() {
 }
 
 func (h *helper) runSweep(ctx context.Context, sw *sweep, c *config, client *gcs.Client, current string) {
+	for {
+		if !h.sweepOnce(ctx, sw, c, client, current) {
+			return
+		}
+		select { // files of the same location that couldn't be uploaded yet: again later
+		case <-time.After(h.env.RetryEvery):
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// sweepOnce goes through the old places once. It tells whether files of the same location still wait.
+func (h *helper) sweepOnce(ctx context.Context, sw *sweep, c *config, client *gcs.Client, current string) (again bool) {
 	entries, err := os.ReadDir(c.cacheDir)
 	if err != nil {
 		h.log.Warn("the cache folder can't be read", "err", err)
-		return
+		return false
 	}
 	var same []string
 	var left int64
@@ -194,7 +209,7 @@ func (h *helper) runSweep(ctx context.Context, sw *sweep, c *config, client *gcs
 		if !e.IsDir() || !isPlaceFolder(e.Name()) || filepath.Clean(dir) == filepath.Clean(current) {
 			continue
 		}
-		n := cache.Left(filepath.Join(dir, "cache"))
+		n := waiting(dir)
 		if n == 0 {
 			if err := os.RemoveAll(dir); err != nil {
 				h.log.Warn("the cache folder of an old place can't be deleted", "dir", dir, "err", err)
@@ -219,19 +234,39 @@ func (h *helper) runSweep(ctx context.Context, sw *sweep, c *config, client *gcs
 		message = fmt.Sprintf("%d files are waiting for access to the old location (%s); they stay on this computer",
 			left, strings.Join(others, ", "))
 	}
+	var notYet int64 // files of the same location that still wait
 	for _, dir := range same {
-		sw.set(left, join(msgUploadingOld, message))
+		sw.set(left+notYet, join(join(msgUploadingOld, waitMessage(notYet)), message))
 		h.touch()
 		if err := h.uploadOld(ctx, sw, c, client, dir); err != nil {
 			h.log.Warn("the files of an old place aren't uploaded yet", "dir", dir, "err", err)
-			if ctx.Err() != nil {
-				return // the status keeps saying that they wait
-			}
-			continue
+			notYet += int64(max(waiting(dir), 1))
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	sw.set(left, message)
+	sw.set(left+notYet, join(waitMessage(notYet), message))
 	h.touch()
+	return notYet > 0
+}
+
+func waitMessage(n int64) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d files saved before the drive moved wait to be uploaded", n)
+}
+
+// waiting is how many files wait for an upload in the cache folder of a place, which no program uses now. A cache
+// that was open when the program or the computer stopped counts as one at least: its next opening may find files
+// that were written then.
+func waiting(dir string) int {
+	n := cache.Left(filepath.Join(dir, "cache"))
+	if _, err := os.Stat(filepath.Join(dir, "cache", "open")); n == 0 && err == nil {
+		n = 1
+	}
+	return n
 }
 
 // uploadOld uploads the files of an old place of the same location, and deletes its folder then.
@@ -248,7 +283,9 @@ func (h *helper) uploadOld(ctx context.Context, sw *sweep, c *config, client *gc
 	sw.mu.Lock()
 	sw.r, sw.v = r, v
 	sw.mu.Unlock()
-	err = v.Cache().Flush(ctx) // the cache tries again while it can't
+	fctx, cancel := context.WithTimeout(ctx, h.env.MoveWait) // a file that can't be uploaded doesn't hold up the others
+	err = v.Cache().Flush(fctx)
+	cancel()
 	v.Close()
 	up, down := r.Transferred()
 	h.mu.Lock()
@@ -261,7 +298,7 @@ func (h *helper) uploadOld(ctx context.Context, sw *sweep, c *config, client *gc
 	if err != nil {
 		return err
 	}
-	if n := cache.Left(filepath.Join(dir, "cache")); n > 0 {
+	if n := waiting(dir); n > 0 {
 		return fmt.Errorf("%d files are still there", n)
 	}
 	return os.RemoveAll(dir)

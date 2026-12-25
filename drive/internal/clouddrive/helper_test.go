@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -683,4 +684,41 @@ func TestCleanOldFoldersGo(t *testing.T) {
 		dirs, _ := filepath.Glob(filepath.Join(r.cache, "*", "cache"))
 		return len(dirs) == 1
 	}, 5*time.Second, 50*time.Millisecond)
+}
+
+// A drive that is set back to its location while a move waits gets the tokens that rport sends for it.
+func TestBackToTheLocationWhileAMoveWaits(t *testing.T) {
+	r := start(t, func(e *Env) { e.TokenWait, e.MoveWait = 200*time.Millisecond, 300*time.Millisecond })
+	d := storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}
+	r.configAt(d, at(l1, r.f.Bucket))
+	r.until("mounted", mounted)
+	r.send(token("a1"))
+	write(t, r.m.vfs(), "f", "data")
+	r.f.RequireToken("a2") // a1 was revoked
+	r.configAt(d, at(l2, r.f.Bucket))
+	r.until("the move waits", func(s storage.DriveStatus) bool { return mounted(s) && strings.Contains(s.Message, "upload") })
+	r.configAt(d, at(l1, r.f.Bucket))
+	r.send(token("a2"))
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 4 })
+	_, _, ok := r.f.Object("procy/f")
+	require.True(t, ok)
+	mounts, _, _, _ := r.m.state()
+	require.Equal(t, 1, mounts)
+}
+
+// The folder of a cache that was open when the program or the computer stopped isn't deleted: its next opening may
+// find files written then.
+func TestCrashedOldFolderStays(t *testing.T) {
+	r := start(t, nil)
+	old := filepath.Join(r.cache, "00112233aabbccdd")
+	require.NoError(t, os.MkdirAll(filepath.Join(old, "cache", "files"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(old, "cache", "open"), nil, 0o600))
+	clean := filepath.Join(r.cache, "0011223344556677")
+	require.NoError(t, os.MkdirAll(filepath.Join(clean, "cache", "files"), 0o700))
+	r.configAt(storage.Drive{ID: "d1", Mount: "/mnt/x"}, at(l1, r.f.Bucket))
+	s := r.until("it says so", func(s storage.DriveStatus) bool { return strings.Contains(s.Message, "isn't known") })
+	require.Equal(t, int64(1), s.UnsavedN)
+	require.DirExists(t, old)
+	require.NoDirExists(t, clean)
+	require.ErrorIs(t, r.stopped(2), ErrUnsaved)
 }
