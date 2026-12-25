@@ -41,6 +41,9 @@ func (f *FS) attr(n *vfs.Node, a *fuse.Attr) {
 		a.Size = uint64(x.Size) //nolint:gosec // G115: never negative
 		a.Blocks = (a.Size + 511) / 512
 	}
+	if f.shared {
+		a.Mode |= 0o020
+	}
 	if x.ReadOnly || f.readOnly {
 		a.Mode &^= 0o222
 	}

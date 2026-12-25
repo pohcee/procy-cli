@@ -21,6 +21,7 @@ type FS struct {
 	server   *fusefs.Server
 	uid, gid uint32
 	readOnly bool
+	shared   bool       // Options.AllowOther
 	mu       sync.Mutex // for the Aux of nodes
 }
 

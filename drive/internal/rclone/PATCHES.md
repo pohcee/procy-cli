@@ -8,7 +8,7 @@ commit that added them has the files as rclone has them; each change since then 
 | `ranges` | `lib/ranges` | nothing |
 | `diskusage` | `lib/diskusage` | nothing |
 | `osfile` | `lib/file` | the name of the package |
-| `fuse` | `cmd/mount` (Linux) | uses our `internal/vfs` instead of rclone's; without links, extended attributes, logs and options that we don't have; `fsync` writes to the disk of this computer instead of doing nothing; the vfs is told which program asks; `ftruncate` goes to the open file, not to the one that has its name now |
+| `fuse` | `cmd/mount` (Linux) | uses our `internal/vfs` instead of rclone's; without links, extended attributes, logs and options that we don't have; `fsync` writes to the disk of this computer instead of doing nothing; the vfs is told which program asks; `ftruncate` goes to the open file, not to the one that has its name now; an option lets other accounts use the mount (`allow_other`), and then files and folders are writable by the group too |
 | `winfsp` | `cmd/cmount` (Windows) | the same, and: only Windows; names that Windows can't have are translated; always a network drive with a letter; no DLLs from the program's own folder; a program hears at once if a file can't be deleted |
 
 ## Why not rclone's VFS

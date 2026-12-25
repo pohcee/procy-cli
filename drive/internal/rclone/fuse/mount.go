@@ -20,6 +20,9 @@ var ErrNoFuse = errors.New("Linux needs FUSE 3 for this: install the package fus
 type Options struct {
 	Name     string // shown as the source, in the output of mount and df
 	ReadOnly bool
+	// AllowOther lets all accounts of the computer use the drive, not only this one. FUSE allows it to root, and to
+	// others if /etc/fuse.conf has user_allow_other. Files show as writable by their group then (0664, 0775).
+	AllowOther bool
 }
 
 // Mount mounts the file system
@@ -41,11 +44,15 @@ func Mount(v *vfs.VFS, mountpoint string, o Options) (done <-chan error, unmount
 	if o.ReadOnly {
 		options = append(options, fuse.ReadOnly())
 	}
+	if o.AllowOther {
+		options = append(options, fuse.AllowOther())
+	}
 	c, err := fuse.Mount(mountpoint, options...)
 	if err != nil {
 		return nil, nil, err
 	}
 	filesys := newFS(v, o.ReadOnly)
+	filesys.shared = o.AllowOther
 	filesys.server = fusefs.New(c, nil)
 
 	// Serve the mount point in the background returning error to errChan
