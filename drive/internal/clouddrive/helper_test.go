@@ -8,7 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -311,4 +314,171 @@ func TestFeatures(t *testing.T) {
 	checkSystem = func() error { return errors.New("no FUSE") }
 	require.Equal(t, []string{}, Features())
 	require.Equal(t, "no FUSE", Why())
+}
+
+func token(s string) storage.HelperMessage {
+	return storage.HelperMessage{Type: storage.HelperToken, Token: &storage.Token{AccessToken: s, Expires: time.Now().Add(time.Hour)}}
+}
+
+// A token that comes while the drive stops is used for the uploads that the stop waits for.
+func TestTokenDuringStop(t *testing.T) {
+	r := start(t, func(e *Env) { e.TokenWait = 200 * time.Millisecond })
+	r.config(storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}, storage.AccessKey)
+	r.until("mounted", mounted)
+	r.send(token("t0"))
+	write(t, r.m.vfs(), "f", "data")
+	r.f.RequireToken("t1") // t0 is refused now
+	r.send(storage.HelperMessage{Type: storage.HelperStop, DeadlineS: 30})
+	time.Sleep(500 * time.Millisecond)
+	r.send(token("t1"))
+	select {
+	case err := <-r.done:
+		require.NoError(t, err)
+		r.done <- nil
+	case <-time.After(15 * time.Second):
+		t.Fatal("it didn't stop when the upload could be done")
+	}
+	_, _, ok := r.f.Object("procy/f")
+	require.True(t, ok)
+}
+
+// sawTokens notes the tokens of the requests.
+type sawTokens struct {
+	mu   sync.Mutex
+	seen []string
+}
+
+func (s *sawTokens) RoundTrip(rq *http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	s.seen = append(s.seen, strings.TrimPrefix(rq.Header.Get("Authorization"), "Bearer "))
+	s.mu.Unlock()
+	return http.DefaultTransport.RoundTrip(rq)
+}
+
+func (s *sawTokens) since(n int) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.seen[n:])
+}
+
+func (s *sawTokens) n() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.seen)
+}
+
+// The token of a location isn't used for another one: Google would refuse it, and the drive would say it is denied.
+func TestNewLocationWaitsForItsToken(t *testing.T) {
+	saw := &sawTokens{}
+	r := start(t, func(e *Env) { e.Client.HTTP = &http.Client{Transport: saw} })
+	d := storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}
+	r.config(d, storage.AccessKey)
+	r.until("mounted", mounted)
+	r.send(token("for-l1"))
+	write(t, r.m.vfs(), "f", "data")
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 4 })
+
+	from := saw.n()
+	r.send(storage.HelperMessage{
+		Type: storage.HelperConfig, Drive: &d, CacheDir: r.cache,
+		Location: &storage.Location{ID: "l2", Kind: "gcs", Bucket: r.f.Bucket, Prefix: "other/", Access: storage.AccessKey},
+	})
+	r.until("mounted again", func(s storage.DriveStatus) bool { n, _, _, _ := r.m.state(); return mounted(s) && n == 2 })
+	time.Sleep(300 * time.Millisecond) // the drive tries the bucket when it is mounted
+	r.send(token("for-l2"))
+	write(t, r.m.vfs(), "g", "more")
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 8 })
+	require.NotContains(t, saw.since(from), "for-l1")
+	_, _, ok := r.f.Object("other/g")
+	require.True(t, ok)
+}
+
+// A drive that moves to another folder uploads what waits for the old one first: else it would stay behind.
+func TestMoveWaitsForTheUploads(t *testing.T) {
+	r := start(t, func(e *Env) { e.TokenWait = 100 * time.Millisecond; e.MoveWait = 200 * time.Millisecond })
+	d := storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}
+	r.config(d, storage.AccessKey)
+	r.until("mounted", mounted)
+	r.send(token("t0"))
+	write(t, r.m.vfs(), "f", "data")
+	r.f.RequireToken("t1") // t0 is refused now
+
+	d.Prefix = "moved/"
+	r.config(d, storage.AccessKey)
+	s := r.until("it waits", func(s storage.DriveStatus) bool { return mounted(s) && s.Message != "" })
+	require.Contains(t, s.Message, "upload")
+	time.Sleep(500 * time.Millisecond)
+	mounts, _, _, _ := r.m.state()
+	require.Equal(t, 1, mounts, "not moved while files wait")
+
+	r.send(token("t1"))
+	r.until("moved", func(s storage.DriveStatus) bool {
+		n, _, _, _ := r.m.state()
+		return mounted(s) && n == 2 && s.Message == ""
+	})
+	_, _, ok := r.f.Object("procy/f")
+	require.True(t, ok, "the file went to the old folder")
+}
+
+// On Windows the drives of the Procy client's service are seen by all accounts: the status says so.
+func TestCantBePrivate(t *testing.T) {
+	r := start(t, func(e *Env) { e.MayBePrivate = func() bool { return false } })
+	r.config(storage.Drive{ID: "d1", Mount: "/mnt/x"}, storage.AccessDevice)
+	s := r.until("mounted", mounted)
+	require.Equal(t, msgShared, s.Message)
+}
+
+func TestFolder(t *testing.T) {
+	for _, c := range []struct{ location, drive, want string }{
+		{"", "", ""}, {"team", "", "team/"}, {"team/", "x", "team/x/"}, {"team", "x/", "team/x/"}, {"", "x/y", "x/y/"},
+	} {
+		cfg := &config{location: storage.Location{Prefix: c.location}, drive: storage.Drive{Prefix: c.drive}}
+		require.Equal(t, c.want, cfg.folder(), "%+v", c)
+	}
+}
+
+// A stop before the uploads are done ends with an error: rport keeps the cache then.
+func TestStopWithFilesThatWait(t *testing.T) {
+	r := start(t, func(e *Env) { e.TokenWait = 100 * time.Millisecond })
+	r.config(storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}, storage.AccessKey)
+	r.until("mounted", mounted)
+	r.send(token("t0"))
+	write(t, r.m.vfs(), "f", "data")
+	r.f.RequireToken("t1") // t0 is refused now
+	r.send(storage.HelperMessage{Type: storage.HelperStop, DeadlineS: 1})
+	select {
+	case err := <-r.done:
+		require.ErrorIs(t, err, ErrUnsaved)
+		r.done <- nil
+	case <-time.After(15 * time.Second):
+		t.Fatal("it didn't stop")
+	}
+	// The next helper finds the file, and uploads it.
+	r2 := start(t, func(e *Env) { e.Client.Endpoint = r.f.URL })
+	r2.f = r.f
+	r2.cache = r.cache
+	r2.config(storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}, storage.AccessKey)
+	r2.until("mounted", mounted)
+	r2.send(token("t1"))
+	r2.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 4 })
+	r2.send(storage.HelperMessage{Type: storage.HelperStop, DeadlineS: 5})
+	select {
+	case err := <-r2.done:
+		require.NoError(t, err)
+		r2.done <- nil
+	case <-time.After(15 * time.Second):
+		t.Fatal("it didn't stop")
+	}
+}
+
+// Two helpers never share a cache folder.
+func TestOneHelperPerCacheFolder(t *testing.T) {
+	r := start(t, nil)
+	r.config(storage.Drive{ID: "d1", Mount: "/mnt/x"}, storage.AccessDevice)
+	r.until("mounted", mounted)
+	r2 := start(t, func(e *Env) { e.Client.Endpoint = r.f.URL })
+	r2.f, r2.cache = r.f, r.cache
+	r2.config(storage.Drive{ID: "d1", Mount: "/mnt/y", Prefix: "other/"}, storage.AccessDevice)
+	s := r2.until("refused", func(s storage.DriveStatus) bool { return s.State == storage.DriveNotMounted && s.Message != "" })
+	require.Contains(t, s.Message, "another program uses the cache folder")
 }

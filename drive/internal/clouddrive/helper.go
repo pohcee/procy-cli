@@ -39,6 +39,8 @@ type Env struct {
 	Mount func(v *vfs.VFS, where string, o drive.MountOptions) (gone <-chan error, unmount func() error, made bool, err error)
 	// MayAllowOther tells whether a drive may be for all accounts; default drive.MayAllowOther.
 	MayAllowOther func() bool
+	// MayBePrivate tells whether a drive may be for this account only; default drive.MayBePrivate.
+	MayBePrivate func() bool
 	// Client options for the bucket's client, such as Endpoint and HTTP in tests. Bucket and Tokens are set.
 	Client gcs.Options
 	// DeviceCredentials finds the device's own Google credentials; default gcs.DeviceCredentials.
@@ -48,6 +50,7 @@ type Env struct {
 	RetryEvery        time.Duration // a drive that can't be mounted is tried again; default 30 s
 	TokenWait         time.Duration // how long a request waits for a token from rport; default 30 s
 	EOFDeadline       time.Duration // the uploads that wait when stdin ends without "stop"; default 10 s
+	MoveWait          time.Duration // a drive that moves waits this long for its uploads, then tries again; default 30 s
 	Log               *slog.Logger
 	Quick             bool // tests: short pauses in the cache
 }
@@ -58,6 +61,12 @@ func (e *Env) defaults() {
 	}
 	if e.MayAllowOther == nil {
 		e.MayAllowOther = drive.MayAllowOther
+	}
+	if e.MayBePrivate == nil {
+		e.MayBePrivate = drive.MayBePrivate
+	}
+	if e.MoveWait <= 0 {
+		e.MoveWait = 30 * time.Second
 	}
 	if e.DeviceCredentials == nil {
 		e.DeviceCredentials = gcs.DeviceCredentials
@@ -85,6 +94,7 @@ func (e *Env) defaults() {
 // Messages of the status.
 const (
 	msgPrivate = "only visible to the Procy client's account"
+	msgShared  = "visible to all accounts of this computer: Windows shows the drives of the Procy client's service to all"
 	maxErrors  = 20
 )
 
@@ -116,11 +126,20 @@ func (c *config) key() string {
 
 // folder is where the drive is in the bucket: the location's folder and the drive's in it.
 func (c *config) folder() string {
-	p := c.location.Prefix + c.drive.Prefix
-	if p != "" && !strings.HasSuffix(p, "/") {
-		p += "/"
+	p := ""
+	for _, part := range []string{c.location.Prefix, c.drive.Prefix} {
+		if part != "" && !strings.HasSuffix(part, "/") {
+			part += "/" // "team" and "x" are team/x/, not teamx/
+		}
+		p += part
 	}
 	return p
+}
+
+// tokenFor is the location and access that a fed token is for: another one needs another token.
+func (c *config) tokenFor() string {
+	b, _ := json.Marshal([]any{c.drive.LocationID, c.location.ID, c.location.Bucket, c.location.Prefix, c.location.Access, c.drive.ReadOnly})
+	return string(b)
 }
 
 func (c *config) settings() drive.Settings {
@@ -200,7 +219,8 @@ type helper struct {
 }
 
 // Run is the helper. It ends when stdin says stop, or ends, or ctx does; the drive is unmounted then, after the
-// uploads that wait (or the deadline). What isn't uploaded stays in the cache, and is uploaded at the next start.
+// uploads that wait (or the deadline). What isn't uploaded stays in the cache, and is uploaded at the next start; Run
+// returns ErrUnsaved then, so that rport keeps the cache (it deletes the cache of a removed drive after exit 0).
 func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 	env.defaults()
 	h := &helper{
@@ -225,25 +245,19 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 		case m, ok := <-msgs:
 			if !ok {
 				h.log.Info("stdin ended; the drive stops")
-				h.stop(env.EOFDeadline)
-				return nil
+				return h.stop(env.EOFDeadline)
 			}
 			switch m.Type {
 			case storage.HelperConfig:
 				if h.configure(ctx, &m) != nil {
 					retryAt = time.Now().Add(env.RetryEvery)
 				}
-			case storage.HelperToken:
-				if m.Token != nil {
-					h.tokens.set(*m.Token)
-				}
 			case storage.HelperStop:
 				deadline := time.Duration(m.DeadlineS) * time.Second
 				if deadline <= 0 {
 					deadline = 10 * time.Minute
 				}
-				h.stop(deadline)
-				return nil
+				return h.stop(deadline)
 			default:
 				h.log.Warn("a message of an unknown type", "type", m.Type)
 			}
@@ -254,9 +268,14 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 		case <-tick.C:
 			h.mu.Lock()
 			again := h.d == nil && h.cfg != nil && !retryAt.IsZero() && !time.Now().Before(retryAt)
+			move := h.d != nil && h.cfg != nil && h.d.cfg.key() != h.cfg.key() && !time.Now().Before(retryAt)
 			cfg := h.cfg
 			h.mu.Unlock()
-			if again {
+			if move {
+				if h.move(ctx, cfg) != nil {
+					retryAt = time.Now().Add(env.RetryEvery)
+				}
+			} else if again {
 				if h.start(ctx, cfg) != nil {
 					retryAt = time.Now().Add(env.RetryEvery)
 				} else {
@@ -268,9 +287,8 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 			report.Reset(300 * time.Millisecond) // one line for many changes
 		case <-report.C:
 			h.send()
-		case <-ctx.Done():
-			h.stop(env.EOFDeadline)
-			return nil
+		case <-ctx.Done(): // SIGTERM, as when rport ends
+			return h.stop(env.EOFDeadline)
 		}
 	}
 }
@@ -288,6 +306,12 @@ func (h *helper) read(in io.Reader, msgs chan<- storage.HelperMessage) {
 		var m storage.HelperMessage
 		if err := json.Unmarshal([]byte(line), &m); err != nil {
 			h.log.Warn("a line on stdin isn't a message", "err", err)
+			continue
+		}
+		if m.Type == storage.HelperToken { // at once, also while a stop or a move waits for uploads that need it
+			if m.Token != nil {
+				h.tokens.set(*m.Token)
+			}
 			continue
 		}
 		msgs <- m
@@ -337,6 +361,9 @@ func (h *helper) configure(ctx context.Context, m *storage.HelperMessage) error 
 	}
 	h.mu.Lock()
 	d := h.d
+	if h.cfg != nil && h.cfg.tokenFor() != c.tokenFor() {
+		h.tokens.reset() // a token is for one location and access; rport sends the new one
+	}
 	h.cfg = c
 	h.mu.Unlock()
 	if d != nil && d.cfg.key() == c.key() {
@@ -349,9 +376,33 @@ func (h *helper) configure(ctx context.Context, m *storage.HelperMessage) error 
 		return nil
 	}
 	if d != nil {
-		h.log.Info("the drive is mounted again with new settings")
-		h.unmount(d, 30*time.Second)
+		return h.move(ctx, c)
 	}
+	return h.start(ctx, c)
+}
+
+// move mounts a running drive again with new settings. If its place in the bucket changes, the files that wait for
+// the old place are uploaded first: the new cache doesn't have them. Until then the drive stays as it was, and move
+// is tried again.
+func (h *helper) move(ctx context.Context, c *config) error {
+	h.mu.Lock()
+	d := h.d
+	h.mu.Unlock()
+	if d == nil {
+		return h.start(ctx, c)
+	}
+	h.log.Info("the drive is mounted again with new settings")
+	err := h.flush(d, h.env.MoveWait)
+	if err != nil && cacheFolder(d.cfg) != cacheFolder(c) {
+		files, bytes := d.v.Cache().Unsaved()
+		h.log.Warn("the drive moves when the files that wait are uploaded to its old place", "files", files, "bytes", bytes, "err", err)
+		h.mu.Lock()
+		d.stopping = false
+		h.mu.Unlock()
+		h.set(storage.DriveMounted, fmt.Sprintf("the new settings wait until %d files are uploaded to the old folder", files))
+		return err
+	}
+	h.unmountNow(d)
 	return h.start(ctx, c)
 }
 
@@ -387,12 +438,12 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 		return err
 	}
 	dir := cacheFolder(c)
-	unlock, err := secret.Lock(filepath.Join(dir, "lock"), false)
+	unlock, err := secret.Lock(filepath.Join(c.cacheDir, "lock"), false) // all of it: two helpers never share it
 	if err != nil {
 		return fmt.Errorf("the folder of the cache: %w", err)
 	}
 	if unlock == nil {
-		return fmt.Errorf("another program uses the cache of this drive (%s)", dir)
+		return fmt.Errorf("another program uses the cache folder %s", c.cacheDir)
 	}
 	defer func() {
 		if err != nil {
@@ -419,9 +470,13 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 		return fmt.Errorf("the folder of the cache can't be used: %w", err)
 	}
 	allUsers, message := c.drive.AllUsers, ""
-	if allUsers && !h.env.MayAllowOther() {
+	switch {
+	case allUsers && !h.env.MayAllowOther():
 		allUsers, message = false, msgPrivate
-		h.log.Warn("the drive is only for this account: /etc/fuse.conf doesn't have user_allow_other")
+		h.log.Warn("the drive is only for this account: Linux needs root or user_allow_other in /etc/fuse.conf, Windows the service")
+	case !allUsers && !h.env.MayBePrivate():
+		message = msgShared
+		h.log.Warn(msgShared)
 	}
 	name := "gcs:" + c.location.Bucket + "/" + strings.TrimSuffix(c.folder(), "/")
 	if runtime.GOOS == "windows" {
@@ -468,6 +523,16 @@ func (h *helper) notice(n cache.Notice) {
 
 // unmount ends a running drive: after the uploads that wait, or wait at most.
 func (h *helper) unmount(d *running, wait time.Duration) {
+	if err := h.flush(d, wait); err != nil {
+		files, bytes := d.v.Cache().Unsaved()
+		h.log.Warn("files aren't uploaded; they stay on this computer and are uploaded when the drive starts again",
+			"files", files, "bytes", bytes)
+	}
+	h.unmountNow(d)
+}
+
+// flush waits for the uploads of a drive, at most wait. The drive stays mounted.
+func (h *helper) flush(d *running, wait time.Duration) error {
 	h.mu.Lock()
 	d.stopping = true
 	h.mu.Unlock()
@@ -488,11 +553,11 @@ wait:
 	}
 	tick.Stop()
 	cancel()
-	if err != nil {
-		files, bytes := d.v.Cache().Unsaved()
-		h.log.Warn("files aren't uploaded; they stay on this computer and are uploaded when the drive starts again",
-			"files", files, "bytes", bytes)
-	}
+	return err
+}
+
+// unmountNow unmounts a drive.
+func (h *helper) unmountNow(d *running) {
 	if d.unmount != nil {
 		if err := d.unmount(); err != nil {
 			h.log.Warn("unmount", "err", err)
@@ -530,15 +595,37 @@ func (h *helper) end(message string) {
 	h.set(storage.DriveNotMounted, message)
 }
 
+// ErrUnsaved is Run's answer when files wait in the cache for an upload: it mustn't be deleted.
+var ErrUnsaved = errors.New("files that aren't uploaded yet stay in the cache")
+
 // stop ends the helper's work.
-func (h *helper) stop(wait time.Duration) {
+func (h *helper) stop(wait time.Duration) error {
 	h.mu.Lock()
-	d := h.d
+	d, cfg := h.d, h.cfg
 	h.mu.Unlock()
 	if d != nil {
 		h.unmount(d, wait)
 	}
+	n := 0
+	if cfg != nil {
+		n = unsavedIn(cfg.cacheDir)
+	}
+	if n > 0 {
+		h.set(storage.DriveNotMounted, fmt.Sprintf("%d files aren't uploaded yet; they are when the drive starts again", n))
+		return fmt.Errorf("%w (%d in %s)", ErrUnsaved, n, cfg.cacheDir)
+	}
 	h.set(storage.DriveNotMounted, "")
+	return nil
+}
+
+// unsavedIn counts the files that wait for an upload in the caches of a drive's folder: of its place in the bucket
+// now, and of those that it had before.
+func unsavedIn(cacheDir string) (n int) {
+	dirs, _ := filepath.Glob(filepath.Join(cacheDir, "*", "cache"))
+	for _, d := range dirs {
+		n += cache.Left(d)
+	}
+	return n
 }
 
 func (h *helper) status() *storage.DriveStatus {

@@ -438,7 +438,8 @@ Not for everything:
 
 Cloud drives work on Linux (amd64 and arm64, with FUSE 3) and Windows (with WinFsp, as a network drive). On Linux a drive
 for all accounts of the device needs the Procy client to run as root, or `user_allow_other` in `/etc/fuse.conf`;
-otherwise it is only visible to the Procy client's account, and the website says so. Copies run where the Procy client
+otherwise it is only visible to the Procy client's account, and the website says so. On Windows, the drives of the Procy client's service
+are seen by all accounts of the device, and the website says so too. Copies run where the Procy client
 runs.
 
 ### procy-tunnel

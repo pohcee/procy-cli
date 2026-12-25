@@ -365,3 +365,42 @@ func TestCanceledPutIsDoneOrNot(t *testing.T) {
 	_, _, there = f.Object("big")
 	require.False(t, there)
 }
+
+// A copy whose answer was lost is known also for a file without a time of its own (made by another tool).
+func TestLostAnswerOfAFileWithoutTime(t *testing.T) {
+	r, f := newRemote(t, "")
+	f.SetNow(func() time.Time { return time.Now().UTC().Add(-time.Hour) }) // written an hour ago
+	f.PutObject("a", []byte("A"), time.Time{})
+	f.SetNow(func() time.Time { return time.Now().UTC() })
+	f.LoseAnswer(gcstest.OpCopy, 1)
+	_, err := r.Rename(t.Context(), "a", "b", false, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"b"}, f.Names())
+}
+
+// A file that was at the new name already isn't taken for a copy: a rename that doesn't replace is refused.
+func TestNoReplaceOntoTheSameFile(t *testing.T) {
+	r, f := newRemote(t, "")
+	f.SetNow(func() time.Time { return time.Now().UTC().Add(-time.Hour) })
+	at := time.Now().Add(-2 * time.Hour)
+	f.PutObject("a", []byte("A"), at)
+	f.PutObject("b", []byte("A"), at)
+	f.SetNow(func() time.Time { return time.Now().UTC() })
+	_, err := r.Rename(t.Context(), "a", "b", false, nil)
+	var re *remote.Error
+	require.ErrorAs(t, err, &re)
+	require.Equal(t, remote.CodeExists, re.Code)
+	require.Equal(t, []string{"a", "b"}, f.Names())
+}
+
+// An object "dir/" with content (another tool's) isn't deleted with the folder.
+func TestRmdirKeepsDataInThePlaceholder(t *testing.T) {
+	r, f := newRemote(t, "")
+	f.PutObject("dir/", []byte("data"), time.Now())
+	err := r.Remove(t.Context(), "dir", true)
+	var re *remote.Error
+	require.ErrorAs(t, err, &re)
+	require.Equal(t, remote.CodeNotEmpty, re.Code)
+	_, _, ok := f.Object("dir/")
+	require.True(t, ok)
+}

@@ -4,11 +4,12 @@ package clouddrive
 
 import (
 	"context"
-	"errors"
+	"net/http"
 	"sync"
 	"time"
 
 	"github.com/pohcee/procy-server/share/storage"
+	"github.com/pohcee/procy-server/share/storage/gcs"
 )
 
 // fedTokens are the access tokens that rport sends (locations with a key in Procy's vault): short-lived, and only for
@@ -24,10 +25,20 @@ type fedTokens struct {
 // ahead: a token that runs out sooner than this isn't used, so that a request doesn't fail half way.
 const ahead = 30 * time.Second
 
-var errNoToken = errors.New("no access token from the Procy client (it sends one when the device is connected to Procy)")
+// errNoToken is like Google's answer to a missing token, so that the client doesn't ask again at once (rport sends
+// tokens on its own) and the drive takes it as offline.
+var errNoToken = &gcs.Error{Op: "token", Status: http.StatusUnauthorized,
+	Message: "no access token from the Procy client (it sends one when the device is connected to Procy)"}
 
 func newFedTokens(wait time.Duration) *fedTokens {
 	return &fedTokens{wait: wait, fresh: make(chan struct{})}
+}
+
+// reset forgets the token: it is for another location.
+func (f *fedTokens) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.token = storage.Token{}
 }
 
 func (f *fedTokens) set(t storage.Token) {

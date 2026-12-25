@@ -393,6 +393,8 @@ func (r *Remote) SetTime(ctx context.Context, path string, mtime int64, x *remot
 		r.note(o)
 		return nil, changed()
 	}
+	// SetMTime's precondition is the metageneration only, which a new generation also starts at: a write by somebody
+	// else between the Stat and this gets our time (it is noticed below). TODO: ifGenerationMatch, once gcs has it.
 	n, err := r.c.SetMTime(sure(ctx), name, o.Metageneration, time.Unix(0, mtime))
 	if err != nil {
 		return nil, fail(err)
@@ -488,20 +490,29 @@ func (r *Remote) rmdir(ctx context.Context, path string) error {
 	}
 	prefix := r.dirName(path)
 	others := false
+	var placeholder *gcs.Object
 	err := r.c.List(ctx, prefix, "", func(o gcs.Object) error {
 		if o.Name != prefix {
 			others = true
 			return errStop
 		}
+		placeholder = &o
 		return nil
 	}, nil)
 	switch {
 	case err != nil && !errors.Is(err, errStop):
 		return fail(err)
-	case others:
+	case others, placeholder != nil && placeholder.Size > 0: // data of another tool in "dir/" isn't deleted
 		return &remote.Error{Code: remote.CodeNotEmpty, Message: "The folder isn't empty."}
 	}
-	err = r.c.Delete(sure(ctx), prefix, nil)
+	var gen *int64
+	if placeholder != nil {
+		gen = &placeholder.Generation
+	}
+	err = r.c.Delete(sure(ctx), prefix, gen)
+	if errors.Is(err, gcs.ErrPrecondition) {
+		return &remote.Error{Code: remote.CodeNotEmpty, Message: "The folder was written meanwhile."}
+	}
 	if errors.Is(err, gcs.ErrNotFound) {
 		if _, err := r.c.Stat(ctx, r.object(path)); err == nil {
 			return &remote.Error{Code: remote.CodeNotDir, Message: "It is a file."}
@@ -565,9 +576,10 @@ func (r *Remote) renameFile(ctx context.Context, src gcs.Object, from, to string
 			return nil, &remote.Error{Code: remote.CodeIsDir, Message: "A folder has the name."}
 		}
 	}
+	since := time.Now()
 	o, err := r.c.Copy(sure(ctx), src.Name, src.Generation, dst, gen)
 	if err != nil {
-		if done, ok := r.copied(ctx, src, dst, err); ok {
+		if done, ok := r.copied(ctx, src, dst, since, err); ok {
 			o, err = done, nil
 		}
 	}
@@ -589,9 +601,13 @@ func (r *Remote) renameFile(ctx context.Context, src gcs.Object, from, to string
 	return r.entryOf(o, base(to)), nil
 }
 
+// copySkew is how far Google's clock may be behind this computer's, for copied.
+const copySkew = 2 * time.Minute
+
 // copied tells whether dst is a copy of src after an error of Copy that may hide a copy that was done: a lost answer,
-// or a retry that found the copy of the first attempt in the way.
-func (r *Remote) copied(ctx context.Context, src gcs.Object, dst string, err error) (gcs.Object, bool) {
+// or a retry that found the copy of the first attempt in the way. A copy keeps the metadata of the source, and is
+// written after since: a file that was there before isn't taken for it, even if it has the same content.
+func (r *Remote) copied(ctx context.Context, src gcs.Object, dst string, since time.Time, err error) (gcs.Object, bool) {
 	if !errors.Is(err, gcs.ErrPrecondition) && !errors.Is(fail(err), remote.ErrOffline) {
 		return gcs.Object{}, false
 	}
@@ -599,7 +615,9 @@ func (r *Remote) copied(ctx context.Context, src gcs.Object, dst string, err err
 	if serr != nil || o.Generation == src.Generation {
 		return gcs.Object{}, false
 	}
-	same := o.Size == src.Size && o.HasCRC32C && src.HasCRC32C && o.CRC32C == src.CRC32C && o.MTime.Equal(src.MTime)
+	same := o.Size == src.Size && o.HasCRC32C && src.HasCRC32C && o.CRC32C == src.CRC32C &&
+		o.Metadata[gcs.MTimeKey] == src.Metadata[gcs.MTimeKey] &&
+		!o.Updated.Before(since.Add(-copySkew))
 	return o, same
 }
 
@@ -641,9 +659,10 @@ func (r *Remote) renameDir(ctx context.Context, from, to string, replace bool, x
 		if err := gcs.ValidName(dst); err != nil {
 			return nil, &remote.Error{Code: remote.CodeBadName, Message: "A name in the folder would be too long: " + err.Error()}
 		}
+		since := time.Now()
 		n, err := r.c.Copy(sure(ctx), o.Name, o.Generation, dst, &zero)
 		if err != nil {
-			if done, ok := r.copied(ctx, o, dst, err); ok {
+			if done, ok := r.copied(ctx, o, dst, since, err); ok {
 				n, err = done, nil
 			}
 		}

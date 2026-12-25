@@ -158,5 +158,14 @@ func MountAt(v *vfs.VFS, where string, o MountOptions) (gone <-chan error, unmou
 	return gone, unmount, false, err
 }
 
-// MayAllowOther: on Windows the drives of Local System are for all, and those of a person for that one.
-func MayAllowOther() bool { return true }
+// MayAllowOther: on Windows the drive letters of Local System (the Procy client's service) are for all accounts, and
+// those of a person for that one.
+func MayAllowOther() bool { return isLocalSystem() }
+
+// MayBePrivate tells whether a drive can be for this account only: not for Local System, whose drives all see.
+func MayBePrivate() bool { return !isLocalSystem() }
+
+func isLocalSystem() bool {
+	u, err := windows.GetCurrentProcessToken().GetTokenUser()
+	return err == nil && u.User.Sid.IsWellKnown(windows.WinLocalSystemSid)
+}

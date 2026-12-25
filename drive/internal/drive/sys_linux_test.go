@@ -30,3 +30,21 @@ func TestCleanUpAfterACrash(t *testing.T) {
 	require.Equal(t, "-u -z -- "+place+"\n", string(args))
 	require.NoDirExists(t, place)
 }
+
+// A drive for all accounts needs the folders on the way to it open to all; others are only for this account.
+func TestPrepareMakesFolders(t *testing.T) {
+	defer syscall.Umask(syscall.Umask(0o022))
+	base := t.TempDir()
+	path, made, err := prepare(filepath.Join(base, "team", "drive"), 0o755)
+	require.NoError(t, err)
+	require.True(t, made)
+	st, err := os.Stat(filepath.Dir(path))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o755), st.Mode().Perm())
+
+	path, _, err = Prepare(filepath.Join(base, "mine", "drive"))
+	require.NoError(t, err)
+	st, err = os.Stat(filepath.Dir(path))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o700), st.Mode().Perm())
+}
