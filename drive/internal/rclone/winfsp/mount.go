@@ -39,7 +39,9 @@ func waitFor(fn func() bool) (ok bool) {
 	return false
 }
 
-// Mount mounts the file system as a drive letter such as "P:"
+// Mount mounts the file system at mountpoint: a drive letter such as "P:", which shows as a network drive, or the full
+// path of a folder that isn't there yet, which WinFsp makes (and takes away again) and which shows as a disk: WinFsp
+// takes a volume prefix only at a drive letter.
 //
 // The mount point will be ready when this returns.
 //
