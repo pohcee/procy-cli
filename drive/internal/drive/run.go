@@ -18,7 +18,10 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/cache"
+	"github.com/pohcee/procy-server/share/storage/gcs"
+
 	"github.com/pohcee/procy-cli/drive/internal/remote"
+	"github.com/pohcee/procy-cli/drive/internal/shared"
 	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
@@ -44,14 +47,31 @@ var (
 	notifyUser  = notify
 	noticePause = 15 * time.Second
 	fullFor     = 45 * time.Second
+	// sharedClient are options of the bucket's client of shared storage: tests point it at a fake bucket.
+	sharedClient gcs.Options
 )
+
+// link is how a drive reaches its files: remote.Client for a folder of a device, shared.Link for shared storage.
+type link interface {
+	vfs.Remote
+	Run(ctx context.Context)
+	State() (remote.State, <-chan struct{})
+	Retry(asker remote.Asker)
+	SetUnsaved(files int, bytes int64)
+}
+
+// ender is a link that may end for good (shared storage: an administrator ended the session).
+type ender interface{ Ended() <-chan struct{} }
+
+// writeChecker is a link that refuses some changes at once (shared storage: folders that may only be read).
+type writeChecker interface{ WriteCheck(path string) error }
 
 type mounted struct {
 	spec   *Spec
 	dir    string
 	o      RunOptions
 	log    *slog.Logger
-	client *remote.Client
+	client link
 
 	mu      sync.Mutex
 	v       *vfs.VFS
@@ -145,16 +165,7 @@ func (m *mounted) run(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-	t := m.spec.Target
-	t.ClientID, t.App = m.spec.DeviceID, m.o.App
-	t.MountedAs = m.spec.Mount
-	o := remote.Options{
-		URL: api.Socket(m.spec.Auth.Host), Target: t, Header: m.header, Asker: first, Log: m.log, Check: m.check,
-	}
-	if m.o.Quick {
-		o = o.Quick()
-	}
-	client := remote.New(o)
+	client := m.newLink(first)
 	m.mu.Lock()
 	m.client = client
 	m.mu.Unlock()
@@ -175,6 +186,38 @@ func (m *mounted) run(ctx context.Context) error {
 		go m.watch(clientCtx)
 	}
 	return m.serve(ctx, info)
+}
+
+// newLink makes the link of the drive.
+func (m *mounted) newLink(first remote.Asker) link {
+	if m.spec.Shared() {
+		return shared.New(shared.Options{
+			Server: func(ctx context.Context) (*api.Server, error) {
+				h, err := m.header(ctx)
+				return &api.Server{Host: m.spec.Auth.Host, Header: h}, err
+			},
+			Computer: m.spec.Target.Computer, Mount: m.spec.Mount, ReadOnly: m.spec.Target.ReadOnly, Check: m.check,
+			Client: sharedClient, CacheDir: m.dir, Log: m.log, Quick: m.o.Quick,
+		})
+	}
+	t := m.spec.Target
+	t.ClientID, t.App = m.spec.DeviceID, m.o.App
+	t.MountedAs = m.spec.Mount
+	o := remote.Options{
+		URL: api.Socket(m.spec.Auth.Host), Target: t, Header: m.header, Asker: first, Log: m.log, Check: m.check,
+	}
+	if m.o.Quick {
+		o = o.Quick()
+	}
+	return remote.New(o)
+}
+
+// linkEnded is closed when the link ended for good; nil if it can't.
+func (m *mounted) linkEnded() <-chan struct{} {
+	if e, ok := m.client.(ender); ok {
+		return e.Ended()
+	}
+	return nil
 }
 
 // check refuses a connection as another account than before, for example after the saved password was replaced: what isn't
@@ -227,6 +270,9 @@ func (m *mounted) firstConnection(ctx context.Context, asker remote.Asker) (*rem
 		}
 		select {
 		case <-changed:
+		case <-m.linkEnded():
+			s, _ := m.client.State()
+			return nil, s.Err
 		case e := <-m.wantEnd:
 			e.done <- nil
 			return nil, errUnmounted
@@ -282,8 +328,8 @@ func (m *mounted) watchSignIn(ctx context.Context) {
 
 func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 	step := 100 * time.Nanosecond
-	if m.spec.Target.Kind == remote.KindSFTP {
-		step = time.Second // it has no finer ones
+	if m.spec.Target.Kind == remote.KindSFTP || m.spec.Shared() {
+		step = time.Second // they have no finer ones
 	}
 	computer, _ := os.Hostname()
 	readOnly := info.ReadOnly || m.spec.Target.ReadOnly
@@ -292,15 +338,27 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 		return fmt.Errorf("the folder for unsaved files can't be used: %w", err)
 	}
 	others, _ := leftIn(m.dir, filepath.Base(own))
-	o := MountSettings().Options(vfs.Options{
+	settings := MountSettings()
+	if m.spec.CacheMax > 0 {
+		settings.MaxSize = m.spec.CacheMax
+	}
+	var check func(string) error
+	if c, ok := m.client.(writeChecker); ok {
+		check = c.WriteCheck
+	}
+	o := settings.Options(vfs.Options{
 		Cache: cache.Options{
 			Dir: own, Computer: computer, FoldCase: !info.CaseSensitive, TimeStep: step,
 			Unsaved: m.client.SetUnsaved, Notice: m.notice,
 		},
-		FoldLookup: foldLookup, WindowsNames: m.spec.Target.Kind == remote.KindSMB, ReadOnly: readOnly, Log: m.log,
+		FoldLookup: foldLookup, WindowsNames: m.spec.Target.Kind == remote.KindSMB, ReadOnly: readOnly, WriteCheck: check,
+		Log: m.log,
 	})
 	if m.o.Quick {
 		o.Cache.SaveAfter, o.Patience = 20*time.Millisecond, 500*time.Millisecond
+		if m.spec.Shared() {
+			o.Cache.Retry = 50 * time.Millisecond
+		}
 	}
 	v, err := vfs.New(m.client, o)
 	if err != nil {
@@ -320,6 +378,14 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 	defer m.cleanUp()
 	for {
 		select {
+		case <-m.linkEnded(): // shared storage: no more access, so nothing can be saved any more
+			if err := unmount(); err != nil {
+				m.log.Warn("unmount", "err", err)
+				forceUnmount(m.spec.Mount)
+			}
+			m.set(func() { m.isOn = false })
+			m.endedHere(own)
+			return nil
 		case err := <-gone: // with the tools of the system
 			m.log.Info("unmounted", "err", err)
 			m.ejected(ctx)

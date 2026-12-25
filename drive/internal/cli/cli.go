@@ -64,11 +64,15 @@ Commands (the procy-* commands, same arguments):
                      Create or reuse a tunnel.
 @  mount CLIENT:path FOLDER
 @                     Map a folder of a client, or a share on its network (CLIENT://nas/share), as a drive.
+@  mount shared FOLDER
+@                     Mount your organization's shared storage as a drive (beta).
 @  unmount FOLDER     Unmap it, when all is saved.
 @  mounts             List the mapped drives, and what isn't saved yet.
   storage locations|list [DEVICE]|run|pause|resume|continue COPY [--json]
                      Cloud storage: copies of devices' folders to Google Cloud Storage, and cloud drives
                      (see procy help storage).
+  operator org show|set ORG ... | operator requests
+                     For Procy's operators: features they turn on per organization (see procy help operator).
   status             Server status.
   status --switches  The switches of this computer: connect out, accept connections, be managed.
   service status     The Procy client of this device. Also start, stop, restart, logs, install, update and
@@ -101,19 +105,30 @@ https://github.com/winfsp/winfsp
 `
 
 const usageMount = `Usage: NAME mount [options] DEVICE:FOLDER WHERE
+       NAME mount [options] shared WHERE
+       NAME mount
 
   NAME mount web-01:/var/www ~/www             a folder of a device
   NAME mount pc:C:\Data P:                     a folder of Windows (for its administrators)
   NAME mount web-01://nas/projects P:          a share that the device can reach
   NAME mount web-01://localhost/data P:        a share of the device itself
+  NAME mount shared S:                         your organization's shared storage (beta)
 
 WHERE is a folder on Linux and a drive letter on Windows. DEVICE is a name or an id in Procy.
 Changes are kept on this computer until the device has them. If somebody else changed a file too, both versions are kept.
+Without arguments, it lists the drives, as NAME mounts does, and says if shared storage can be mounted.
+
+Shared storage is set up by an administrator on the website (Settings, Cloud storage). Its files go straight between
+this computer and Google Cloud Storage. What you may change is set by your user groups: folders that you may only read
+are read only. Access is checked again every few minutes, so a change of the rules takes effect within 15 minutes.
 
 Options:
   --as ACCOUNT    Sign in with this account, such as 'DOMAIN\user'. Its saved password is used if there is one.
-  --read-only     Change nothing on the device.
+  --read-only     Change nothing on the device, or in shared storage.
   --at-login      Map the drive again at each sign-in to this computer.
+  --cache-size SIZE
+                  Shared storage: how much of what was only read is kept on this computer, such as 20GB
+                  (default 10GiB; GB is 1000 MB, GiB 1024 MiB).
   --              What follows aren't options, for a device whose name begins with "-".
 `
 
@@ -291,7 +306,7 @@ func usage() string {
 
 func (a *app) help(command string) error {
 	helps := map[string]string{"": usage(), "connect": usageConnect, "forward": usageForward, "service": usageService,
-		"upgrade": usageUpgrade, "storage": usageStorage}
+		"upgrade": usageUpgrade, "storage": usageStorage, "operator": usageOperator}
 	if drivesBuilt {
 		helps["mount"], helps["unmount"], helps["mounts"] = usageMount, usageUnmount, usageMounts
 	}
@@ -356,7 +371,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return err
 	}
 	commands := map[string]func(context.Context, *params) error{"connect": a.connect, "forward": a.forward, "service": a.service,
-		"upgrade": a.upgrade, "storage": a.storage}
+		"upgrade": a.upgrade, "storage": a.storage, "operator": a.operator}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
 	}

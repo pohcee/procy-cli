@@ -160,7 +160,7 @@ type completer struct{ a *app }
 func commandsOf() []string {
 	all := []string{"login", "logout", "whoami", "orgs", "org", "help", "version", "clients", "ssh", "rdp", "scp", "rsync",
 		"sshfs", "forward", "connect", "service", "tunnel", "mount", "unmount", "mounts", "status", "metadata", "credentials",
-		"storage", "completion", "licenses", "upgrade"}
+		"storage", "operator", "completion", "licenses", "upgrade"}
 	return slices.DeleteFunc(all, func(c string) bool {
 		return !drivesBuilt && slices.Contains([]string{"mount", "unmount", "mounts"}, c) ||
 			osName() == "windows" && (c == "rsync" || c == "sshfs")
@@ -246,8 +246,8 @@ var flags = map[string][]string{
 	"clients": {"--json", "--status=", "--online"}, "ssh": {"--verbose", "--copy-key"}, "rdp": {"--user=", "-u="}, "rsync": {"-d"},
 	"credentials": {"--json"}, "forward": {"--end-to-end", "--local=", "--print-port"},
 	"connect": {"--stdio", "--check", "--end-to-end", "--scheme=", "--quiet"},
-	"mount":   {"--as=", "--read-only", "--at-login"}, "unmount": {"--all", "--now", "--forget"}, "mounts": {"--json"},
-	"storage": {"--json"},
+	"mount":   {"--as=", "--read-only", "--at-login", "--cache-size="}, "unmount": {"--all", "--now", "--forget"}, "mounts": {"--json"},
+	"storage": {"--json"}, "operator": {"--json", "--limit=", "--decline=", "--answer="},
 }
 
 // command completes the last of the words after a command.
@@ -300,6 +300,8 @@ func (c *completer) command(ctx context.Context, command string, words []string)
 		if len(before) == 1 && before[0] == "list" {
 			return completeWords, c.clients(ctx)
 		}
+	case "operator":
+		return completeWords, operatorWords(before)
 	case "completion":
 		if first {
 			return completeWords, []string{"bash", "zsh", "powershell"}
@@ -315,7 +317,7 @@ func (c *completer) command(ctx context.Context, command string, words []string)
 		return completeWords, offers
 	case "sshfs", "mount":
 		if first && !remote {
-			return completeWords, c.clients(ctx)
+			return completeWords, append(mountWords(command), c.clients(ctx)...)
 		}
 		if strings.HasSuffix(words[max(last-1, 0)], ":") || strings.Contains(cur, ":") {
 			return completeWords, nil // the folder is on the device
@@ -395,4 +397,27 @@ func (c *completer) clients(ctx context.Context) []string {
 		_ = secret.WritePlain(file, []byte(strings.Join(names, "\n")+"\n"))
 	}
 	return names
+}
+
+// mountWords are what procy mount offers besides devices.
+func mountWords(command string) []string {
+	if command == "mount" {
+		return []string{"shared"}
+	}
+	return nil
+}
+
+// operatorWords are the words of procy operator after before.
+func operatorWords(before []string) []string {
+	switch {
+	case len(before) == 0:
+		return []string{"org", "requests"}
+	case len(before) == 1 && before[0] == "org":
+		return []string{"show", "set"}
+	case len(before) == 3 && before[0] == "org" && before[1] == "set":
+		return []string{"procy-storage", "desktop-recordings"}
+	case len(before) == 4 && before[0] == "org" && before[1] == "set":
+		return []string{"on", "off"}
+	}
+	return nil
 }

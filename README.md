@@ -403,6 +403,40 @@ Windows shows those of an elevated one ("Run as administrator") only to elevated
 Drives on Windows use WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos:
 <https://github.com/winfsp/winfsp>
 
+### procy mount shared (beta)
+
+Your organization's shared storage as a drive of this computer: one Google Cloud Storage bucket, or Procy storage, that
+all sites and people of the organization use. An administrator turns it on and gives user groups read or read and write
+access to folders on the website (Settings, Cloud storage, Shared storage).
+
+```
+$ procy mount shared ~/shared                   # Linux; on Windows a letter, such as S:
+$ procy mount shared S: --read-only
+$ procy mount shared S: --cache-size 20GB       # how much of what was only read is kept here (default 10 GiB)
+$ procy mount                                   # the drives, and whether shared storage can be mounted
+$ procy unmount shared
+```
+
+The files go straight between this computer and Google; the server only gives short-lived access to the folders that
+your user groups may use. Folders that you may only read are read only on the drive, and folders that you may not see
+aren't shown. Access is checked again every few minutes, so a change of the rules, or a session that an administrator
+disconnects, takes effect within 15 minutes. What you saved and couldn't be uploaded, for example while shared storage
+is over its size limit, stays on this computer and is uploaded later; if an administrator ends the session, the drive is
+unmounted and those files are kept until it is mounted again. Linux (64-bit) and Windows only.
+
+### procy operator
+
+For Procy's operators (administrators of the organization `_system`): the features that operators turn on per
+organization because they cost them per organization, and the organizations' requests for them.
+
+```
+$ procy operator org show ORG
+$ procy operator org set ORG procy-storage on --limit 50GB
+$ procy operator org set ORG desktop-recordings off
+$ procy operator requests
+$ procy operator requests --decline ID --answer "TEXT"
+```
+
 ### procy storage
 
 Copies of a device's folders or shared drives to a Google Cloud Storage bucket, and cloud drives: a bucket that is a

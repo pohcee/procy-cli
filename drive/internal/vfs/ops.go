@@ -72,8 +72,8 @@ func (h *Handle) Attr() Attr {
 
 // SetTime sets when the open file was changed.
 func (h *Handle) SetTime(ctx context.Context, t time.Time) error {
-	if h.node.v.o.ReadOnly {
-		return syscall.EROFS
+	if err := h.node.v.refuse(h.node.Path()); err != nil {
+		return err
 	}
 	if h.Handle.SetTime(t.UnixNano()) {
 		return nil
@@ -90,6 +90,17 @@ func (h *Handle) WriteAt(ctx context.Context, b []byte, off int64) (int, error) 
 		off = h.Info().Size
 	}
 	return h.Handle.WriteAt(ctx, b, off)
+}
+
+// refuse is the error for a change of path that may not be made, or nil.
+func (v *VFS) refuse(path string) error {
+	if v.o.ReadOnly {
+		return syscall.EROFS
+	}
+	if v.o.WriteCheck != nil {
+		return v.o.WriteCheck(path)
+	}
+	return nil
 }
 
 // Mode is how to open a file.
@@ -164,11 +175,13 @@ func (n *Node) Open(ctx context.Context, m Mode) (*Handle, error) {
 	if n.IsDir() {
 		return nil, syscall.EISDIR
 	}
-	if m.Write && v.o.ReadOnly {
-		return nil, syscall.EROFS
-	}
 	path, unlock := n.use()
 	defer unlock()
+	if m.Write {
+		if err := v.refuse(path); err != nil {
+			return nil, err
+		}
+	}
 	return n.open(ctx, path, m)
 }
 
@@ -241,6 +254,9 @@ func (n *Node) Create(ctx context.Context, name string, m Mode) (*Handle, error)
 	paths, unlock := v.in([]*Node{n}, name)
 	defer unlock()
 	path := paths[0]
+	if err := v.refuse(path); err != nil {
+		return nil, err
+	}
 	k, err := n.lookup(ctx, name, freshToCreate)
 	m.Write = true
 	if err == nil {
@@ -326,8 +342,8 @@ func (n *Node) Sync() error {
 // SetTime sets when the node was changed.
 func (n *Node) SetTime(ctx context.Context, t time.Time) error {
 	v := n.v
-	if v.o.ReadOnly {
-		return syscall.EROFS
+	if err := v.refuse(n.Path()); err != nil {
+		return err
 	}
 	v.mu.Lock()
 	here, open := n.here(), n.opened(asker(ctx))
@@ -391,6 +407,9 @@ func (n *Node) Mkdir(ctx context.Context, name string) (*Node, error) {
 	}
 	paths, unlock := v.in([]*Node{n}, name)
 	defer unlock()
+	if err := v.refuse(paths[0]); err != nil {
+		return nil, err
+	}
 	if _, ok := v.c.Changed(paths[0]); ok {
 		return nil, syscall.EEXIST
 	}
@@ -417,8 +436,8 @@ func (n *Node) Mkdir(ctx context.Context, name string) (*Node, error) {
 
 // MayRemove tells whether Remove can work now. Windows asks this, and doesn't tell a program what comes of it later.
 func (v *VFS) MayRemove(ctx context.Context, path string) error {
-	if v.o.ReadOnly {
-		return syscall.EROFS
+	if err := v.refuse(strings.Trim(path, "/")); err != nil {
+		return err
 	}
 	n, err := v.Lookup(ctx, path)
 	if err != nil {
@@ -438,8 +457,8 @@ func (v *VFS) MayRemove(ctx context.Context, path string) error {
 // Remove deletes a file, or an empty folder.
 func (n *Node) Remove(ctx context.Context, name string) error {
 	v := n.v
-	if v.o.ReadOnly {
-		return syscall.EROFS
+	if err := v.refuse(join(n.Path(), name)); err != nil {
+		return err
 	}
 	k, err := n.lookup(ctx, name, v.freshFor())
 	if err != nil {
@@ -589,8 +608,11 @@ func (v *VFS) notice(n cache.Notice) {
 // ours goes beside it.
 func (n *Node) Rename(ctx context.Context, name string, to *Node, newName string, replace bool) error {
 	v := n.v
-	if v.o.ReadOnly {
-		return syscall.EROFS
+	if err := v.refuse(join(n.Path(), name)); err != nil {
+		return err
+	}
+	if err := v.refuse(join(to.Path(), newName)); err != nil {
+		return err
 	}
 	if err := v.goodName(newName); err != nil {
 		return err

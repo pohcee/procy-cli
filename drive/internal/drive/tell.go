@@ -20,6 +20,7 @@ import (
 const (
 	noticeStart = "start" // it couldn't be mounted when nobody was there
 	noticeKept  = "kept"  // it ended before all was saved
+	noticeEnded = "ended" // shared storage: an administrator ended the session, or the access ended
 )
 
 // notifying are the messages that are on their way to the screen.
@@ -56,8 +57,8 @@ func (m *mounted) watch(ctx context.Context) {
 			m.tell(m.needs(st))
 		case !toldWait && st.UnsavedFiles > 0 && time.Since(off) >= t.waiting:
 			toldWait = true
-			m.tell(fmt.Sprintf("%s of the drive %s can't be saved on the device now, as the drive isn't connected. Nothing is lost: what isn't saved stays on this computer until then.",
-				files(st.UnsavedFiles), m.spec.Mount))
+			m.tell(fmt.Sprintf("%s of the drive %s can't be saved %s now, as the drive isn't connected. Nothing is lost: what isn't saved stays on this computer until then.",
+				files(st.UnsavedFiles), m.spec.Mount, m.spec.store()))
 		}
 		select {
 		case <-changed:
@@ -103,6 +104,25 @@ func (m *mounted) kept() {
 	if n, _ := m.v.Cache().Unsaved(); n > 0 {
 		m.notice(cache.Notice{Kind: noticeKept, Path: files(n), At: time.Now()})
 	}
+}
+
+// endedHere says that shared storage ended for this computer, and where what wasn't saved is kept.
+func (m *mounted) endedHere(own string) {
+	s, _ := m.client.State()
+	err := s.Err
+	if err == nil {
+		err = errors.New("shared storage ended for this computer")
+	}
+	m.set(func() { m.failed = err })
+	text := sentence(err.Error())
+	if n, _ := m.v.Cache().Unsaved(); n > 0 {
+		text += fmt.Sprintf(" What wasn't saved in shared storage (%s) is kept on this computer, in %s. It is saved when shared storage is mounted again, if you may still change it.",
+			files(n), own)
+	}
+	n := cache.Notice{Kind: noticeEnded, Path: m.spec.Mount, Err: text, At: time.Now()}
+	addNotice(m.dir, n)
+	notifyUser(Explain(n)) // at once, not with others later: the program ends
+	m.log.Warn("shared storage ended", "why", text)
 }
 
 // startFailed tells why a drive can't be mounted that nobody waits for. systemd tries again all the time, so what was told
@@ -153,8 +173,8 @@ func (m *mounted) ejected(ctx context.Context) {
 			return
 		case <-tell:
 			n, _ := m.v.Cache().Unsaved()
-			m.tell(fmt.Sprintf("The drive %s was unmapped, but %s can't be saved on the device yet. Leave this computer on for a while, or map the drive again later. Nothing is lost: what isn't saved stays on this computer until then.",
-				m.spec.Mount, files(n)))
+			m.tell(fmt.Sprintf("The drive %s was unmapped, but %s can't be saved %s yet. Leave this computer on for a while, or map the drive again later. Nothing is lost: what isn't saved stays on this computer until then.",
+				m.spec.Mount, files(n), m.spec.store()))
 		case e := <-m.wantEnd:
 			now, err := m.flush(e)
 			if err != nil {

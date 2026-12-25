@@ -73,7 +73,6 @@ func TestParse(t *testing.T) {
 		{"--as needs a value", []string{"mount", "a:", "b", "--as="}},
 		{"--read-only has no value", []string{"mount", "a:", "b", "--read-only=yes"}},
 		{"Unknown command: nope", []string{"nope"}},
-		{"Usage", []string{"mount"}},
 		{"Usage", []string{"mount", "a", "b", "c"}},
 		{"Usage", []string{"unmount"}},
 		{"Usage", []string{"unmount", "--all", "x"}},
@@ -88,6 +87,7 @@ func TestParse(t *testing.T) {
 	require.Contains(t, ok(t, "--help"), "whoami")
 	require.Equal(t, "dev\n", ok(t, "--version"))
 	require.Equal(t, "No drives are mapped.\n", ok(t, "mounts"))
+	require.Equal(t, "No drives are mapped.\n", ok(t, "mount"), "without arguments: the list")
 	require.Equal(t, "[]\n", ok(t, "mounts", "--json"))
 }
 

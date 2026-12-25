@@ -25,7 +25,11 @@ type API struct {
 	Down int
 	// MintFails answers the making of an organization's token with this status, as a server that restarts.
 	MintFails int
-	minted    int
+	// Shared is the organization's shared storage; nil: the server has none (an older one).
+	Shared *Shared
+	// Operator is what the operator routes answer; nil: they are missing.
+	Operator *Operator
+	minted   int
 }
 
 // Change lets a test look at or change the API while it is used.
@@ -144,5 +148,7 @@ func (s *Server) API() *API {
 		a.Revoked = append(a.Revoked, token)
 		delete(a.Tokens, token)
 	})
+	a.sharedRoutes(handle, answer, refuse)
+	a.operatorRoutes(handle, answer, refuse)
 	return a
 }

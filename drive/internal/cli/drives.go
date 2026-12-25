@@ -49,6 +49,7 @@ type mountOptions struct {
 	source, where     string
 	as                string
 	readOnly, atLogin bool
+	cacheSize         int64 // shared storage: most of the cache of what is only read; 0 is the default
 }
 
 func (a *app) parseMount(p *params) (*mountOptions, error) {
@@ -66,6 +67,15 @@ func (a *app) parseMount(p *params) (*mountOptions, error) {
 		case "--at-login":
 			o.atLogin = true
 			return true, nil
+		case "--cache-size":
+			v, err := p.value(name)
+			if err != nil {
+				return true, err
+			}
+			if o.cacheSize, err = parseSize(v); err != nil || o.cacheSize < 1<<20 {
+				return true, fmt.Errorf("--cache-size %s isn't a size of at least 1MB, such as 20GB", v)
+			}
+			return true, nil
 		}
 		return a.global(p, name)
 	})
@@ -73,6 +83,7 @@ func (a *app) parseMount(p *params) (*mountOptions, error) {
 		return nil, err
 	}
 	switch len(p.words) {
+	case 0: // the list of drives
 	case 1:
 		o.source = p.words[0]
 	case 2:
@@ -89,14 +100,10 @@ func (a *app) mount(ctx context.Context, p *params) error {
 	if err != nil {
 		return err
 	}
-	src, err := address.Parse(o.source)
-	if err != nil {
-		return err
+	if o.source == "" {
+		return a.mountList(ctx)
 	}
-	if err := drive.CheckSystem(); err != nil {
-		return err
-	}
-	spec, err := a.spec(ctx, o, src)
+	spec, refusal, err := a.mountSpec(ctx, o)
 	if err != nil {
 		return err
 	}
@@ -108,17 +115,20 @@ func (a *app) mount(ctx context.Context, p *params) error {
 	old, err := drive.Load(key)
 	if err == nil {
 		spec.AtLogin = old.AtLogin
+		if spec.CacheMax == 0 {
+			spec.CacheMax = old.CacheMax
+		}
 		if st, err := drive.Ask(key); err == nil {
 			if !st.Ended && o.where != "" && !drive.SamePlace(old.Mount, drive.Place(o.where)) {
-				return fmt.Errorf("%s is mapped already, at %s. Unmap it there first: procy unmount %s", spec.Source, old.Mount, old.Mount)
+				return fmt.Errorf("%s is mapped already, at %s. Unmap it there first: procy unmount %s", named(spec), old.Mount, old.Mount)
 			}
 			if !st.Ended {
 				if st.State != remote.Connected {
 					if err := drive.Attach(ctx, key, t); err != nil {
-						return driveRefusal(err, src.Device, osName())
+						return refusal(err)
 					}
 				}
-				a.say("%s is mapped at %s already.", spec.Source, old.Mount)
+				a.say("%s is mapped at %s already.", named(spec), old.Mount)
 				return a.atLogin(ctx, o, old, t)
 			}
 			// What its program is still saving is saved by the new one.
@@ -153,16 +163,22 @@ func (a *app) mount(ctx context.Context, p *params) error {
 		} else {
 			_ = drive.Forget(key)
 		}
-		return driveRefusal(err, src.Device, osName())
+		return refusal(err)
 	}
-	a.say("%s is mapped at %s.", spec.Source, spec.Mount)
+	a.say("%s is mapped at %s.", named(spec), spec.Mount)
 	if drive.Elevated() {
 		a.say("This prompt runs as an administrator, so Explorer and your other programs don't see the drive. " +
 			"For them, unmap it and map it from a normal prompt.")
 	}
 	if st, err := drive.Ask(key); err == nil {
-		if st.ReadOnly && !o.readOnly {
+		switch {
+		case st.ReadOnly && !o.readOnly && spec.Shared():
+			a.say("It is read-only: your user groups may only read shared storage.")
+		case st.ReadOnly && !o.readOnly:
 			a.say("It is read-only: this account may not change files there.")
+		}
+		if spec.Shared() {
+			a.say("Shared storage as a drive is in beta. What you change is saved in shared storage a few seconds after you save it.")
 		}
 		if !st.Encrypted {
 			a.say("The file server doesn't encrypt, so others on its network could read what you open.")
@@ -173,6 +189,34 @@ func (a *app) mount(ctx context.Context, p *params) error {
 		a.others(st.Others, spec)
 	}
 	return a.atLogin(ctx, o, spec, t)
+}
+
+// mountSpec asks the server for what a drive needs. refusal says why the server refused it later.
+func (a *app) mountSpec(ctx context.Context, o *mountOptions) (spec *drive.Spec, refusal func(error) error, err error) {
+	refusal = func(err error) error { return err }
+	if isShared(o.source) {
+		if o.as != "" {
+			return nil, nil, errors.New("--as is for a device's folders; shared storage is reached with your Procy sign-in")
+		}
+		if spec, err = a.sharedSpec(ctx, o); err != nil {
+			return nil, nil, err
+		}
+		return spec, refusal, drive.CheckSystem()
+	}
+	if o.cacheSize != 0 {
+		return nil, nil, errors.New("--cache-size is for shared storage only (procy mount shared WHERE)")
+	}
+	src, err := address.Parse(o.source)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := drive.CheckSystem(); err != nil {
+		return nil, nil, err
+	}
+	if spec, err = a.spec(ctx, o, src); err != nil {
+		return nil, nil, err
+	}
+	return spec, func(err error) error { return driveRefusal(err, src.Device, osName()) }, nil
 }
 
 // driveRefusal is err, or for a device that refuses connections made by the server ([connections]
@@ -190,8 +234,16 @@ func driveRefusal(err error, device, goos string) error {
 	return &connect.Error{Exit: connect.ExitRefused, Code: refused.Code, Message: message}
 }
 
-// others tells of files that only another account may save.
+// others tells of files that only another account may save; for shared storage, of files that were left in the place
+// where it was before an administrator moved it.
 func (a *app) others(all []drive.AccountLeft, spec *drive.Spec) {
+	if spec.Shared() {
+		for _, o := range all {
+			a.say("Not saved before shared storage moved from %s: %s. They stay on this computer, in the drive's folder under %s.",
+				remote.Plain(o.Account), files(o.Files), driveBase())
+		}
+		return
+	}
 	for _, o := range all {
 		account := remote.Plain(o.Account)
 		a.say("Changed as %s, and not saved yet: %s. To save that: procy unmount %s, and then: procy mount --as %s %s %s",
@@ -369,6 +421,9 @@ func (a *app) unmount(ctx context.Context, p *params) error {
 }
 
 func matches(k *drive.Known, typed string) bool {
+	if isShared(typed) && k.Spec.Shared() {
+		return true
+	}
 	if src, err := address.Parse(typed); err == nil && len(src.Device) > 1 && src.String() == k.Spec.Source {
 		return true
 	}
