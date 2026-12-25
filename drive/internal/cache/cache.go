@@ -543,22 +543,31 @@ func (c *Cache) Pending() []Pending {
 	return all
 }
 
-// Flush saves everything now, and waits until it is done or ctx ends. Files that programs still write to stay.
+// Flush saves everything now, and waits until it is done or ctx ends. Files that programs still write to stay. If all
+// that isn't saved was refused for good since Flush began, it returns ErrRefused.
 func (c *Cache) Flush(ctx context.Context) error {
 	c.mu.Lock()
 	close(c.hurry)
 	c.hurry = make(chan struct{})
 	c.mu.Unlock()
+	begin := time.Now()
 	for {
-		for _, it := range c.unsavedItems() {
+		all, refused := c.unsavedItems(), 0
+		for _, it := range all {
 			it.mu.Lock()
 			if it.writers == 0 || !it.unqueued {
 				it.queue(0)
+			}
+			if it.lastErr != nil && refusal(it.lastErr) && !it.failedAt.Before(begin) {
+				refused++
 			}
 			it.mu.Unlock()
 		}
 		if n, _ := c.Unsaved(); n == 0 {
 			return nil
+		}
+		if len(all) > 0 && refused == len(all) {
+			return ErrRefused
 		}
 		select {
 		case <-time.After(20 * time.Millisecond):

@@ -662,6 +662,47 @@ func TestRefusedSaveIsKeptAndTriedAgain(t *testing.T) {
 	w.device(map[string]string{"f": "ours"})
 }
 
+// Flush doesn't wait for files that the device refuses for good (the person may not change them): it says so, and they
+// stay. A refusal that may pass, such as a full disk, is waited for.
+func TestFlushEndsWithRefusedSaves(t *testing.T) {
+	fakeOnly(t)
+	w := newWorld(t, nil)
+	var mu sync.Mutex
+	code := "read_only"
+	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if code != "" && p == fakeserver.Asked && r.Op == "put" {
+			return &fakeserver.Failure{Code: code, Message: "No."}
+		}
+		return nil
+	})
+	w.write("f", "ours")
+	ctx, cancel := context.WithTimeout(w.t.Context(), 5*time.Second)
+	defer cancel()
+	if err := w.c.Flush(ctx); !errors.Is(err, ErrRefused) {
+		t.Fatalf("%v", err)
+	}
+	if p := w.c.Pending(); len(p) != 1 || p[0].Path != "f" {
+		t.Fatalf("%+v", p)
+	}
+
+	mu.Lock()
+	code = "no_space"
+	mu.Unlock()
+	short, stop := context.WithTimeout(w.t.Context(), 300*time.Millisecond)
+	defer stop()
+	if err := w.c.Flush(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a full disk may get room: %v", err)
+	}
+
+	mu.Lock()
+	code = ""
+	mu.Unlock()
+	w.settle()
+	w.device(map[string]string{"f": "ours"})
+}
+
 func TestRename(t *testing.T) {
 	t.Run("before it is on the device", func(t *testing.T) { // as Office and vim save
 		w := newWorld(t, nil)

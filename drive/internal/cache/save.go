@@ -119,6 +119,12 @@ func (it *Item) rest() {
 	}
 }
 
+// refusal tells whether an error is the device's refusal that waiting doesn't end: the person may not change the file.
+func refusal(err error) bool {
+	code := remote.Code(err)
+	return code == remote.CodeReadOnly || code == remote.CodeDenied
+}
+
 // passes tells whether an error is one of the connection, which nobody has to be told.
 func passes(err error) bool {
 	return errors.Is(err, remote.ErrOffline) || errors.Is(err, remote.ErrUnknown) || errors.Is(err, remote.ErrLost) || errors.Is(err, remote.ErrTimeout)
@@ -126,7 +132,7 @@ func passes(err error) bool {
 
 func (it *Item) failed(err error) {
 	it.mu.Lock()
-	it.lastErr = err
+	it.lastErr, it.failedAt = err, time.Now()
 	tell := !it.told && !passes(err)
 	it.told = it.told || tell
 	path := it.info.target()

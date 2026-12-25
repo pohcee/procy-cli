@@ -32,9 +32,12 @@ type Options struct {
 	// WindowsNames refuses names that Windows can't have at once, not only when a file is saved.
 	WindowsNames bool
 	ReadOnly     bool
-	Fresh        time.Duration // how long a folder is believed to be as it was listed
-	Patience     time.Duration // how long MayRemove waits for a connection
-	Log          *slog.Logger
+	// WriteCheck may refuse a change of a path at once, with what programs get (such as syscall.EROFS for a folder
+	// that may only be read). It is asked each time, so it may change its mind.
+	WriteCheck func(path string) error
+	Fresh      time.Duration // how long a folder is believed to be as it was listed
+	Patience   time.Duration // how long MayRemove waits for a connection
+	Log        *slog.Logger
 }
 
 // clock is for tests: that of Windows stands still for up to 16 ms, so it can't tell what was first. Cache.Next can.

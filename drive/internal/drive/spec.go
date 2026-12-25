@@ -36,6 +36,33 @@ type Spec struct {
 	// Made: the folder wasn't there before, so it goes when the drive does.
 	Made    bool `json:"made,omitempty"`
 	AtLogin bool `json:"at_login,omitempty"`
+	// CacheMax is the most that files which are only kept to be read again may take on this computer; 0 is the
+	// default. Only shared storage has it.
+	CacheMax int64 `json:"cache_max,omitempty"`
+}
+
+// KindShared is the Target.Kind of the organization's shared storage (procy mount shared): a bucket that the server
+// gives access to, not a folder of a device.
+const KindShared = "shared"
+
+// SourceShared is what a person types for shared storage, and its Source.
+const SourceShared = "shared"
+
+// Shared tells whether the drive is the organization's shared storage.
+func (s *Spec) Shared() bool { return s.Target.Kind == KindShared }
+
+// store is where the drive's files are saved, in words.
+func (s *Spec) store() string {
+	if s.Shared() {
+		return "in shared storage"
+	}
+	return "on the device"
+}
+
+// SetShared makes the spec one of shared storage.
+func (s *Spec) SetShared() {
+	s.Source, s.DeviceID = SourceShared, ""
+	s.Target.Kind, s.Target.Host, s.Target.Port, s.Target.Share, s.Target.Path = KindShared, "", 0, "", ""
 }
 
 // Key tells drives apart. Who signs in to the device isn't known before, so see openCache for that.
@@ -287,6 +314,8 @@ func explain(n cache.Notice) string {
 	switch n.Kind {
 	case noticeStart:
 		return fmt.Sprintf("The drive %s can't be mapped: %s", n.Path, sentence(n.Err))
+	case noticeEnded:
+		return fmt.Sprintf("The drive %s was unmapped. %s", n.Path, n.Err)
 	case noticeKept:
 		return fmt.Sprintf("%s couldn't be saved on the device before the drive ended. Nothing is lost: what isn't saved stays on this computer until the drive is mapped again.", n.Path)
 	case cache.NoticeConflict:
