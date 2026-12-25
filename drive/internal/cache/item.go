@@ -331,7 +331,7 @@ func (h *Handle) Close() {
 			it.writers--
 		}
 		if it.unqueued && it.writers == 0 {
-			it.queue(it.c.o.SaveAfter)
+			it.queue(it.c.lim().SaveAfter)
 		}
 		if it.opens > 0 {
 			return
@@ -413,7 +413,7 @@ func (h *Handle) Sync() error {
 		}
 	}
 	if it.unqueued {
-		it.queue(it.c.o.SaveAfter)
+		it.queue(it.c.lim().SaveAfter)
 	}
 	return nil
 }
@@ -795,7 +795,7 @@ func (it *Item) stream(pos, length int64) *stream {
 			here += int64(len(b))
 			return it.came(s, b)
 		})
-		if it.c.o.MaxSize > 0 && it.c.used.Add(here) > it.c.o.MaxSize {
+		if m := it.c.lim().MaxSize; m > 0 && it.c.used.Add(here) > m {
 			select {
 			case it.c.full <- struct{}{}:
 			default:

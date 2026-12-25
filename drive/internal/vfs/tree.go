@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -53,6 +54,8 @@ type VFS struct {
 	paths locks
 
 	mu sync.Mutex // the tree; never held while something is asked
+
+	fresh atomic.Int64 // Options.Fresh, as SetFresh changed it
 
 	spaceMu     sync.Mutex
 	total, free int64
@@ -104,6 +107,7 @@ func New(r Remote, o Options) (*VFS, error) {
 		o.Patience = 10 * time.Second
 	}
 	v := &VFS{o: o, r: r, log: o.Log, paths: locks{m: map[string]*lock{}}}
+	v.fresh.Store(int64(o.Fresh))
 	v.ctx, v.stop = context.WithCancel(context.Background())
 	v.root = &Node{v: v, entry: remote.Entry{Dir: true}, kids: map[string]*Node{}, removed: map[string]int64{}}
 	ready := make(chan struct{}) // the cache saves at once what an earlier run left
@@ -140,6 +144,15 @@ func (v *VFS) Close() {
 	v.stop()
 	v.c.Close()
 }
+
+// SetFresh changes how long a folder is believed to be as it was listed.
+func (v *VFS) SetFresh(d time.Duration) {
+	if d > 0 {
+		v.fresh.Store(int64(d))
+	}
+}
+
+func (v *VFS) freshFor() time.Duration { return time.Duration(v.fresh.Load()) }
 
 // Cache returns the files that are kept on this computer.
 func (v *VFS) Cache() *cache.Cache { return v.c }
@@ -393,7 +406,7 @@ func dir(path string) string { return strings.TrimSuffix(path[:len(path)-len(bas
 
 // Lookup returns what a folder has under a name.
 func (n *Node) Lookup(ctx context.Context, name string) (*Node, error) {
-	return n.lookup(ctx, name, n.v.o.Fresh)
+	return n.lookup(ctx, name, n.v.freshFor())
 }
 
 func (n *Node) lookup(ctx context.Context, name string, age time.Duration) (*Node, error) {
@@ -425,7 +438,7 @@ func (v *VFS) Lookup(ctx context.Context, path string) (*Node, error) {
 
 // List returns what is in a folder, sorted.
 func (n *Node) List(ctx context.Context) ([]Attr, error) {
-	if err := n.fresh(ctx, n.v.o.Fresh); err != nil {
+	if err := n.fresh(ctx, n.v.freshFor()); err != nil {
 		return nil, err
 	}
 	local := map[string]cache.Local{}

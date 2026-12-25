@@ -48,7 +48,10 @@ func listen(dir string) (net.Listener, error) {
 }
 
 // Prepare checks where a drive is to be mounted, and returns the path in full. made tells that the folder is new.
-func Prepare(to string) (path string, made bool, _ error) {
+func Prepare(to string) (path string, made bool, _ error) { return prepare(to, 0o700) }
+
+// prepare is Prepare, with the mode of the folders that it makes.
+func prepare(to string, perm os.FileMode) (path string, made bool, _ error) {
 	if to == "" {
 		return "", false, errors.New("where to? Add a folder, as in: procy mount web-01:/var/www ~/www")
 	}
@@ -62,7 +65,7 @@ func Prepare(to string) (path string, made bool, _ error) {
 	entries, err := os.ReadDir(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return path, true, os.MkdirAll(path, 0o700)
+		return path, true, os.MkdirAll(path, perm)
 	case err != nil:
 		return "", false, err
 	case isMount(path):
@@ -173,3 +176,46 @@ func Place(typed string) string {
 	}
 	return path
 }
+
+// MountAt mounts a vfs at a folder, which is made if it isn't there, and else has to be empty. made tells that it was
+// made, so that it can go when the drive does.
+func MountAt(v *vfs.VFS, where string, o MountOptions) (gone <-chan error, unmount func() error, made bool, _ error) {
+	perm := os.FileMode(0o700)
+	if o.AllUsers {
+		perm = 0o755 // the folders on the way have to be open to all
+	}
+	path, made, err := prepare(where, perm)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	gone, unmount, err = fuse.Mount(v, path, fuse.Options{Name: o.Name, ReadOnly: o.ReadOnly, AllowOther: o.AllUsers})
+	if err != nil {
+		if made {
+			_ = os.Remove(path)
+		}
+		return nil, nil, false, fmt.Errorf("can't mount at %s: %w", path, err)
+	}
+	return gone, unmount, made, nil
+}
+
+// MayAllowOther tells whether FUSE lets this program mount a drive for all accounts of the computer.
+func MayAllowOther() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	b, err := os.ReadFile(fuseConf)
+	if err != nil {
+		return false
+	}
+	for line := range strings.Lines(string(b)) {
+		if strings.TrimSpace(line) == "user_allow_other" {
+			return true
+		}
+	}
+	return false
+}
+
+var fuseConf = "/etc/fuse.conf"
+
+// MayBePrivate: FUSE drives are for the account that mounts them, unless allow_other.
+func MayBePrivate() bool { return true }

@@ -10,8 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 )
 
 // The tests below do things in a random order. PROCY_TEST_SEEDS is how many orders, and PROCY_TEST_SEED the only one, which
@@ -34,30 +32,32 @@ func seeds(t *testing.T, n int, f func(t *testing.T, r *rand.Rand)) {
 
 var wayNames = []string{"in place", "in place, cut at the end", "new file over the old", "new file over the old, saved before", "old one aside", "old one aside, saved before", "backup"}
 
-func cuts(s *fakeserver.Server, r *rand.Rand, one int) {
+func cuts(s *server, r *rand.Rand, one int) {
 	var mu sync.Mutex
 	calm := 0
 	q := rand.New(rand.NewPCG(r.Uint64(), 1)) //nolint:gosec // G404: a test
-	s.Hook(func(fakeserver.Point, *fakeserver.Request, int64) error {
+	s.cutSome(func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		if calm--; calm < 0 && q.IntN(one) == 0 {
 			calm = 12
-			return fakeserver.ErrCut
+			return true
 		}
-		return nil
+		return false
 	})
 }
 
 // One editor, nobody else changes anything: never a copy, a notice or an error.
 func TestRandomOneEditor(t *testing.T) {
 	seeds(t, 100, func(t *testing.T, r *rand.Rand) {
-		s := fakeserver.New(t)
-		if r.IntN(2) == 0 {
-			s.Storage.Precision = time.Second
+		s := newServer(t)
+		precision, foldCase, inPlace := r.IntN(2) == 0, r.IntN(2) == 0, r.IntN(3) == 0
+		if s.Server != nil { // a bucket keeps seconds, and has its own case
+			if precision {
+				s.Server.Storage.Precision = time.Second
+			}
+			s.Server.Storage.FoldCase, s.InPlace = foldCase, inPlace
 		}
-		s.Storage.FoldCase = r.IntN(2) == 0
-		s.InPlace = r.IntN(3) == 0
 		if r.IntN(3) > 0 {
 			s.Storage.Write("doc", "v0")
 		}
@@ -65,7 +65,9 @@ func TestRandomOneEditor(t *testing.T) {
 			o.Cache.SaveAfter = time.Duration(1+r.IntN(30)) * time.Millisecond
 			o.Cache.IdleAfter = time.Duration(10+r.IntN(60)) * time.Millisecond
 			o.Fresh = time.Duration(1+r.IntN(50)) * time.Millisecond
-			o.Cache.TimeStep = max(s.Storage.Precision, 1)
+			if s.Server != nil {
+				o.Cache.TimeStep = max(s.Server.Storage.Precision, 1)
+			}
 		})
 		if r.IntN(2) == 0 {
 			cuts(s, r, 25)
@@ -149,7 +151,7 @@ func TestRandomOneEditor(t *testing.T) {
 // colleague changes the file. What the colleague did last, what a saved last, and what b did last, isn't lost.
 func TestRandomThree(t *testing.T) {
 	seeds(t, 100, func(t *testing.T, r *rand.Rand) {
-		s := fakeserver.New(t)
+		s := newServer(t)
 		s.Storage.Write("doc", "V0.")
 		p := newComputer(t, s, "pc", func(o *Options) {
 			o.Cache.SaveAfter = time.Duration(1+r.IntN(30)) * time.Millisecond
@@ -236,8 +238,10 @@ func TestRandomThree(t *testing.T) {
 // One program saves files in all ways and renames their folder; the program crashes now and then, with and without a connection.
 func TestRandomCrashes(t *testing.T) {
 	seeds(t, 60, func(t *testing.T, r *rand.Rand) {
-		s := fakeserver.New(t)
-		s.InPlace = r.IntN(3) == 0
+		s := newServer(t)
+		if inPlace := r.IntN(3) == 0; s.Server != nil {
+			s.InPlace = inPlace
+		}
 		root, dir, n := t.TempDir(), "d", 5
 		last := map[string]string{}
 		for i := range n {

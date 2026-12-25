@@ -160,7 +160,7 @@ type completer struct{ a *app }
 func commandsOf() []string {
 	all := []string{"login", "logout", "whoami", "orgs", "org", "help", "version", "clients", "ssh", "rdp", "scp", "rsync",
 		"sshfs", "forward", "connect", "service", "tunnel", "mount", "unmount", "mounts", "status", "metadata", "credentials",
-		"completion", "licenses", "upgrade"}
+		"storage", "completion", "licenses", "upgrade"}
 	return slices.DeleteFunc(all, func(c string) bool {
 		return !drivesBuilt && slices.Contains([]string{"mount", "unmount", "mounts"}, c) ||
 			osName() == "windows" && (c == "rsync" || c == "sshfs")
@@ -247,6 +247,7 @@ var flags = map[string][]string{
 	"credentials": {"--json"}, "forward": {"--end-to-end", "--local=", "--print-port"},
 	"connect": {"--stdio", "--check", "--end-to-end", "--scheme=", "--quiet"},
 	"mount":   {"--as=", "--read-only", "--at-login"}, "unmount": {"--all", "--now", "--forget"}, "mounts": {"--json"},
+	"storage": {"--json"},
 }
 
 // command completes the last of the words after a command.
@@ -291,6 +292,13 @@ func (c *completer) command(ctx context.Context, command string, words []string)
 	case "service":
 		if first {
 			return completeWords, []string{"status", "start", "stop", "restart", "logs", "install", "update", "uninstall"}
+		}
+	case "storage":
+		if first {
+			return completeWords, []string{"locations", "list", "run", "pause", "resume", "continue"}
+		}
+		if len(before) == 1 && before[0] == "list" {
+			return completeWords, c.clients(ctx)
 		}
 	case "completion":
 		if first {

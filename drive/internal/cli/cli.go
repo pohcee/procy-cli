@@ -66,6 +66,9 @@ Commands (the procy-* commands, same arguments):
 @                     Map a folder of a client, or a share on its network (CLIENT://nas/share), as a drive.
 @  unmount FOLDER     Unmap it, when all is saved.
 @  mounts             List the mapped drives, and what isn't saved yet.
+  storage locations|list [DEVICE]|run|pause|resume|continue COPY [--json]
+                     Cloud storage: copies of devices' folders to Google Cloud Storage, and cloud drives
+                     (see procy help storage).
   status             Server status.
   status --switches  The switches of this computer: connect out, accept connections, be managed.
   service status     The Procy client of this device. Also start, stop, restart, logs, install, update and
@@ -288,7 +291,7 @@ func usage() string {
 
 func (a *app) help(command string) error {
 	helps := map[string]string{"": usage(), "connect": usageConnect, "forward": usageForward, "service": usageService,
-		"upgrade": usageUpgrade}
+		"upgrade": usageUpgrade, "storage": usageStorage}
 	if drivesBuilt {
 		helps["mount"], helps["unmount"], helps["mounts"] = usageMount, usageUnmount, usageMounts
 	}
@@ -319,11 +322,15 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return exitWith(1)
 	}
 	command, rest := args[0], args[1:]
+	if storageInternal(command, rest) { // storage_device.go: started by the device's Procy client, never by a person
+		return a.storageDevice(ctx, rest[0], rest[1:])
+	}
 	check := a.startUpgradeCheck(command) // upgrade.go
 	defer check.finish()
 	if hiddenCommand(command) {
 		return a.hidden(ctx, command, rest)
 	}
+
 	if command == "help" {
 		if len(rest) == 0 {
 			return a.help("")
@@ -349,7 +356,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return err
 	}
 	commands := map[string]func(context.Context, *params) error{"connect": a.connect, "forward": a.forward, "service": a.service,
-		"upgrade": a.upgrade}
+		"upgrade": a.upgrade, "storage": a.storage}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
 	}

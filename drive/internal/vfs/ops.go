@@ -177,7 +177,7 @@ func (n *Node) open(ctx context.Context, path string, m Mode) (*Handle, error) {
 	asOf := v.c.Next()
 	h, err := v.c.OpenChanged(path, m.Write, asker(ctx))
 	if errors.Is(err, cache.ErrSaved) { // so the tree has what the device has since: see VFS.saved
-		age := v.o.Fresh
+		age := v.freshFor()
 		if m.Write {
 			age = freshToWrite
 		} else if v.c.Has(path) {
@@ -441,7 +441,7 @@ func (n *Node) Remove(ctx context.Context, name string) error {
 	if v.o.ReadOnly {
 		return syscall.EROFS
 	}
-	k, err := n.lookup(ctx, name, v.o.Fresh)
+	k, err := n.lookup(ctx, name, v.freshFor())
 	if err != nil {
 		return err
 	}
@@ -595,11 +595,11 @@ func (n *Node) Rename(ctx context.Context, name string, to *Node, newName string
 	if err := v.goodName(newName); err != nil {
 		return err
 	}
-	k, err := n.lookup(ctx, name, v.o.Fresh)
+	k, err := n.lookup(ctx, name, v.freshFor())
 	if err != nil {
 		return err
 	}
-	if err := to.fresh(ctx, v.o.Fresh); err != nil {
+	if err := to.fresh(ctx, v.freshFor()); err != nil {
 		return err
 	}
 	if k.IsDir() {

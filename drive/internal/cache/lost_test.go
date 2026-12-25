@@ -294,6 +294,7 @@ func TestHalfFileSparesTheCopy(t *testing.T) {
 
 // The notes can't be written, so the file still counts as open while it is saved. The save arrives without an answer.
 func TestChangeAfterASaveWithoutNotes(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, func(o *Options) { o.SaveAfter = 100 * time.Millisecond; o.IdleAfter = time.Hour })
 	h := w.open("doc", true)
 	w.put(h, 0, "first")
@@ -319,8 +320,9 @@ func TestChangeAfterASaveWithoutNotes(t *testing.T) {
 
 // A file is copied here twice with its time, and the first copy gets another name before its save is confirmed.
 func TestCleanUpSparesTheNextCopy(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
-	w.s.Storage.Precision = time.Second
+	w.s.Server.Storage.Precision = time.Second
 	paste := func() {
 		h, err := w.c.Open("photo.jpg", nil, true, "")
 		must(t, err)
@@ -359,6 +361,7 @@ func TestHandleOfADeletedFile(t *testing.T) {
 
 // The copy is opened, or changed, only when the save to it is on its way already.
 func TestCopyOpenedDuringTheSave(t *testing.T) {
+	fakeOnly(t)
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprint("changed ", changed), func(t *testing.T) {
 			w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
@@ -415,7 +418,8 @@ func TestCopyOpenedDuringTheSave(t *testing.T) {
 // one may be here, so the old one stays.
 func TestHalfFileSparesTheBackup(t *testing.T) {
 	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
-	v := w.s.Storage.Write("doc~", "the whole old file")
+	w.s.Storage.Write("doc~", "the whole old file")
+	v := w.stat("doc~")
 	h := w.open("doc", true)
 	w.put(h, 0, "half")
 	if !w.c.Withhold("doc~", &Version{v.Size, v.MTime}, "doc") {
@@ -508,6 +512,7 @@ func TestStartWithManyUnsavedFiles(t *testing.T) {
 
 // A start finds an unsaved file, and beside it the notes of one without changes that had the same name.
 func TestUnsavedFileBesideACleanOne(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, func(o *Options) { o.IdleAfter = time.Hour })
 	copied := w.conflict()
 	arrived, on := make(chan struct{}), make(chan struct{})
