@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -403,4 +405,83 @@ func TestRmdirKeepsDataInThePlaceholder(t *testing.T) {
 	require.Equal(t, remote.CodeNotEmpty, re.Code)
 	_, _, ok := f.Object("dir/")
 	require.True(t, ok)
+}
+
+// A rewrite by somebody else with the same size and time isn't taken for the version this remote knows: the
+// generation tells them apart, also when a Stat or List saw the new one first.
+func TestRewriteWithTheSameSizeAndTimeIsAChange(t *testing.T) {
+	r, f := newRemote(t, "")
+	e, err := put(t, r, "f", "one", &remote.Expect{Absent: true})
+	require.NoError(t, err)
+	f.PutObject("f", []byte("ONE"), time.Unix(0, e.MTime))
+	s, err := r.Stat(t.Context(), "f")
+	require.NoError(t, err)
+	require.Equal(t, *e, *s, "the cache can't tell them apart")
+	_, err = put(t, r, "f", "mine", e.Expected())
+	require.Equal(t, remote.CodeChanged, remote.Code(err))
+	data, _, _ := f.Object("f")
+	require.Equal(t, "ONE", string(data), "not overwritten")
+
+	e2, err := put(t, r, "g", "two", &remote.Expect{Absent: true})
+	require.NoError(t, err)
+	f.PutObject("g", []byte("TWO"), time.Unix(0, e2.MTime))
+	_, err = r.List(t.Context(), "")
+	require.NoError(t, err)
+	require.Equal(t, remote.CodeChanged, remote.Code(r.RemoveIf(t.Context(), "g", e2.Expected())))
+	_, _, ok := f.Object("g")
+	require.True(t, ok)
+
+	// A version that this remote knows a generation of is compared by it: one that it never saw is a change, even if
+	// the bucket has a file of that size and time now.
+	_, err = put(t, r, "h", "three", &remote.Expect{Absent: true})
+	require.NoError(t, err)
+	at := time.Unix(1_900_000_000, 0)
+	f.PutObject("h", []byte("four"), at)
+	_, err = put(t, r, "h", "mine", &remote.Expect{Size: 4, MTime: at.UnixNano()})
+	require.Equal(t, remote.CodeChanged, remote.Code(err))
+	data, _, _ = f.Object("h")
+	require.Equal(t, "four", string(data))
+}
+
+// failUploads breaks the connection of each chunk of a resumable upload.
+type failUploads struct{}
+
+func (failUploads) RoundTrip(rq *http.Request) (*http.Response, error) {
+	if rq.Method == http.MethodPut && rq.URL.Query().Get("upload_id") != "" {
+		return nil, errors.New("connection reset")
+	}
+	return http.DefaultTransport.RoundTrip(rq)
+}
+
+// The address of an upload session lets anybody who has it write the file: it is never logged or passed on.
+func TestUploadSessionIsNotShown(t *testing.T) {
+	f := gcstest.New(t)
+	o := f.Options()
+	o.HTTP, o.Attempts, o.Backoff = &http.Client{Transport: failUploads{}}, 1, time.Millisecond
+	c, err := gcs.New(o)
+	require.NoError(t, err)
+	var logged bytes.Buffer
+	r, err := New(Options{Client: c, CacheDir: t.TempDir(), UploadTries: 2,
+		Log: slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug}))})
+	require.NoError(t, err)
+	data := bytes.Repeat([]byte("x"), gcs.MaxPutSize+1)
+	_, err = r.Put(t.Context(), "big", int64(len(data)), time.Now().UnixNano(), &remote.Expect{Absent: true}, bytes.NewReader(data))
+	require.Error(t, err)
+	require.Contains(t, logged.String(), "an upload broke off")
+	require.NotContains(t, logged.String(), "upload_id")
+	require.NotContains(t, err.Error(), "upload_id")
+	require.ErrorIs(t, err, remote.ErrUnknown)
+}
+
+func TestSetTimeOfARewriteIsAChange(t *testing.T) {
+	r, f := newRemote(t, "")
+	e, err := put(t, r, "f", "one", &remote.Expect{Absent: true})
+	require.NoError(t, err)
+	f.PutObject("f", []byte("ONE"), time.Unix(0, e.MTime))
+	_, err = r.SetTime(t.Context(), "f", time.Unix(2_000_000_000, 0).UnixNano(), e.Expected())
+	require.Equal(t, remote.CodeChanged, remote.Code(err))
+	s, err := r.Stat(t.Context(), "f")
+	require.NoError(t, err)
+	_, err = r.SetTime(t.Context(), "f", time.Unix(2_000_000_000, 0).UnixNano(), s.Expected())
+	require.NoError(t, err, "the version found after the change")
 }

@@ -24,6 +24,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -131,10 +132,27 @@ func (r *Remote) entryOf(o gcs.Object, name string) *remote.Entry {
 	return &remote.Entry{Name: name, Size: o.Size, MTime: seconds(o.MTime)}
 }
 
-// note keeps the version of an object.
+// note keeps the version of an object that a Stat, List or Read saw. A version of another generation with the size
+// and time of the one known is a rewrite by somebody else that the cache can't tell from its own version (it knows
+// files by size and time): the known generation stays, so that the next write or read expecting that version finds
+// the change, instead of taking the rewrite for it.
 func (r *Remote) note(o gcs.Object) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if v, ok := r.known[o.Name]; ok && v.gen != o.Generation && v.size == o.Size && v.mtime == seconds(o.MTime) {
+		return
+	}
+	r.keep(o)
+}
+
+// noteOwn keeps the version of an object that the cache has from this remote: one it wrote, or whose content it read.
+func (r *Remote) noteOwn(o gcs.Object) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.keep(o)
+}
+
+func (r *Remote) keep(o gcs.Object) {
 	if len(r.known) >= maxKnown {
 		clear(r.known)
 	}
@@ -201,9 +219,15 @@ func (r *Remote) generation(ctx context.Context, name string, x *remote.Expect, 
 	r.mu.Lock()
 	v, ok := r.known[name]
 	r.mu.Unlock()
-	if ok && v.size == x.Size && v.mtime == x.MTime {
-		return &v.gen, nil // Google refuses the write if it isn't the generation now
+	if ok {
+		// A generation that this process saw (Stat, List, Read, or its own write) is compared, not size and time:
+		// the version the cache expects is the one known, which Google checks, or the bucket changed since.
+		if v.size == x.Size && v.mtime == x.MTime {
+			return &v.gen, nil // Google refuses the write if it isn't the generation now
+		}
+		return nil, changed()
 	}
+	// No generation is known (a new process, or forgotten): size and time are all there is to compare.
 	o, err := r.c.Stat(ctx, name)
 	if errors.Is(err, gcs.ErrNotFound) {
 		r.forget(name)
@@ -393,16 +417,30 @@ func (r *Remote) SetTime(ctx context.Context, path string, mtime int64, x *remot
 		r.note(o)
 		return nil, changed()
 	}
+	if x != nil {
+		r.mu.Lock()
+		v, ok := r.known[name]
+		r.mu.Unlock()
+		if ok && (v.gen != o.Generation || v.size != x.Size || v.mtime != x.MTime) { // see generation
+			r.forget(name)
+			return nil, changed()
+		}
+	}
 	// Both the generation and the metageneration must still be the ones just read, so a write by somebody else
 	// between the Stat and this never gets our time.
 	n, err := r.c.SetMTimeIf(sure(ctx), name, o.Generation, o.Metageneration, time.Unix(0, mtime))
+	if errors.Is(err, gcs.ErrPrecondition) {
+		r.forget(name)
+		return nil, changed()
+	}
 	if err != nil {
 		return nil, fail(err)
 	}
-	r.note(n)
 	if n.Generation != o.Generation { // written meanwhile: that one has our time now, but isn't ours
+		r.note(n)
 		return nil, changed()
 	}
+	r.noteOwn(n)
 	return r.entryOf(n, base(path)), nil
 }
 
@@ -586,13 +624,16 @@ func (r *Remote) renameFile(ctx context.Context, src gcs.Object, from, to string
 	switch {
 	case errors.Is(err, gcs.ErrPrecondition) && x == nil:
 		return nil, &remote.Error{Code: remote.CodeExists, Message: "A file has the name."}
+	case errors.Is(err, gcs.ErrPrecondition): // not the version known: the next Stat finds the one there
+		r.forget(dst)
+		return nil, changed()
 	case errors.Is(err, gcs.ErrNotFound): // the source was replaced meanwhile
 		r.forget(src.Name)
 		return nil, changed()
 	case err != nil:
 		return nil, fail(err)
 	}
-	r.note(o)
+	r.noteOwn(o)
 	if err := r.c.Delete(sure(ctx), src.Name, &src.Generation); err != nil && !errors.Is(err, gcs.ErrNotFound) {
 		// Somebody wrote the old name meanwhile: that file stays. Ours is under the new name.
 		r.log.Warn("the old name of a renamed file was written meanwhile, so it stays", "name", src.Name, "err", err)
@@ -674,7 +715,7 @@ func (r *Remote) renameDir(ctx context.Context, from, to string, replace bool, x
 		case err != nil:
 			return nil, fail(err)
 		}
-		r.note(n)
+		r.noteOwn(n)
 		if err := r.c.Delete(sure(ctx), o.Name, &o.Generation); err != nil && !errors.Is(err, gcs.ErrNotFound) {
 			r.log.Warn("a file of a renamed folder was written meanwhile, so it stays", "name", o.Name, "err", err)
 		}
@@ -720,7 +761,7 @@ func (r *Remote) Read(ctx context.Context, path string, off, length int64, x *re
 			r.note(o)
 			return nil, changed()
 		}
-		r.note(o)
+		r.noteOwn(o) // the content read is of this generation
 		gen, entry = o.Generation, r.entryOf(o, base(path))
 	}
 	n := int64(-1)
@@ -793,18 +834,20 @@ func (r *Remote) Put(ctx context.Context, path string, size, mtime int64, x *rem
 	case err != nil:
 		err = fail(err)
 		if errors.Is(err, remote.ErrOffline) {
+			r.forget(name) // it may be ours now: the cache's Stat finds out
 			return nil, fmt.Errorf("%w: %w", remote.ErrUnknown, err)
 		}
 		return nil, err
 	}
 	r.up.Add(size)
-	r.note(obj)
+	r.noteOwn(obj)
 	return r.entryOf(obj, base(path)), nil
 }
 
 // upload sends a large file, and goes on where it stopped if it breaks off. A cancel stops it between chunks: Google
 // makes the object only with the last one.
-func (r *Remote) upload(ctx context.Context, name string, size int64, o gcs.PutOptions, from io.ReaderAt) (gcs.Object, error) {
+func (r *Remote) upload(ctx context.Context, name string, size int64, o gcs.PutOptions, from io.ReaderAt) (obj gcs.Object, err error) {
+	defer func() { err = redact(err) }()
 	u, err := r.c.StartUpload(ctx, name, size, o)
 	if err != nil {
 		return gcs.Object{}, err
@@ -818,7 +861,7 @@ func (r *Remote) upload(ctx context.Context, name string, size int64, o gcs.PutO
 		if err == nil || try >= r.o.UploadTries || errors.Is(err, gcs.ErrPrecondition) {
 			return obj, err
 		}
-		r.log.Info("an upload broke off; it goes on", "name", name, "at", u.Offset(), "err", err)
+		r.log.Info("an upload broke off; it goes on", "name", name, "at", u.Offset(), "err", redact(err))
 		select {
 		case <-time.After(time.Duration(try) * time.Second):
 		case <-ctx.Done():
@@ -834,6 +877,29 @@ func (r *Remote) upload(ctx context.Context, name string, size int64, o gcs.PutO
 		u = next
 	}
 }
+
+// redact hides the addresses in an error of an upload: the address of an upload session (its upload_id) lets anybody
+// who has it write the file, so it is never logged or shown in the status. errors.Is and As still find what is in it.
+func redact(err error) error {
+	if err == nil {
+		return nil
+	}
+	if msg := err.Error(); urlQuery.MatchString(msg) {
+		return redacted{err, urlQuery.ReplaceAllString(msg, "$1")}
+	}
+	return err
+}
+
+// urlQuery is the query of an address in a message (up to a space or quote).
+var urlQuery = regexp.MustCompile(`(https?://[^\s"'?]*)\?[^\s"']*`)
+
+type redacted struct {
+	err error
+	msg string
+}
+
+func (r redacted) Error() string { return r.msg }
+func (r redacted) Unwrap() error { return r.err }
 
 // untilDone reads until ctx ends: then an upload stops before its next chunk.
 type untilDone struct {
