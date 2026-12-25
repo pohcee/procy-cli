@@ -220,8 +220,9 @@ type Connect struct {
 	Preflights int
 	Sockets    int
 	Queries    []url.Values // of the websockets
-	Relayed    bytes.Buffer // what passed through the server, both ways
-	Tunnels    int          // tunnel requests (an old server's way)
+	Relayed    bytes.Buffer // what passed through the server, both ways, unless NoRecord
+	NoRecord   bool
+	Tunnels    int // tunnel requests (an old server's way)
 	// RefuseTunnel refuses tunnel requests with this message (400).
 	RefuseTunnel string
 	// PublicPorts is the organization's public ports, as the server checks a tunnel request: "" or "open" allows
@@ -1084,7 +1085,9 @@ func (c *Connect) resume(w http.ResponseWriter, r *http.Request) {
 
 func (c *Connect) relayed(b []byte) {
 	c.mu.Lock()
-	c.Relayed.Write(b)
+	if !c.NoRecord {
+		c.Relayed.Write(b)
+	}
 	c.mu.Unlock()
 }
 

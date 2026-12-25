@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,7 +136,9 @@ func TestResumePauseSaysLines(t *testing.T) {
 // Many random cuts during transfers both ways: every byte arrives once, in order, and the half-close is kept.
 func TestResumeRandomCuts(t *testing.T) {
 	r := newResumeRig(t)
+	r.c.Change(func() { r.c.NoRecord = true })
 	const size = 32 << 20
+	var arrived atomic.Int64 // at the target
 	gotHash := make(chan [32]byte, 1)
 	port := fakeserver.TargetServer(t, func(c *net.TCPConn) {
 		go func() {
@@ -143,7 +146,7 @@ func TestResumeRandomCuts(t *testing.T) {
 			_ = c.CloseWrite()
 		}()
 		h := sha256.New()
-		_, _ = io.Copy(h, c)
+		_, _ = io.Copy(io.MultiWriter(h, countBytes{&arrived}), c)
 		gotHash <- [32]byte(h.Sum(nil))
 		time.Sleep(200 * time.Millisecond)
 	})
@@ -174,10 +177,16 @@ func TestResumeRandomCuts(t *testing.T) {
 	_, _ = io.Copy(want, io.LimitReader(rand.NewChaCha8([32]byte{1}), size))
 	require.Equal(t, want.Sum(nil), h.Sum(nil), "device → procy")
 	var sent [32]byte
-	select {
-	case sent = <-gotHash:
-	case <-time.After(30 * time.Second):
-		t.Fatal("the target didn't get procy's end")
+	// a slow computer makes little progress between the cuts: only a target that gets nothing more is stuck
+	for before, got := arrived.Load(), false; !got; {
+		select {
+		case sent = <-gotHash:
+			got = true
+		case <-time.After(30 * time.Second):
+			now := arrived.Load()
+			require.Greater(t, now, before, "nothing arrived for 30 s: the target has %d of %d bytes and not procy's end", now, size)
+			before = now
+		}
 	}
 	close(stop)
 	cuts := <-cutterDone
@@ -630,4 +639,12 @@ func TestResumeCloseThenExit(t *testing.T) {
 		require.Eventually(t, func() bool { used, _ := r.c.Holder("p1").Used(); return used == 0 }, 3*time.Second,
 			10*time.Millisecond, "the device holds no stream (%d)", i)
 	}
+}
+
+// countBytes counts what is written to it.
+type countBytes struct{ n *atomic.Int64 }
+
+func (c countBytes) Write(p []byte) (int, error) {
+	c.n.Add(int64(len(p)))
+	return len(p), nil
 }
