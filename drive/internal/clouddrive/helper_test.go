@@ -79,6 +79,7 @@ type run struct {
 
 func start(t *testing.T, change func(*Env)) *run {
 	f := gcstest.New(t)
+	f.UseForAuth(t) // the device's own access: the fake's metadata server, never the machine's (a CI runner has one)
 	r := &run{t: t, f: f, m: &fakeMount{}, status: make(chan storage.DriveStatus, 1000), done: make(chan error, 1), cache: t.TempDir()}
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -86,6 +87,8 @@ func start(t *testing.T, change func(*Env)) *run {
 	env := Env{
 		Mount: r.m.mount, MayAllowOther: func() bool { return true }, Client: f.Options(), Computer: "pc",
 		StatusEvery: 50 * time.Millisecond, RetryEvery: 100 * time.Millisecond, TokenWait: 2 * time.Second, Quick: true,
+		// not this computer's gcloud or key files
+		DeviceCredentials: func(string) (gcs.TokenSource, error) { return gcs.MetadataToken(), nil },
 	}
 	if change != nil {
 		change(&env)
