@@ -424,9 +424,14 @@ cloud storage, the commands say so.
 
 A cloud drive is like `procy mount`, with the bucket in place of a device: what programs save is kept in a cache on the
 device's disk and written to the bucket a few seconds later, also after a break in the connection or a restart; files
-that are read are kept in the cache too, up to a size set on the website (10 GB unless changed), and the oldest are
+that are read are kept in the cache too, up to a size set on the website (10 GiB unless changed; sizes are in MiB and GiB, 1 GiB = 1024 MiB), and the oldest are
 dropped first. If a file was changed in the bucket after a program on the device read it, a save doesn't replace it but
 goes to a copy beside it, as in drives.
+
+When a drive is moved to another folder or bucket while files still wait to be uploaded, those files go to the old place
+first. If the drive moves to another location and the device's access to the old one runs out before they are uploaded,
+the drive moves anyway; the files stay in the cache on the device, the website shows how many wait for the old location,
+and they are uploaded when the drive is set to that location again. Nothing that wasn't uploaded is deleted.
 
 Not for everything:
 

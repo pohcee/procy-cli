@@ -100,8 +100,8 @@ const (
 
 // Defaults of a drive's settings, for those that are 0.
 const (
-	defaultCacheMax  = 10 << 10 // MB
-	defaultCacheFree = 1 << 10  // MB
+	defaultCacheMax  = 10 << 10 // MiB (10 GiB)
+	defaultCacheFree = 1 << 10  // MiB (1 GiB)
 	defaultCacheAge  = 7 * 24   // hours
 	defaultSaveAfter = 5        // seconds
 	defaultFresh     = 60       // seconds
@@ -196,18 +196,19 @@ type running struct {
 	unlock   func()
 	where    string
 	stopping bool
+	fed      *fedTokens // the tokens of its location, if rport sends them: kept until it is gone
 }
 
 // helper is one run of procy storage drive.
 type helper struct {
-	env    Env
-	log    *slog.Logger
-	tokens *fedTokens
+	env Env
+	log *slog.Logger
 
 	outMu sync.Mutex
 	out   *json.Encoder
 
 	mu        sync.Mutex // the fields below
+	tokens    *fedTokens // for the location of the last config; a new one comes with each other location
 	cfg       *config
 	d         *running
 	state     string
@@ -216,6 +217,7 @@ type helper struct {
 	conflicts int64
 	up, down  int64 // of remotes that are gone
 	changed   chan struct{}
+	sweep     *sweep // the work on the cache folders of the drive's old places
 }
 
 // Run is the helper. It ends when stdin says stop, or ends, or ctx does; the drive is unmounted then, after the
@@ -229,6 +231,7 @@ func Run(ctx context.Context, in io.Reader, out io.Writer, env Env) error {
 	}
 	msgs := make(chan storage.HelperMessage)
 	go h.read(in, msgs)
+	defer h.stopSweep()
 	tick := time.NewTicker(env.StatusEvery)
 	defer tick.Stop()
 	var retryAt time.Time
@@ -298,6 +301,7 @@ func (h *helper) read(in io.Reader, msgs chan<- storage.HelperMessage) {
 	defer close(msgs)
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	tokenFor := ""
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
@@ -308,11 +312,27 @@ func (h *helper) read(in io.Reader, msgs chan<- storage.HelperMessage) {
 			h.log.Warn("a line on stdin isn't a message", "err", err)
 			continue
 		}
-		if m.Type == storage.HelperToken { // at once, also while a stop or a move waits for uploads that need it
+		switch m.Type {
+		case storage.HelperToken: // at once, also while a stop or a move waits for uploads that need it
 			if m.Token != nil {
-				h.tokens.set(*m.Token)
+				h.mu.Lock()
+				f := h.tokens
+				h.mu.Unlock()
+				f.set(*m.Token)
 			}
 			continue
+		case storage.HelperConfig:
+			// A token is for one location and access: the tokens that come after a config of another one are for that.
+			// The drive keeps those of its location (the old one, until it moved). This is done here, before the next
+			// line is read, so that a token that follows the config is never taken for the old location.
+			if c, err := checkConfig(&m); err == nil && c.tokenFor() != tokenFor {
+				if tokenFor != "" {
+					h.mu.Lock()
+					h.tokens = newFedTokens(h.env.TokenWait)
+					h.mu.Unlock()
+				}
+				tokenFor = c.tokenFor()
+			}
 		}
 		msgs <- m
 	}
@@ -361,9 +381,6 @@ func (h *helper) configure(ctx context.Context, m *storage.HelperMessage) error 
 	}
 	h.mu.Lock()
 	d := h.d
-	if h.cfg != nil && h.cfg.tokenFor() != c.tokenFor() {
-		h.tokens.reset() // a token is for one location and access; rport sends the new one
-	}
 	h.cfg = c
 	h.mu.Unlock()
 	if d != nil && d.cfg.key() == c.key() {
@@ -395,12 +412,21 @@ func (h *helper) move(ctx context.Context, c *config) error {
 	err := h.flush(d, h.env.MoveWait)
 	if err != nil && cacheFolder(d.cfg) != cacheFolder(c) {
 		files, bytes := d.v.Cache().Unsaved()
-		h.log.Warn("the drive moves when the files that wait are uploaded to its old place", "files", files, "bytes", bytes, "err", err)
 		h.mu.Lock()
-		d.stopping = false
+		gone := d.fed != nil && d.fed != h.tokens && !d.fed.usable() // rport sends no token for the old location
 		h.mu.Unlock()
-		h.set(storage.DriveMounted, fmt.Sprintf("the new settings wait until %d files are uploaded to the old folder", files))
-		return err
+		if !gone {
+			h.log.Warn("the drive moves when the files that wait are uploaded to its old place", "files", files, "bytes", bytes, "err", err)
+			h.mu.Lock()
+			d.stopping = false
+			h.mu.Unlock()
+			h.set(storage.DriveMounted, fmt.Sprintf("the new settings wait until %d files are uploaded to the old folder", files))
+			return err
+		}
+		// The new settings aren't held back for ever: the files stay in the old place's cache folder, which the
+		// status tells of, and are uploaded when the drive is at that location again.
+		h.log.Warn("the access to the old location ran out before its files were uploaded; they stay in the cache",
+			"files", files, "bytes", bytes, "err", err)
 	}
 	h.unmountNow(d)
 	return h.start(ctx, c)
@@ -422,8 +448,12 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 			h.set(storage.DriveNotMounted, err.Error())
 		}
 	}()
-	var tokens gcs.TokenSource = h.tokens
+	h.mu.Lock()
+	fed := h.tokens
+	h.mu.Unlock()
+	var tokens gcs.TokenSource = fed
 	if c.location.Access == storage.AccessDevice {
+		fed = nil
 		if tokens, err = h.env.DeviceCredentials(c.credentials); err != nil {
 			return fmt.Errorf("the device's Google credentials: %w", err)
 		}
@@ -437,6 +467,7 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 	if err != nil {
 		return err
 	}
+	h.stopSweep() // it may work on the folder of this place
 	dir := cacheFolder(c)
 	unlock, err := secret.Lock(filepath.Join(c.cacheDir, "lock"), false) // all of it: two helpers never share it
 	if err != nil {
@@ -450,24 +481,12 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 			unlock()
 		}
 	}()
-	r, err := gcsremote.New(gcsremote.Options{Client: client, Prefix: c.folder(), CacheDir: dir, Log: h.log})
+	if err := writePlace(dir, placeOf(c)); err != nil {
+		return fmt.Errorf("the folder of the cache: %w", err)
+	}
+	r, v, err := h.open(client, c, c.folder(), dir)
 	if err != nil {
 		return err
-	}
-	s := c.settings()
-	vo := s.Options(vfs.Options{
-		Cache: cache.Options{
-			Dir: filepath.Join(dir, "cache"), Computer: h.env.Computer, TimeStep: time.Second,
-			Unsaved: func(int, int64) { h.touch() }, Notice: h.notice,
-		},
-		FoldLookup: drive.FoldLookup, Log: h.log,
-	})
-	if h.env.Quick {
-		vo.Cache.Patience, vo.Cache.Retry, vo.Patience = 50*time.Millisecond, 50*time.Millisecond, 500*time.Millisecond
-	}
-	v, err := vfs.New(r, vo)
-	if err != nil {
-		return fmt.Errorf("the folder of the cache can't be used: %w", err)
 	}
 	allUsers, message := c.drive.AllUsers, ""
 	switch {
@@ -489,9 +508,10 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 	}
 	h.log.Info("mounted", "at", c.drive.Mount, "bucket", c.location.Bucket, "folder", c.folder())
 	h.mu.Lock()
-	h.d = &running{cfg: c, v: v, r: r, gone: gone, unmount: unmount, made: made, unlock: unlock, where: c.drive.Mount}
+	h.d = &running{cfg: c, v: v, r: r, gone: gone, unmount: unmount, made: made, unlock: unlock, where: c.drive.Mount, fed: fed}
 	h.mu.Unlock()
 	h.set(storage.DriveMounted, message)
+	h.startSweep(c, client, dir)
 	go func() { // a word on access that doesn't work, which would else only be seen when a file is used
 		pctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
@@ -500,6 +520,29 @@ func (h *helper) start(ctx context.Context, c *config) (err error) {
 		}
 	}()
 	return nil
+}
+
+// open makes the remote and the vfs of a place in a bucket, whose cache is in dir.
+func (h *helper) open(client *gcs.Client, c *config, folder, dir string) (*gcsremote.Remote, *vfs.VFS, error) {
+	r, err := gcsremote.New(gcsremote.Options{Client: client, Prefix: folder, CacheDir: dir, Log: h.log})
+	if err != nil {
+		return nil, nil, err
+	}
+	vo := c.settings().Options(vfs.Options{
+		Cache: cache.Options{
+			Dir: filepath.Join(dir, "cache"), Computer: h.env.Computer, TimeStep: time.Second,
+			Unsaved: func(int, int64) { h.touch() }, Notice: h.notice,
+		},
+		FoldLookup: drive.FoldLookup, Log: h.log,
+	})
+	if h.env.Quick {
+		vo.Cache.Patience, vo.Cache.Retry, vo.Patience = 50*time.Millisecond, 50*time.Millisecond, 500*time.Millisecond
+	}
+	v, err := vfs.New(r, vo)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the folder of the cache can't be used: %w", err)
+	}
+	return r, v, nil
 }
 
 func (h *helper) notice(n cache.Notice) {
@@ -519,16 +562,6 @@ func (h *helper) notice(n cache.Notice) {
 		}
 		h.addError(n.Path, msg)
 	}
-}
-
-// unmount ends a running drive: after the uploads that wait, or wait at most.
-func (h *helper) unmount(d *running, wait time.Duration) {
-	if err := h.flush(d, wait); err != nil {
-		files, bytes := d.v.Cache().Unsaved()
-		h.log.Warn("files aren't uploaded; they stay on this computer and are uploaded when the drive starts again",
-			"files", files, "bytes", bytes)
-	}
-	h.unmountNow(d)
 }
 
 // flush waits for the uploads of a drive, at most wait. The drive stays mounted.
@@ -569,6 +602,7 @@ func (h *helper) unmountNow(d *running) {
 
 // closeDrive forgets a drive that isn't mounted any more.
 func (h *helper) closeDrive(d *running) {
+	h.stopSweep() // it works while the drive holds the cache's lock
 	d.v.Close()
 	if d.made {
 		_ = os.Remove(d.where) // only if it is empty
@@ -603,8 +637,18 @@ func (h *helper) stop(wait time.Duration) error {
 	h.mu.Lock()
 	d, cfg := h.d, h.cfg
 	h.mu.Unlock()
+	end := time.AfterFunc(wait, h.cancelSweep) // the old places' uploads have the same time as the drive's
 	if d != nil {
-		h.unmount(d, wait)
+		if err := h.flush(d, wait); err != nil {
+			files, bytes := d.v.Cache().Unsaved()
+			h.log.Warn("files aren't uploaded; they stay on this computer and are uploaded when the drive starts again",
+				"files", files, "bytes", bytes)
+		}
+	}
+	h.waitSweep()
+	end.Stop()
+	if d != nil {
+		h.unmountNow(d)
 	}
 	n := 0
 	if cfg != nil {
@@ -638,11 +682,14 @@ func (h *helper) status() *storage.DriveStatus {
 	if h.cfg != nil {
 		st.ID = h.cfg.drive.ID
 	}
+	if sw := h.sweep; sw != nil {
+		sw.status(st)
+	}
 	if d := h.d; d != nil {
 		c := d.v.Cache()
 		st.CacheBytes = c.Used()
 		n, b := c.Unsaved()
-		st.UnsavedN, st.UnsavedB = int64(n), b
+		st.UnsavedN, st.UnsavedB = st.UnsavedN+int64(n), st.UnsavedB+b
 		up, down := d.r.Transferred()
 		st.UploadedB += up
 		st.DownloadedB += down

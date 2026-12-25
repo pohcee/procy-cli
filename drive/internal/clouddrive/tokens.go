@@ -34,11 +34,11 @@ func newFedTokens(wait time.Duration) *fedTokens {
 	return &fedTokens{wait: wait, fresh: make(chan struct{})}
 }
 
-// reset forgets the token: it is for another location.
-func (f *fedTokens) reset() {
+// usable tells whether the last token is good for a while yet.
+func (f *fedTokens) usable() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.token = storage.Token{}
+	return f.token.AccessToken != "" && time.Until(f.token.Expires) > ahead
 }
 
 func (f *fedTokens) set(t storage.Token) {

@@ -186,11 +186,7 @@ func TestConfigTokenStatusStop(t *testing.T) {
 	require.True(t, ok, "stop waits for the uploads")
 	_, unmounts, _, _ := r.m.state()
 	require.Equal(t, 1, unmounts)
-	var last storage.DriveStatus
-	for len(r.status) > 0 {
-		last = <-r.status
-	}
-	require.Equal(t, storage.DriveNotMounted, last.State)
+	r.until("not mounted at the end", func(s storage.DriveStatus) bool { return s.State == storage.DriveNotMounted })
 }
 
 func TestRefusedTokenLosesNothing(t *testing.T) {
@@ -346,13 +342,28 @@ func TestTokenDuringStop(t *testing.T) {
 type sawTokens struct {
 	mu   sync.Mutex
 	seen []string
+	urls []string
 }
 
 func (s *sawTokens) RoundTrip(rq *http.Request) (*http.Response, error) {
 	s.mu.Lock()
 	s.seen = append(s.seen, strings.TrimPrefix(rq.Header.Get("Authorization"), "Bearer "))
+	s.urls = append(s.urls, rq.URL.String())
 	s.mu.Unlock()
 	return http.DefaultTransport.RoundTrip(rq)
+}
+
+// sentFor returns the tokens of the requests since n whose address has part in it.
+func (s *sawTokens) sentFor(n int, part string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for i := n; i < len(s.seen); i++ {
+		if strings.Contains(s.urls[i], part) {
+			out = append(out, s.seen[i])
+		}
+	}
+	return out
 }
 
 func (s *sawTokens) since(n int) []string {
@@ -481,4 +492,195 @@ func TestOneHelperPerCacheFolder(t *testing.T) {
 	r2.config(storage.Drive{ID: "d1", Mount: "/mnt/y", Prefix: "other/"}, storage.AccessDevice)
 	s := r2.until("refused", func(s storage.DriveStatus) bool { return s.State == storage.DriveNotMounted && s.Message != "" })
 	require.Contains(t, s.Message, "another program uses the cache folder")
+}
+
+func (r *run) configAt(d storage.Drive, l storage.Location) {
+	r.send(storage.HelperMessage{Type: storage.HelperConfig, Drive: &d, CacheDir: r.cache, Location: &l})
+}
+
+func (r *run) stopped(deadline int) error {
+	r.t.Helper()
+	r.send(storage.HelperMessage{Type: storage.HelperStop, DeadlineS: deadline})
+	select {
+	case err := <-r.done:
+		r.done <- nil // for the cleanup
+		return err
+	case <-time.After(20 * time.Second):
+		r.t.Fatal("it didn't stop")
+		return nil
+	}
+}
+
+func tokenUntil(s string, at time.Time) storage.HelperMessage {
+	return storage.HelperMessage{Type: storage.HelperToken, Token: &storage.Token{AccessToken: s, Expires: at}}
+}
+
+var (
+	l1 = storage.Location{ID: "l1", Kind: "gcs", Prefix: "procy/", Access: storage.AccessKey}
+	l2 = storage.Location{ID: "l2", Kind: "gcs", Prefix: "other/", Access: storage.AccessKey}
+)
+
+func at(l storage.Location, bucket string) storage.Location { l.Bucket = bucket; return l }
+
+// A token that comes right after the config of a new location is for it: the messages count in their order.
+func TestTokenRightAfterANewLocation(t *testing.T) {
+	saw := &sawTokens{}
+	r := start(t, func(e *Env) { e.Client.HTTP = &http.Client{Transport: saw}; e.TokenWait = 5 * time.Second })
+	d := storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}
+	for range 5 {
+		r.configAt(d, at(l1, r.f.Bucket))
+		r.send(token("for-l1"))
+		r.configAt(d, at(l2, r.f.Bucket))
+		r.send(token("for-l2"))
+	}
+	r.until("mounted at l2", func(s storage.DriveStatus) bool {
+		r.m.mu.Lock()
+		defer r.m.mu.Unlock()
+		return mounted(s) && strings.Contains(r.m.o.Name, "other")
+	})
+	from := saw.n()
+	write(t, r.m.vfs(), "g", "more")
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 4 })
+	require.NotContains(t, saw.since(from), "for-l1")
+	_, _, ok := r.f.Object("other/g")
+	require.True(t, ok)
+}
+
+// A drive that moves to another location uploads what waits for the old one with the old location's token, which
+// rport doesn't send any more; the new one gets the new token.
+func TestMoveToAnotherLocationKeepsTheOldToken(t *testing.T) {
+	saw := &sawTokens{}
+	r := start(t, func(e *Env) {
+		e.Client.HTTP = &http.Client{Transport: saw}
+		e.TokenWait, e.MoveWait = 200*time.Millisecond, 300*time.Millisecond
+	})
+	d := storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}
+	r.configAt(d, at(l1, r.f.Bucket))
+	r.until("mounted", mounted)
+	r.send(token("a1"))
+	write(t, r.m.vfs(), "f", "data")
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 4 })
+	write(t, r.m.vfs(), "g", "more")
+	r.f.RequireToken("b2") // a1 is refused for a while
+	r.until("it waits", func(s storage.DriveStatus) bool { return s.UnsavedN == 1 })
+
+	r.configAt(d, at(l2, r.f.Bucket))
+	r.send(token("b2"))
+	r.until("the move waits", func(s storage.DriveStatus) bool { return mounted(s) && strings.Contains(s.Message, "upload") })
+	time.Sleep(500 * time.Millisecond)
+	mounts, _, _, _ := r.m.state()
+	require.Equal(t, 1, mounts, "not moved while the old token is good")
+
+	from := saw.n()
+	r.f.RequireToken("a1", "b2")
+	r.until("moved", func(s storage.DriveStatus) bool {
+		n, _, _, _ := r.m.state()
+		return mounted(s) && n == 2
+	})
+	_, _, ok := r.f.Object("procy/g")
+	require.True(t, ok, "uploaded to the old location")
+	old := saw.sentFor(from, "procy")
+	require.NotEmpty(t, old)
+	require.NotContains(t, old, "b2", "with the old location's token")
+	write(t, r.m.vfs(), "h", "new")
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 11 })
+	_, _, ok = r.f.Object("other/h")
+	require.True(t, ok)
+	require.NotContains(t, saw.sentFor(from, "other"), "a1")
+	require.NoError(t, r.stopped(5))
+}
+
+// If the old location's token runs out before its files are uploaded, the drive moves anyway; the files stay in the
+// cache, and the status says so.
+func TestMoveWhenTheOldTokenRunsOut(t *testing.T) {
+	r := start(t, func(e *Env) { e.TokenWait, e.MoveWait = 200*time.Millisecond, 300*time.Millisecond })
+	d := storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}
+	r.configAt(d, at(l1, r.f.Bucket))
+	r.until("mounted", mounted)
+	r.send(tokenUntil("a1", time.Now().Add(ahead+3*time.Second)))
+	write(t, r.m.vfs(), "g", "more")
+	r.f.RequireToken("b2") // a1 is refused
+	r.until("it waits", func(s storage.DriveStatus) bool { return s.UnsavedN == 1 })
+	old := cacheFolder(&config{location: at(l1, r.f.Bucket), drive: d, cacheDir: r.cache})
+
+	r.configAt(d, at(l2, r.f.Bucket))
+	r.send(token("b2"))
+	s := r.until("moved", func(s storage.DriveStatus) bool {
+		n, _, _, _ := r.m.state()
+		return mounted(s) && n == 2 && strings.Contains(s.Message, "waiting for access to the old location")
+	})
+	require.Equal(t, int64(1), s.UnsavedN)
+	write(t, r.m.vfs(), "h", "new")
+	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UploadedB == 3 })
+	_, _, ok := r.f.Object("other/h")
+	require.True(t, ok)
+	require.DirExists(t, old, "the old cache stays")
+	require.ErrorIs(t, r.stopped(2), ErrUnsaved)
+	require.Equal(t, 1, unsavedIn(r.cache))
+}
+
+// leave makes a helper that leaves a file unsaved in the cache for a drive, and stops.
+func leave(t *testing.T, d storage.Drive, l storage.Location) *run {
+	r := start(t, func(e *Env) { e.TokenWait = 100 * time.Millisecond })
+	r.configAt(d, at(l, r.f.Bucket))
+	r.until("mounted", mounted)
+	r.send(token("t0"))
+	write(t, r.m.vfs(), "f", "data")
+	r.f.RequireToken("t1") // t0 is refused now
+	require.ErrorIs(t, r.stopped(1), ErrUnsaved)
+	return r
+}
+
+// next is a helper with the cache and bucket of r.
+func next(t *testing.T, r *run) *run {
+	r2 := start(t, func(e *Env) { e.Client.Endpoint = r.f.URL; e.TokenWait = 200 * time.Millisecond })
+	r2.f, r2.cache = r.f, r.cache
+	return r2
+}
+
+// Files left for another folder of the same location are uploaded there with the drive's token.
+func TestFilesOfTheOldFolderAreUploaded(t *testing.T) {
+	r := leave(t, storage.Drive{ID: "d1", Mount: "/mnt/x", Prefix: "a/", SaveAfterS: 1}, l1)
+	r2 := next(t, r)
+	r2.configAt(storage.Drive{ID: "d1", Mount: "/mnt/x", Prefix: "b/", SaveAfterS: 1}, at(l1, r.f.Bucket))
+	s := r2.until("it says so", func(s storage.DriveStatus) bool { return strings.Contains(s.Message, "saved before the drive moved") })
+	require.Equal(t, storage.DriveMounted, s.State)
+	require.Equal(t, int64(1), s.UnsavedN)
+	r2.send(token("t1"))
+	r2.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB == 4 && s.Message == "" })
+	_, _, ok := r.f.Object("procy/a/f")
+	require.True(t, ok)
+	require.NoError(t, r2.stopped(2))
+	dirs, _ := filepath.Glob(filepath.Join(r.cache, "*", "cache"))
+	require.Len(t, dirs, 1, "the old folder is gone")
+}
+
+// Files left for another location stay, and the status tells of them.
+func TestFilesOfAnotherLocationStay(t *testing.T) {
+	r := leave(t, storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}, l1)
+	r2 := next(t, r)
+	r2.configAt(storage.Drive{ID: "d1", Mount: "/mnt/x", SaveAfterS: 1}, at(l2, r.f.Bucket))
+	r2.send(token("t1"))
+	s := r2.until("it says so", func(s storage.DriveStatus) bool { return strings.Contains(s.Message, "old location") })
+	require.Equal(t, int64(1), s.UnsavedN)
+	time.Sleep(300 * time.Millisecond)
+	_, _, ok := r.f.Object("procy/f")
+	require.False(t, ok, "not with the token of another location")
+	require.ErrorIs(t, r2.stopped(2), ErrUnsaved)
+	require.Equal(t, 1, unsavedIn(r.cache))
+}
+
+// The folders of old places that have nothing to upload are deleted.
+func TestCleanOldFoldersGo(t *testing.T) {
+	r := start(t, nil)
+	r.configAt(storage.Drive{ID: "d1", Mount: "/mnt/x", Prefix: "a/"}, at(l1, r.f.Bucket))
+	r.until("mounted", mounted)
+	require.NoError(t, r.stopped(2))
+	r2 := next(t, r)
+	r2.configAt(storage.Drive{ID: "d1", Mount: "/mnt/x", Prefix: "b/"}, at(l1, r.f.Bucket))
+	r2.until("mounted", mounted)
+	require.Eventually(t, func() bool {
+		dirs, _ := filepath.Glob(filepath.Join(r.cache, "*", "cache"))
+		return len(dirs) == 1
+	}, 5*time.Second, 50*time.Millisecond)
 }
