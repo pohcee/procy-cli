@@ -21,7 +21,11 @@ type API struct {
 	SSHKeys     bool     // the capability ssh_key_signing
 	Login       []string // the codes to answer a login with, before it is approved
 	Revoked     []string
-	minted      int
+	// Down answers every request of the API with this status, as a load balancer while the server restarts.
+	Down int
+	// MintFails answers the making of an organization's token with this status, as a server that restarts.
+	MintFails int
+	minted    int
 }
 
 // Change lets a test look at or change the API while it is used.
@@ -53,6 +57,10 @@ func (s *Server) API() *API {
 		s.Mux.HandleFunc("/api/v1"+path, func(w http.ResponseWriter, r *http.Request) {
 			a.mu.Lock()
 			defer a.mu.Unlock()
+			if a.Down != 0 {
+				w.WriteHeader(a.Down)
+				return
+			}
 			o := org(r)
 			if o == "" && !public {
 				refuse(w, 401, "", "unauthorized")
@@ -83,6 +91,10 @@ func (s *Server) API() *API {
 	handle("/me/organization", false, func(w http.ResponseWriter, r *http.Request, o string) {
 		if r.Method != http.MethodPost {
 			answer(w, map[string]string{"id": o})
+			return
+		}
+		if a.MintFails != 0 {
+			w.WriteHeader(a.MintFails)
 			return
 		}
 		var in struct{ Organization string }

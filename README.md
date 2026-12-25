@@ -430,6 +430,72 @@ procy: no answer from procy.example.com (curl error 7); trying again (2 of 4)...
 - If one of your organizations can't be searched for a client, the command names it instead of saying that the client
   doesn't exist.
 
+## When the server or a device is away for a moment
+
+The Procy server restarts for an update, and devices reconnect now and then. The commands that connect to a device
+(`procy ssh`, `scp`, `rsync`, `sshfs`, `rdp`, `forward`, `connect --stdio`) wait for it while they connect, and say
+so in one line on stderr:
+
+```
+$ procy ssh web-01
+The Procy server is stopping. Trying again for up to 60 s (Ctrl+C to stop).
+```
+
+- They wait up to 60 seconds, with pauses of 1 to 8 seconds that differ from one computer to the next. Only connecting
+  is tried again: nothing is sent twice.
+- A device that has been offline for longer than two minutes isn't waited for. When the server doesn't say since when
+  it is offline, the wait is 10 seconds.
+- Refusals are never tried again: your sign-in, your access, the rules of your organization, the device's settings,
+  a device that can't be reached encrypted to itself with `PROCY_END_TO_END=1`. Waiting never opens a tunnel instead,
+  and never lowers end to end.
+- `PROCY_CONNECT_WAIT=SECONDS` sets the wait; `PROCY_CONNECT_WAIT=0` turns it off, and the repeats below too.
+  `procy connect` and `procy forward` also take `--wait SECONDS`. `procy connect --check` answers at once unless one of
+  these is given.
+
+### Connections that go on after a break
+
+A connection encrypted from this computer to the device (`procy ssh`, `scp`, `rsync`, `rdp`, `forward`,
+`connect --stdio`) goes on after a short break of its way: a restart or update of the Procy server, the load balancer
+cutting long connections, the device's or this computer's network, this computer sleeping for a moment. The device
+keeps its connection to the service (sshd, Remote Desktop, a database) open while procy connects again by itself,
+through any server, and both ends send what the other missed. The program sees a stall, never a gap or a repeat: the
+shell stays the same, a copy goes on where it was.
+
+```
+$ procy ssh web-01
+...
+Connection to web-01 paused (server restarting); continuing…
+Connection to web-01 continued after 7 s.
+```
+
+- Nothing is said for a pause under 3 seconds; `--quiet` says nothing about pauses.
+- It needs a Procy server and a device's Procy client that can do it; with older ones, connections work as before.
+  `PROCY_RESUME=0` turns it off. `PROCY_CONNECT_WAIT` doesn't change it: that is the waiting while connecting, and the
+  repeats below.
+- The device holds a paused connection for 90 seconds (its `[connections] resume_hold`); procy tries for that long and
+  15 seconds more, a few tries a second at first and then every 2 seconds, spread out across computers.
+- Every new try is checked as a new connection: your sign-in, your access, the device not paused. A refusal ends the
+  connection at once, as does the server's end (a sign-out, lost access, the transfer limit). The device must prove the
+  same key as before, and only you (this computer's key, with a secret the server never sees) can continue it. A try
+  that meets another key sends nothing and counts as failed: the next tries go on, and if none works in time, procy
+  says that the key didn't match.
+- Ctrl+C, or the end of the program, ends a paused connection at once: procy tries for up to 3 seconds to tell the
+  device to close its side; else the device closes it when its hold time ends.
+- It can't survive a restart of the device's Procy client or of procy itself; then the connection is lost, as below.
+
+When a connection is lost after it was open (it couldn't go on, or it isn't one that can):
+
+- `procy ssh` without a command, at a terminal, connects again and opens a new shell, and says that it is a new one.
+  It does so three times in a row at most (a session that lasted a minute starts the count again). Ctrl+C stops it.
+- `procy ssh` with a command never runs it twice. It says that the connection was lost and that the command may or may
+  not have finished, and ends with a status that isn't 0.
+- `procy scp` and `procy rsync` copy again from the start, three times at most. Not when a side is standard input or
+  output, a pipe, or a special file such as `/dev/...`.
+- `procy forward` and `procy rdp` keep listening. The connection that was open ends; new ones wait for the server
+  or the device (at most 32 at once), and a waiting one ends at once when its program closes it. The forward only stops
+  for Ctrl+C, a sign-out, the loss of your access, or a refusal by the device or its settings.
+- `procy sshfs` reconnects by itself (`-o reconnect`), and each new connection waits as above.
+
 ## Tests
 
 ```bash

@@ -99,11 +99,15 @@ func (a *app) unixRDP(ctx context.Context, args []string) error {
 		return people.Failf("No remote desktop program found on this computer. Install FreeRDP or Remmina, for example.")
 	}
 	to := sayTo(a.err)
-	l, err := to.signIn(ctx, a.choice)
-	if err != nil {
+	var l *people.Login
+	var id string
+	err = waitSaid(ctx, to, func(ctx context.Context, to said) (err error) {
+		if l, err = to.signIn(ctx, a.choice); err != nil {
+			return err
+		}
+		id, err = l.ResolveClient(ctx, name)
 		return err
-	}
-	id, err := l.ResolveClient(ctx, name)
+	})
 	if err != nil {
 		return err
 	}

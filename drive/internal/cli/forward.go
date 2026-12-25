@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/connect"
@@ -25,6 +26,12 @@ Options:
   --end-to-end    Only connect if it is encrypted from this computer to the device (also PROCY_END_TO_END=1).
   --print-port    Write the port alone on the first line of standard output, and the rest on standard error.
   --scheme S      What the connections are for, as Tunnel Activity shows them: ssh, rdp, scp, rsync, sshfs or forward.
+  --wait SECONDS  How long to wait when the server or the device is away for a moment (a restart, an update): 60
+                  unless PROCY_CONNECT_WAIT says another time; 0 doesn't wait.
+
+The forward stays until Ctrl+C, your sign-out, the loss of your access, or a refusal by the device or its settings.
+When the server or the device is away for a moment, open connections pause and go on where the server and the
+device's Procy client can (else they end), and new ones wait for it (up to --wait). PROCY_RESUME=0: no pauses.
 
 Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
 `
@@ -32,6 +39,7 @@ Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not e
 func (a *app) forward(ctx context.Context, p *params) error {
 	o := forward.Options{Local: -1}
 	printPort := false
+	var wait *time.Duration
 	err := p.parse(false, func(name string) (ok bool, err error) {
 		switch name {
 		case "-h", "--help":
@@ -42,6 +50,13 @@ func (a *app) forward(ctx context.Context, p *params) error {
 			printPort = true
 		case "--scheme":
 			o.Scheme, err = p.value(name)
+		case "--wait":
+			var v string
+			var d time.Duration
+			if v, err = p.value(name); err == nil {
+				d, err = waitOption(v)
+				wait = &d
+			}
 		case "--local":
 			var v string
 			if v, err = p.value(name); err == nil {
@@ -65,6 +80,9 @@ func (a *app) forward(ctx context.Context, p *params) error {
 	}
 	if o.Local < 0 {
 		o.Local = o.Port
+	}
+	if o.Wait, err = patience(wait); err != nil {
+		return err
 	}
 	o.Out, o.Notes = a.out, a.err
 	if printPort {

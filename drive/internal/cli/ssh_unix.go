@@ -50,9 +50,11 @@ options:
 	s.tell("Connecting to client: %s", name)
 	var v *sshVia
 	c := a.choice
-	err := s.step(ctx, "procy_ssh_via", "", func(to said) (err error) {
-		v, c, err = a.viaConnect(ctx, to, name, "ssh")
-		return err
+	err := s.step(ctx, "procy_ssh_via", "", func(to said) error {
+		return waitSaid(ctx, to, func(ctx context.Context, to said) (err error) {
+			v, c, err = a.viaConnect(ctx, to, name, "ssh")
+			return err
+		})
 	})
 	if err != nil {
 		return err
@@ -60,7 +62,7 @@ options:
 	if v != nil {
 		s.tell("ProxyCommand: %s", v.proxy)
 		a.offerKeys(ctx, v, s.verbose)
-		return v.run(join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c))
+		return a.runUnixSSH(ctx, name, v, join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c), len(command) > 0)
 	}
 
 	// A server too old for connections through a sign-in: a tunnel for this computer's address.
@@ -79,6 +81,24 @@ options:
 	s.tell("User: %s, Host: %s, Port: %d", v.user, v.host, v.port)
 	a.note("ssh: connecting to %s via %s", name, path)
 	return replaceSelf(join([]string{"ssh"}, options, []string{path}, command), childEnv(c))
+}
+
+// runUnixSSH runs ssh through connect. A shell for a person at a terminal is opened again, as a new one, after a
+// connection that was lost on its way (repeat.go); ssh runs as a child of procy then. Else ssh runs once (sshVia.run),
+// and a command is never run twice: connect says that the connection was lost, and that the command may or may not
+// have finished.
+func (a *app) runUnixSSH(ctx context.Context, name string, v *sshVia, args, env []string, command bool) error {
+	if command {
+		env = setEnv(env, commandEnv, "1")
+	}
+	if command || !repeats() || !interactive() {
+		return v.run(args, env)
+	}
+	status, err := v.repeat(repeater{ctx: ctx, notes: a.err, again: newShells(name)}, args, env)
+	if err != nil {
+		return err
+	}
+	return exitWith(status)
 }
 
 func join(parts ...[]string) []string {

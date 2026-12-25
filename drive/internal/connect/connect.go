@@ -35,8 +35,11 @@ type Options struct {
 	Scheme   string // for Tunnel Activity: ssh, rdp, scp, rsync, sshfs or forward; "" is forward
 	EndToEnd bool   // only encrypted to the device; also PROCY_END_TO_END=1
 	Out      io.Writer
-	// Quiet leaves out the line about the connection, but never that it isn't encrypted to the device.
+	// Quiet leaves out the line about the connection, but never that it isn't encrypted to the device; and the lines
+	// about pauses of resumable connections.
 	Quiet bool
+	// Pauses gets the lines about pauses of resumable connections; nil: Out.
+	Pauses io.Writer
 }
 
 // Info is what the server says about the device and the connection.
@@ -107,6 +110,10 @@ type Device struct {
 	info  Info // of the preflight
 	key   session.Key
 	keyFP string
+	seen  seen // when it was last reached, or online
+	// Of resumable streams: their attempts to attach again, and what is said of their pauses.
+	gate  *gate
+	notes notes
 }
 
 // Check asks the server whether the person may connect to the device (the preflight); it touches no device. With
@@ -156,7 +163,11 @@ func Prepare(ctx context.Context, a *auth.Auth, o Options) (*Device, error) {
 	if err != nil {
 		return nil, &Error{Exit: ExitError, Code: "person_key", Message: err.Error()}
 	}
-	return &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp}, nil
+	d := &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp, gate: newGate()}
+	if info.Online {
+		d.seen.mark()
+	}
+	return d, nil
 }
 
 // Info is what the preflight said.
@@ -216,7 +227,7 @@ func resolve(ctx context.Context, a *auth.Auth, o Options) (string, error) {
 	for {
 		s, err := a.Server(ctx)
 		if err != nil {
-			return "", &Error{Exit: ExitError, Code: "unauthorized", Message: err.Error()}
+			return "", signInError(err, false)
 		}
 		d, err := FindDevice(ctx, a, s, o.Device)
 		if api.Status(err) == http.StatusUnauthorized {
@@ -226,18 +237,46 @@ func resolve(ctx context.Context, a *auth.Auth, o Options) (string, error) {
 			return "", &Error{Exit: ExitRefused, Code: "unauthorized", Message: capital(a.Why().Error()) + "."}
 		}
 		if err != nil {
-			if api.Status(err) != 0 {
-				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()) + "."}
+			if status := api.Status(err); status != 0 {
+				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()) + ".", Passing: passingStatus(status)}
 			}
 			var pe *netcfg.ProxyError
 			var ce *netcfg.CertError
-			if errors.As(err, &pe) || errors.As(err, &ce) || strings.HasPrefix(err.Error(), "can't reach") {
+			if errors.As(err, &pe) || errors.As(err, &ce) {
 				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error())}
+			}
+			if strings.HasPrefix(err.Error(), "can't reach") {
+				return "", &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()), Passing: true}
 			}
 			return "", &Error{Exit: ExitRefused, Code: "no_access", Message: capital(err.Error()) + "."}
 		}
 		return d.ID, nil
 	}
+}
+
+// signInError is an error of the sign-in's header: a session that is over or unreadable, or another server's, is
+// unauthorized; the server or the network failing while a token of the organization is made isn't.
+func signInError(err error, refused bool) *Error {
+	status := api.Status(err)
+	var pe *netcfg.ProxyError
+	var ce *netcfg.CertError
+	switch {
+	case errors.Is(err, auth.ErrSignedOut), status == http.StatusUnauthorized:
+	case errors.As(err, &pe), errors.As(err, &ce):
+		return &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error())}
+	case passingStatus(status), status == 0 && strings.Contains(err.Error(), "can't reach"):
+		return &Error{Exit: ExitError, Code: CodeNetwork, Message: capital(err.Error()) + ".", Passing: true}
+	}
+	exit := ExitRefused
+	if !refused {
+		exit = ExitError
+	}
+	return &Error{Exit: exit, Code: "unauthorized", Message: capital(err.Error()) + "."}
+}
+
+// passingStatus tells whether an HTTP status of the server may pass: it is restarting, or too busy for a moment.
+func passingStatus(status int) bool {
+	return status == http.StatusRequestTimeout || status >= 500 && status != http.StatusNotImplemented
 }
 
 func capital(s string) string {
@@ -252,7 +291,7 @@ func request(ctx context.Context, a *auth.Auth, do func(http.Header) (*http.Resp
 	for again := true; ; again = false {
 		h, err := a.Header(ctx)
 		if err != nil {
-			return nil, &Error{Exit: ExitRefused, Code: "unauthorized", Message: capital(err.Error()) + "."}
+			return nil, signInError(err, true)
 		}
 		h.Set("User-Agent", "procy-cli")
 		res, err := do(h)
@@ -339,6 +378,8 @@ func httpRefusal(a *auth.Auth, status int, b []byte, endToEnd bool) *Error {
 		code, message = "unauthorized", capital(a.Why().Error())+"."
 	case code == "" && status == http.StatusTooManyRequests:
 		code = "transfer_limit"
+	case code == "" && passingStatus(status):
+		code = "server_error" // the server failed, it didn't refuse
 	case code == "":
 		code = "forbidden"
 	}
@@ -361,7 +402,7 @@ func networkError(host string, err error) *Error {
 	if errors.As(err, &u) {
 		err = u.Err
 	}
-	return &Error{Exit: ExitError, Code: CodeNetwork, Message: fmt.Sprintf("Can't reach %s: %v", host, err)}
+	return &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: fmt.Sprintf("Can't reach %s: %v", host, err)}
 }
 
 // Stream is one connection. It is a net.Conn without deadlines; CloseWrite ends this computer's direction.
@@ -373,7 +414,17 @@ type Stream struct {
 	// ends the connection both ways, as a port tunnel does. With half_close the eof is sent as in mode device.
 	plain bool
 	ended atomic.Bool // CloseWrite ended a plain stream: reads end as at an end
+	// keep attaches a resumable stream again after its path broke; nil when the connection isn't resumable.
+	keep     *keeper
+	wroteEOF atomic.Bool // CloseWrite was called
+	readEOF  atomic.Bool // Read returned io.EOF
 }
+
+// Resumable tells whether the connection continues after a break of its path.
+func (s *Stream) Resumable() bool { return s.keep != nil }
+
+// gracefulEnd: both directions ended here, so that Close lets the stream finish by itself.
+func (s *Stream) gracefulEnd() bool { return s.wroteEOF.Load() && s.readEOF.Load() }
 
 // Open opens one connection to the device: one websocket, with TLS to the device inside it when the server offers
 // mode device. Nothing else is tried after a refusal.
@@ -455,6 +506,7 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		}
 		c.start()
 		s := &Stream{Info: info, ws: c, conn: c, plain: !ans.HalfClose}
+		d.seen.mark()
 		d.tell(info)
 		return s, nil
 	case "device":
@@ -473,10 +525,15 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 	}
 	stop() // session.Dial closes raw itself when ctx ends during the setup
 	info.Encrypted, info.DeviceKey = true, ans.DeviceKey
+	// Resuming is offered only when the server routes it for this connection; an old server or device never sees
+	// anything of it.
+	offer := ans.Resume >= session.ResumeVersion && ans.ConnectionID != "" && resumeOn()
+	c.resumable(offer)
 	c.start()
 	_, dial := sessionFuncs()
 	inner, err := dial(ctx, c, session.DialOptions{
-		Key: d.key, PeerKey: ans.DeviceKey, ALPN: session.ALPNPerson, Hello: session.Hello{Target: o.Target()},
+		Key: d.key, PeerKey: ans.DeviceKey, ALPN: session.ALPNPerson, Hello: session.Hello{Target: o.Target()}, Resume: offer,
+		Budget: dialBudget,
 	}, d.keyFP)
 	if err != nil {
 		_ = c.Close()
@@ -490,10 +547,22 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, &Error{Exit: ExitError, Code: CodeNetwork, Message: "The encrypted connection to " + info.ClientName +
+		// The websocket broke during the setup: another try may get through. A failed check of the device's key
+		// isn't passing: it is never tried again.
+		broke := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)
+		var ne net.Error
+		broke = broke || errors.As(err, &ne)
+		return nil, &Error{Exit: ExitError, Code: CodeNetwork, Passing: broke, Message: "The encrypted connection to " + info.ClientName +
 			" didn't open: " + err.Error()}
 	}
 	s := &Stream{Info: info, ws: c, conn: inner}
+	if rs, ok := inner.(*session.Stream); ok {
+		s.keep = newKeeper(d, s, rs, ans.ConnectionID, ans.DeviceKey, c)
+		go s.keep.run()
+	} else if offer {
+		c.resumable(false) // the device didn't agree: the times of other connections
+	}
+	d.seen.mark()
 	d.tell(info)
 	return s, nil
 }
@@ -513,6 +582,17 @@ func (d *Device) tell(i Info) {
 
 func (s *Stream) Read(p []byte) (int, error) {
 	n, err := s.conn.Read(p)
+	if s.keep != nil {
+		switch {
+		case errors.Is(err, io.EOF):
+			s.readEOF.Store(true)
+		case err != nil:
+			if e := s.keep.endError(); e != nil {
+				return n, e
+			}
+		}
+		return n, err
+	}
 	if err != nil && s.ended.Load() && s.ws.endErr() == nil {
 		return n, io.EOF
 	}
@@ -526,6 +606,12 @@ func (s *Stream) Read(p []byte) (int, error) {
 
 func (s *Stream) Write(p []byte) (int, error) {
 	n, err := s.conn.Write(p)
+	if err != nil && s.keep != nil {
+		if e := s.keep.endError(); e != nil {
+			return n, e
+		}
+		return n, err
+	}
 	if err != nil {
 		if e := s.ws.endErr(); e != nil {
 			return n, e
@@ -539,6 +625,7 @@ func (s *Stream) Write(p []byte) (int, error) {
 // A server that didn't ignores the eof, and the device would never learn of it: the stream is closed instead, both
 // ways, and its reads end as at an end.
 func (s *Stream) CloseWrite() error {
+	s.wroteEOF.Store(true)
 	if s.plain {
 		s.ended.Store(true)
 		return s.Close()
@@ -546,15 +633,26 @@ func (s *Stream) CloseWrite() error {
 	return s.conn.CloseWrite()
 }
 
-// Close ends the connection.
+// Close ends the connection. A resumable one that ended both directions here finishes by itself (its last
+// acknowledgements, perhaps after a cut), for a moment at most; else the device is told to close its side at once
+// (ABORT), also while it is paused.
 func (s *Stream) Close() error {
+	if s.keep != nil {
+		s.keep.close() // the stream closes its attachment, after ABORT
+		return nil
+	}
 	err := s.conn.Close()
 	_ = s.ws.Close()
 	return err
 }
 
 // Ended returns how the server ended the connection, or nil.
-func (s *Stream) Ended() *Error { return s.ws.endErr() }
+func (s *Stream) Ended() *Error {
+	if s.keep != nil {
+		return s.keep.current().endErr()
+	}
+	return s.ws.endErr()
+}
 
 // LocalAddr is this computer.
 func (s *Stream) LocalAddr() net.Addr { return addr("procy") }

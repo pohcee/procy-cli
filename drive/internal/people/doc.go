@@ -10,6 +10,9 @@ import "fmt"
 type Fail struct {
 	Status  int
 	Message string
+	// Passing: the server didn't answer, or failed for a moment (HTTP 408, 5xx), after the tries of the request.
+	// The commands that connect wait for it (cli/wait.go).
+	Passing bool
 }
 
 func (e *Fail) Error() string { return e.Message }

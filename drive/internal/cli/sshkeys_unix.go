@@ -16,10 +16,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/signal"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -180,47 +178,4 @@ func askPassphrase(question string) (string, error) {
 	b, err := term.ReadPassword(int(tty.Fd())) //nolint:gosec // G115: a file descriptor
 	_, _ = io.WriteString(tty, "\r\n")
 	return string(b), err
-}
-
-// runChild runs a program as a child of this one, with this one's terminal, and ends with its exit status. Ctrl+C
-// and Ctrl+\ are for the program (the terminal sends them to both); a signal that ends programs, sent to this one
-// only, is passed on. A variable for the tests.
-var runChild = func(args, env []string) error {
-	path, err := exec.LookPath(args[0])
-	if err != nil {
-		return people.FailWith(127, "%s is not installed on this computer.", args[0])
-	}
-	finishUpgradeCheck()
-	cmd := exec.Command(path, args[1:]...) //nolint:gosec // G204: no shell
-	cmd.Args[0] = args[0]
-	cmd.Env = env
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	var caught []os.Signal
-	for _, s := range []os.Signal{os.Interrupt, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP} {
-		if !signal.Ignored(s) { // an ignored one stays so, for the program too
-			caught = append(caught, s)
-		}
-	}
-	signals := make(chan os.Signal, 4)
-	signal.Notify(signals, caught...)
-	defer signal.Stop(signals)
-	if err := cmd.Start(); err != nil {
-		return people.FailWith(126, "%s can't be run: %v.", path, err)
-	}
-	done := make(chan struct{})
-	go func() {
-		for {
-			select {
-			case s := <-signals:
-				if s == syscall.SIGTERM || s == syscall.SIGHUP {
-					_ = cmd.Process.Signal(s)
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
-	err = cmd.Wait()
-	close(done)
-	return exitWith(exitOf(err))
 }

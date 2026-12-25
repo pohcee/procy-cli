@@ -32,5 +32,5 @@ func (a *app) unixSCP(ctx context.Context, args []string) error {
 		return err
 	}
 	a.offerKeys(ctx, v, false)
-	return c.run(a.err, "copying", join([]string{"scp", "-r"}, v.options("-P"), noHostKeys), v, env)
+	return c.run(ctx, a.err, "copying", join([]string{"scp", "-r"}, v.options("-P"), noHostKeys), v, env)
 }

@@ -46,6 +46,104 @@ type storedKeys struct {
 	signed []map[string]any
 }
 
+// serve answers the server's routes of the stored keys: one for the CLI, one not; signatures with signer.
+func (k *storedKeys) serve(s *fakeserver.Server, signer ssh.Signer, public string) {
+	s.Mux.HandleFunc("GET /api/v1/me/ssh-keys", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":5,"name":"laptop","public_key":"` + public + ` jo@laptop","fingerprint":"SHA256:x","cli":true,"default":true},` +
+			`{"id":6,"name":"web","public_key":"` + public + `","cli":false}]}`))
+	})
+	s.Mux.HandleFunc("POST /api/v1/me/ssh-keys/{id}/sign", func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		k.mu.Lock()
+		k.signed = append(k.signed, body)
+		k.mu.Unlock()
+		data, _ := base64.StdEncoding.DecodeString(body["data"].(string))
+		sig, _ := signer.Sign(rand.Reader, data)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"format": sig.Format, "blob": base64.StdEncoding.EncodeToString(sig.Blob)}})
+	})
+}
+
+func (k *storedKeys) count() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.signed)
+}
+
+// fakeKeysRepeatSSH is fakeSSH that also lists and signs with the agent it is given, per run in DIR/keys.N, sig.N
+// and sock.N.
+const fakeKeysRepeatSSH = `#!/bin/sh
+[ "$1" = -G ] && exit 0
+n=$(cat "$FAKE_DIR/runs" 2>/dev/null || echo 0)
+n=$((n+1))
+echo "$n" >"$FAKE_DIR/runs"
+sock=
+for a; do
+    case "$a" in
+        ProxyCommand=*) p="${a#ProxyCommand=}" ;;
+        IdentityAgent=*) sock="${a#IdentityAgent=}" ;;
+    esac
+done
+if [ -n "$sock" ]; then
+    SSH_AUTH_SOCK="$sock" ssh-add -L >"$FAKE_DIR/keys.$n" 2>&1
+    echo hello | SSH_AUTH_SOCK="$sock" ssh-keygen -q -Y sign -U -f "$FAKE_DIR/key.pub" -n test >"$FAKE_DIR/sig.$n" 2>&1
+fi
+echo "$sock" >"$FAKE_DIR/sock.$n"
+p=$(printf '%s' "$p" | sed 's/%%/%/g')
+sh -c "$p" </dev/null >"$FAKE_DIR/out.$n" 2>>"$FAKE_DIR/proxy.err" || exit 255
+`
+
+// A shell opened again, or a copy made again, after a lost connection still offers the stored keys: the same agent
+// for every run, a signature from the server for each, and no agent left after the end.
+func TestRepeatOffersStoredKeys(t *testing.T) {
+	for _, p := range []string{"ssh-add", "ssh-keygen"} {
+		if _, err := exec.LookPath(p); err != nil {
+			t.Skip(p + " isn't installed")
+		}
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	signer, err := ssh.NewSignerFromKey(priv)
+	require.NoError(t, err)
+	public := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+	for _, what := range []string{"ssh", "scp"} {
+		t.Run(what, func(t *testing.T) {
+			t.Setenv("SSH_AUTH_SOCK", "")
+			t.Setenv(envSSHKeys, "")
+			k := &storedKeys{}
+			c, dir := repeatingWith(t, 1, func(s *fakeserver.Server, api *fakeserver.API) {
+				api.Change(func() { api.SSHKeys = true })
+				k.serve(s, signer, public)
+			})
+			for _, name := range []string{"ssh", "scp"} {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(fakeKeysRepeatSSH), 0o755)) //nolint:gosec // G306: programs
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "key.pub"), []byte(public+"\n"), 0o600))
+			args := []string{"ssh", "erp-gateway"}
+			if what == "scp" {
+				src := filepath.Join(t.TempDir(), "file")
+				require.NoError(t, os.WriteFile(src, []byte("x"), 0o600))
+				args = []string{"scp", src, "erp-gateway:/tmp/"}
+			}
+			done := goProcy(args...)
+			waitRuns(t, c, dir, 1)
+			c.EndAll("device_gone")
+			r := waitProcy(t, done)
+			require.Equal(t, 0, r.status, r.out)
+			require.Equal(t, 2, runs(dir))
+			socket := fileOf(t, filepath.Join(dir, "sock.1"))
+			require.NotEmpty(t, socket, "the agent is offered")
+			require.Equal(t, socket, fileOf(t, filepath.Join(dir, "sock.2")), "the same agent for the second run")
+			for _, n := range []string{"1", "2"} {
+				require.Equal(t, public+" laptop (Procy)", fileOf(t, filepath.Join(dir, "keys."+n)))
+				require.Contains(t, fileOf(t, filepath.Join(dir, "sig."+n)), "BEGIN SSH SIGNATURE")
+			}
+			require.Equal(t, 2, k.count(), "each signature from the server")
+			require.NoDirExists(t, filepath.Dir(socket), "no agent left after the end")
+		})
+	}
+}
+
 func TestSSHOffersStoredKeys(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -65,20 +163,7 @@ func TestSSHOffersStoredKeys(t *testing.T) {
 		k := &storedKeys{}
 		dir, start := reachedWith(t, map[string]string{"self": fakeSelf, "ssh": fakeKeysSSH, "scp": fakeKeysSSH}, func(s *fakeserver.Server, api *fakeserver.API) {
 			api.Change(func() { api.SSHKeys = capability })
-			s.Mux.HandleFunc("GET /api/v1/me/ssh-keys", func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = w.Write([]byte(`{"data":[{"id":5,"name":"laptop","public_key":"` + public + ` jo@laptop","fingerprint":"SHA256:x","cli":true,"default":true},` +
-					`{"id":6,"name":"web","public_key":"` + public + `","cli":false}]}`))
-			})
-			s.Mux.HandleFunc("POST /api/v1/me/ssh-keys/{id}/sign", func(w http.ResponseWriter, r *http.Request) {
-				var body map[string]any
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				k.mu.Lock()
-				k.signed = append(k.signed, body)
-				k.mu.Unlock()
-				data, _ := base64.StdEncoding.DecodeString(body["data"].(string))
-				sig, _ := signer.Sign(rand.Reader, data)
-				_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"format": sig.Format, "blob": base64.StdEncoding.EncodeToString(sig.Blob)}})
-			})
+			k.serve(s, signer, public)
 		})
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "key.pub"), []byte(public+"\n"), 0o600))
 		return dir, start, k

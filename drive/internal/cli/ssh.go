@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/auth"
@@ -30,6 +31,11 @@ const usageSSH = `Usage: NAME ssh [--] DEVICE [COMMAND...]
 Opens an SSH session on a device, or runs COMMAND there, with the OpenSSH client of this computer. The connection goes
 through your sign-in to Procy: no port is opened on the server. The username is the device's SSH credential.
 PROCY_END_TO_END=1: only if the connection is encrypted from this computer to the device.
+
+While connecting, it waits up to 60 s for a server or device that is away for a moment. A short break of the way
+is a pause, and the session goes on, where the server and the device's Procy client can (PROCY_RESUME=0 turns it
+off). Else, after a lost connection, a shell is opened again (a new one); a command is never run twice.
+PROCY_CONNECT_WAIT=0 turns both waiting and new shells off.
 `
 
 const usageSCP = `Usage: NAME scp [--] SOURCE DESTINATION
@@ -38,6 +44,9 @@ Copies files and folders between this computer and a device. One of them is DEVI
 
   NAME scp report.pdf web-01:/tmp/
   NAME scp web-01:/var/log/syslog .
+
+A short break of the way is a pause, and the copy goes on, where the server and the device's Procy client can. Else,
+after a lost connection, it copies again from the start (3 times at most), unless a side is a pipe or a special file.
 `
 
 // usageDevices lists the commands of this file and of clients.go and rdp.go, for the help of the program.
@@ -117,7 +126,17 @@ type device struct {
 	s        *api.Server
 }
 
+// device finds the device, waiting for a server that is away for a moment.
 func (a *app) device(ctx context.Context, name string) (*device, error) {
+	var d *device
+	err := waitForServer(ctx, a.err, nil, func(ctx context.Context) (err error) {
+		d, err = a.findDevice(ctx, name)
+		return err
+	})
+	return d, err
+}
+
+func (a *app) findDevice(ctx context.Context, name string) (*device, error) {
 	au, err := auth.Resolve(ctx, a.choice)
 	if err != nil {
 		return nil, err
@@ -167,7 +186,7 @@ func (a *app) child(ctx context.Context, args ...string) (int, string, error) {
 	}
 	var errs strings.Builder
 	cmd := exec.CommandContext(ctx, self, append(a.globals(), args...)...)
-	cmd.Stderr = &errs
+	cmd.Stderr, cmd.Env = &errs, waitEnv(os.Environ())
 	err = cmd.Run()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
@@ -268,17 +287,34 @@ func (w *way) host(d *device) string {
 	return "127.0.0.1"
 }
 
-// run runs ssh or scp, and ends the program with its status if that isn't 0.
-func (a *app) runSSH(ctx context.Context, program string, args []string) error {
-	cmd := exec.CommandContext(ctx, program, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, a.out, a.err
-	err := cmd.Run()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) && ctx.Err() == nil {
-		exit(ee.ExitCode())
-		return nil
+// runSSH runs ssh or scp, and ends the program with its status if that isn't 0. With again, through connect, it
+// runs again after a connection that was lost on its way, as again says (repeat.go).
+func (a *app) runSSH(ctx context.Context, program string, args []string, again func(ending, int, time.Duration) (bool, string), env []string) error {
+	run := func(args, env []string) (int, error) {
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec // G204: ssh or scp, without a shell
+		cmd.Stdin, cmd.Stdout, cmd.Stderr, cmd.Env = os.Stdin, a.out, a.err, env
+		err := cmd.Run()
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && ctx.Err() == nil {
+			return ee.ExitCode(), nil
+		}
+		return 0, err
 	}
-	return err
+	all := append([]string{program}, args...)
+	var status int
+	var err error
+	if again == nil {
+		status, err = run(all, env)
+	} else {
+		status, err = repeater{ctx: ctx, notes: a.err, run: run, again: again}.do(all, env)
+	}
+	if err != nil {
+		return err
+	}
+	if status != 0 {
+		exit(status)
+	}
+	return nil
 }
 
 func (a *app) ssh(ctx context.Context, args []string) error {
@@ -305,7 +341,15 @@ func (a *app) ssh(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.runSSH(ctx, program, append(append(w.sshOptions(d, "-p"), user+"@"+w.host(d)), words[1:]...))
+	// A shell for a person at a terminal is opened again after a lost connection; a command is never run twice.
+	env := os.Environ()
+	var again func(ending, int, time.Duration) (bool, string)
+	if len(words) > 1 {
+		env = withEnv(env, commandEnv, "1")
+	} else if w.proxy != "" && repeats() && interactive() {
+		again = newShells(words[0])
+	}
+	return a.runSSH(ctx, program, append(append(w.sshOptions(d, "-p"), user+"@"+w.host(d)), words[1:]...), again, env)
 }
 
 // cmpErr is the error of a command with missing words: the usage.
@@ -363,13 +407,17 @@ func (a *app) scp(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	remote := user + "@" + w.host(d) + ":" + path
+	remote, local := user+"@"+w.host(d)+":"+path, src
 	if sRemote {
-		src = remote
+		src, local = remote, dst
 	} else {
 		dst = remote
 	}
-	return a.runSSH(ctx, program, append(append([]string{"-r"}, w.sshOptions(d, "-P")...), src, dst))
+	var again func(ending, int, time.Duration) (bool, string)
+	if w.proxy != "" && repeats() {
+		again = copies("copying", unrepeatable(local, path))
+	}
+	return a.runSSH(ctx, program, append(append([]string{"-r"}, w.sshOptions(d, "-P")...), src, dst), again, os.Environ())
 }
 
 // forwarding is a forward of this program, on a random port of this computer.

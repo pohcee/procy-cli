@@ -10,6 +10,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,6 +25,20 @@ type Options struct {
 	connect.Options
 	Local int // the port on this computer; 0 = one that is free
 	Notes io.Writer
+	// Wait is how long the start, and each new connection, waits for a server or device that is away for a moment;
+	// 0 doesn't wait.
+	Wait time.Duration
+}
+
+// maxWaiting is how many local connections may wait at once; more are closed at once.
+var maxWaiting atomic.Int64
+
+func init() { maxWaiting.Store(32) }
+
+// SetMaxWaiting changes how many connections may wait, for tests, until the function it returns is called.
+func SetMaxWaiting(n int) (restore func()) {
+	old := maxWaiting.Swap(int64(n))
+	return func() { maxWaiting.Store(old) }
 }
 
 // Forward is a port of this computer that leads to the device.
@@ -41,6 +56,7 @@ type Forward struct {
 	mu        sync.Mutex
 	conns     map[io.Closer]struct{}
 	locals    int  // local connections open
+	waiting   int  // local connections that wait for the server or the device
 	encrypted bool // as last said
 	stopped   error
 	stop      chan struct{}
@@ -50,7 +66,12 @@ type Forward struct {
 // Listen checks the device and listens. A refusal, an old server or a device that can't be encrypted to with end to
 // end are an *connect.Error, and nothing listens.
 func Listen(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
-	d, err := connect.Prepare(ctx, a, o.Options)
+	notes := o.Notes
+	if notes == nil {
+		notes = o.Out
+	}
+	o.Pauses = notes
+	d, err := connect.PrepareWaiting(ctx, a, o.Options, connect.Patience{Limit: o.Wait, Out: notes}, true)
 	var old *connect.Error
 	if errors.As(err, &old) && old.Exit == connect.ExitOldServer {
 		return listenTunnel(ctx, a, o)
@@ -59,9 +80,6 @@ func Listen(ctx context.Context, a *auth.Auth, o Options) (*Forward, error) {
 		return nil, err
 	}
 	info := d.Info()
-	if (o.EndToEnd || connect.EnvEndToEnd()) && !info.Encrypted {
-		return nil, connect.NotEncrypted(info)
-	}
 	f := &Forward{Info: info, o: o, device: d, conns: map[io.Closer]struct{}{}, stop: make(chan struct{}), encrypted: info.Encrypted}
 	f.open = func(ctx context.Context) (io.ReadWriteCloser, connect.Info, error) {
 		s, err := d.Open(ctx)
@@ -256,9 +274,17 @@ func (f *Forward) shut(why error) {
 		for _, l := range f.listeners {
 			_ = l.Close()
 		}
+		// At once: a connection that goes on after a break finishes for a moment when closed (its last
+		// acknowledgements, or ABORT to the device), each at the same time as the others.
+		var wg sync.WaitGroup
 		for _, c := range conns {
-			_ = c.Close()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = c.Close()
+			}()
 		}
+		wg.Wait()
 	})
 }
 
@@ -309,9 +335,9 @@ func (f *Forward) serve(ctx context.Context, local net.Conn) {
 		f.locals--
 		f.mu.Unlock()
 	}()
-	s, info, err := f.open(ctx)
+	s, info, held, err := f.openWaiting(ctx, local.(*net.TCPConn))
 	if err != nil {
-		if ctx.Err() != nil || f.fatal(err) {
+		if ctx.Err() != nil || f.fatal(err) || errors.Is(err, errHungUp) {
 			return
 		}
 		f.note("Error: %s", message(err))
@@ -330,12 +356,138 @@ func (f *Forward) serve(ctx context.Context, local net.Conn) {
 	if changed {
 		f.note("%s", connect.Sentence(info))
 	}
-	relay(local.(*net.TCPConn), s)
-	if st, ok := s.(interface{ Ended() *connect.Error }); ok {
-		if e := st.Ended(); e != nil && !f.fatal(e) {
-			f.note("Error: %s", e.Message)
+	if len(held) > 0 {
+		if _, err := s.Write(held); err != nil {
+			return
 		}
 	}
+	relay(local.(*net.TCPConn), s)
+	st, ok := s.(*connect.Stream)
+	if !ok {
+		return
+	}
+	switch kind, e := st.End(); {
+	case kind == connect.Passing && ctx.Err() == nil:
+		// This connection is lost; the forward stays, and the next ones wait for the server or the device.
+		f.device.Seen()
+		f.note("The connection to %s was lost: %s The forward stays; new connections wait for it.", f.Info.ClientName, e.Message)
+	case e != nil && !f.fatal(e):
+		f.note("Error: %s", e.Message)
+	}
+}
+
+// errHungUp: the local program closed its connection while it waited.
+var errHungUp = errors.New("the local program hung up")
+
+// openWaiting opens a connection for local, and waits for a server or device that is away for a moment (Options.Wait):
+// local is held meanwhile, and what it sends is kept, to be sent first. The waiting ends at once when the local
+// program hangs up. A port tunnel (an old server) doesn't wait.
+func (f *Forward) openWaiting(ctx context.Context, local *net.TCPConn) (io.ReadWriteCloser, connect.Info, []byte, error) {
+	if f.device == nil || f.o.Wait <= 0 {
+		s, info, err := f.open(ctx)
+		return s, info, nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var h *holder
+	reserved := false
+	p := connect.Patience{Limit: f.o.Wait, Began: func(err error, limit time.Duration) {
+		first, ok := f.reserve()
+		if !ok {
+			f.note("Too many connections wait for %s; this one is closed.", f.Info.ClientName)
+			cancel()
+			return
+		}
+		reserved = true
+		if first {
+			f.note("%s", connect.Line(err, limit))
+		}
+		h = hold(local, cancel)
+	}}
+	s, err := f.device.OpenWaiting(ctx, p)
+	var held []byte
+	gone := false
+	if h != nil {
+		held, gone = h.stop()
+	}
+	if reserved {
+		f.release()
+	}
+	if gone {
+		if s != nil {
+			_ = s.Close()
+		}
+		return nil, connect.Info{}, nil, errHungUp
+	}
+	if err != nil {
+		return nil, connect.Info{}, nil, err
+	}
+	return s, s.Info, held, nil
+}
+
+// reserve counts one more waiting connection, unless there are too many; first: none waited before it.
+func (f *Forward) reserve() (first, ok bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if int64(f.waiting) >= maxWaiting.Load() {
+		return false, false
+	}
+	f.waiting++
+	return f.waiting == 1, true
+}
+
+func (f *Forward) release() {
+	f.mu.Lock()
+	f.waiting--
+	f.mu.Unlock()
+}
+
+// Waiting returns how many connections wait for the server or the device.
+func (f *Forward) Waiting() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.waiting
+}
+
+// maxHeld is the most that is kept of what a waiting local program sends; then it isn't read until the connection
+// is open.
+const maxHeld = 1 << 20
+
+// holder reads what a local program sends while its connection waits, to tell when it hangs up.
+type holder struct {
+	c    *net.TCPConn
+	buf  []byte
+	gone bool
+	done chan struct{}
+}
+
+func hold(c *net.TCPConn, hungUp func()) *holder {
+	h := &holder{c: c, done: make(chan struct{})}
+	go func() {
+		defer close(h.done)
+		b := make([]byte, 32<<10)
+		for len(h.buf) < maxHeld {
+			n, err := c.Read(b)
+			h.buf = append(h.buf, b[:n]...)
+			if err != nil {
+				var ne net.Error
+				if !errors.As(err, &ne) || !ne.Timeout() {
+					h.gone = true // its end, or a broken connection: it isn't waiting any more
+					hungUp()
+				}
+				return
+			}
+		}
+	}()
+	return h
+}
+
+// stop stops reading, and returns what was read and whether the program hung up.
+func (h *holder) stop() ([]byte, bool) {
+	_ = h.c.SetReadDeadline(time.Now())
+	<-h.done
+	_ = h.c.SetReadDeadline(time.Time{})
+	return h.buf, h.gone
 }
 
 func message(err error) string {

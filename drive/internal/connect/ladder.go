@@ -22,6 +22,10 @@ type Error struct {
 	Exit    int
 	Code    string
 	Message string
+	// Passing marks an error of the network or of the server that another try may get past: the server is
+	// restarting, a load balancer has no server for a moment, the network broke. Proxies, certificates and answers
+	// that aren't Procy's aren't passing. Codes of the server say it themselves (Classify).
+	Passing bool
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -53,6 +57,7 @@ var said = map[string]string{
 	"access_lost":        "You don't have access to the device any more.",
 	"device_gone":        "The device is gone.",
 	"server_stopping":    "The Procy server is stopping.",
+	"server_error":       "The Procy server couldn't check or open the connection.",
 	CodeDeviceRefuses:    "The device doesn't accept this connection (its [connections] settings).",
 }
 
@@ -113,11 +118,11 @@ func endError(code, message string) *Error {
 }
 
 // Fatal tells whether an error ends every connection to the device, not only this one: the sign-in or the access
-// is gone.
+// is gone, or the device refuses. A server or a device that is away for a moment isn't fatal (Classify).
 func Fatal(err *Error) bool {
 	switch err.Code {
 	case "unauthorized", "forbidden", "transfer_limit", "no_access", "restricted_tunnels", "signed_out",
-		"access_lost", "device_gone", "device_paused", CodeDeviceRefuses, CodeOldServer:
+		"access_lost", "device_paused", CodeDeviceRefuses, CodeOldServer:
 		return true
 	}
 	return false
@@ -133,6 +138,12 @@ func oldServer(endToEnd bool, device string) *Error {
 
 // foreign is an answer without Procy-Connect that doesn't mean an old server: a proxy or a portal in between.
 func foreign(host string, status int) *Error {
+	switch status {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		// a load balancer without a server behind it for a moment: the server is restarting
+		return &Error{Exit: ExitError, Code: CodeNetwork, Passing: true, Message: fmt.Sprintf(
+			"%s answered HTTP %d %s: the Procy server isn't reachable behind it.", host, status, http.StatusText(status))}
+	}
 	return &Error{Exit: ExitError, Code: CodeNetwork, Message: fmt.Sprintf(
 		"Something between this computer and %s answered HTTP %d %s, not the Procy server. A proxy or a network login page may be in the way.",
 		host, status, http.StatusText(status))}

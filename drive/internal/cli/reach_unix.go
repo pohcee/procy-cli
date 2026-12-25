@@ -60,9 +60,10 @@ func connectProgram() (string, error) {
 	return path, nil
 }
 
-// childEnv is the environment for the programs that a command starts, with the options before the command.
+// childEnv is the environment for the programs that a command starts, with the options before the command. It sets
+// the wait of connections (PROCY_CONNECT_WAIT) when nothing does, so that connect --check waits too.
 func childEnv(c auth.Choice) []string {
-	env := os.Environ()
+	env := waitEnv(os.Environ())
 	for _, v := range []struct{ name, value string }{{"PROCY_ORG", c.Org}, {"PROCY_PROFILE", c.Profile}, {"PROCY_HOST_ARG", c.Host}} {
 		if v.value != "" {
 			env = setEnv(env, v.name, v.value)
@@ -266,7 +267,12 @@ func (a *app) viaTunnel(ctx context.Context, to said, c auth.Choice, name string
 // sshWay is how scp, rsync and sshfs reach a device, with the environment for them.
 func (a *app) sshWay(ctx context.Context, name, scheme string) (*sshVia, []string, error) {
 	to := sayTo(a.err)
-	v, c, err := a.viaConnect(ctx, to, name, scheme)
+	var v *sshVia
+	c := a.choice
+	err := waitSaid(ctx, to, func(ctx context.Context, to said) (err error) {
+		v, c, err = a.viaConnect(ctx, to, name, scheme)
+		return err
+	})
 	if err == nil && v == nil {
 		v, err = a.viaTunnel(ctx, to, c, name)
 	}
@@ -290,13 +296,24 @@ func (v *sshVia) options(portFlag string) []string {
 	return o
 }
 
-// run runs ssh, scp or rsync for a way: in the place of this program, or, while it offers stored keys, as its child.
+// run runs ssh, scp or rsync for a way once: in the place of this program, or, while it offers stored keys, as its
+// child.
 func (v *sshVia) run(args, env []string) error {
 	if v.keys == nil {
 		return replaceSelf(args, env)
 	}
 	defer v.keys.close()
 	return runChild(args, env)
+}
+
+// repeat runs ssh, scp or rsync for a way as a child, and again as r says (repeat.go). The agent of the stored keys
+// stays up across the runs, and is closed at the end.
+func (v *sshVia) repeat(r repeater, args, env []string) (int, error) {
+	if v.keys != nil {
+		defer v.keys.close()
+	}
+	r.run = runAttached
+	return r.do(args, env)
 }
 
 // noHostKeys are the options of SSH for not checking host keys, and for saying nothing about that.
@@ -325,13 +342,21 @@ func (a *app) copyArgs(src, dst, example string, usage func() error) (copying, e
 	return copying{}, usage()
 }
 
-// run says what is copied, and runs the program with its options in the place of this one.
-func (c copying) run(w io.Writer, doing string, options []string, v *sshVia, env []string) error {
+// run says what is copied, and runs the program with its options: in the place of this one, or, through connect,
+// as its child, to copy again after a connection that was lost on its way (repeat.go), when that is safe.
+func (c copying) run(ctx context.Context, w io.Writer, doing string, options []string, v *sshVia, env []string) error {
 	remote, there := v.target()+":"+c.path, c.client+":"+c.path
 	from, to, src, dst := c.local, there, c.local, remote
 	if c.toLocal {
 		from, to, src, dst = there, c.local, remote, c.local
 	}
 	_, _ = fmt.Fprintf(w, "%s: %s from %s to %s\n", options[0], doing, from, to)
-	return v.run(append(options, src, dst), env)
+	if v.proxy == "" || !repeats() {
+		return v.run(append(options, src, dst), env)
+	}
+	status, err := v.repeat(repeater{ctx: ctx, notes: w, again: copies(doing, unrepeatable(c.local, c.path))}, append(options, src, dst), env)
+	if err != nil {
+		return err
+	}
+	return exitWith(status)
 }

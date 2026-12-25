@@ -264,3 +264,47 @@ func TestRDP(t *testing.T) {
 	require.Equal(t, 1, status, out)
 	fails(t, "isn't a port", "rdp", "nas", "x")
 }
+
+// fakeLost stands in for ssh and scp of Windows: its first run loses its connection (as connect --stdio reports it),
+// the next ones end well. It logs its runs, and whether it was told that it runs a command.
+const fakeLost = `#!/bin/sh
+echo "run cmd=${PROCY_SSH_COMMAND:-}" >>"$FAKE_DIR/runs.log"
+if [ ! -e "$FAKE_DIR/lost" ]; then
+    : >"$FAKE_DIR/lost"
+    printf 'open\nend passing device_gone\n' >>"$PROCY_CONNECTION_REPORT"
+    exit 255
+fi
+exit 0
+`
+
+// On Windows too, a shell is opened again after a lost connection, a command never runs twice, and scp copies again.
+func TestWindowsSSHAfterLostConnection(t *testing.T) {
+	d := setupDevices(t, "lost")
+	require.NoError(t, os.WriteFile(filepath.Join(d.dir, "ssh"), []byte(fakeLost), 0o755)) //nolint:gosec // G306: programs
+	require.NoError(t, os.WriteFile(filepath.Join(d.dir, "scp"), []byte(fakeLost), 0o755)) //nolint:gosec // G306: programs
+	t.Setenv("PROCY_CONNECT_WAIT", "5")
+	old := interactive
+	t.Cleanup(func() { interactive = old })
+	interactive = func() bool { return true }
+	out := ok(t, "ssh", "nas")
+	require.Contains(t, out, "Connecting to nas again (1 of 3). This is a new shell, not the one before.")
+	require.Equal(t, "run cmd=\nrun cmd=\n", d.read(t, "runs.log"))
+
+	require.NoError(t, os.Remove(filepath.Join(d.dir, "lost")))
+	require.NoError(t, os.Remove(filepath.Join(d.dir, "runs.log")))
+	var code int
+	exit = func(c int) { code = c }
+	ok(t, "ssh", "nas", "uptime")
+	require.Equal(t, 255, code)
+	require.Equal(t, "run cmd=1\n", d.read(t, "runs.log"), "a command never runs twice")
+
+	require.NoError(t, os.Remove(filepath.Join(d.dir, "lost")))
+	require.NoError(t, os.Remove(filepath.Join(d.dir, "runs.log")))
+	code = 0
+	src := filepath.Join(t.TempDir(), "f")
+	require.NoError(t, os.WriteFile(src, []byte("x"), 0o600))
+	out = ok(t, "scp", src, "nas:/tmp/")
+	require.Zero(t, code)
+	require.Contains(t, out, "copying again from the start (1 of 3)")
+	require.Equal(t, "run cmd=\nrun cmd=\n", d.read(t, "runs.log"))
+}

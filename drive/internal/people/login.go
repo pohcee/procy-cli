@@ -168,7 +168,9 @@ func (l *Login) Check(endpoint string, a *Answer) error {
 	if a.OK() {
 		return nil
 	}
-	return Failf("API request failed for %s: HTTP %d - %s", endpoint, a.Status, a.ErrorText())
+	f := &Fail{Status: 1, Message: fmt.Sprintf("API request failed for %s: HTTP %d - %s", endpoint, a.Status, a.ErrorText())}
+	f.Passing = PassingStatus(a.Status)
+	return f
 }
 
 // Unexpected is the error for an answer that can't be read.
