@@ -13,21 +13,27 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
-const usageUnixSSH = `Usage: $0 [-v|--verbose] [-h|--help] [--] clientName [command]
+const usageUnixSSH = `Usage: $0 [-v|--verbose] [--copy-key] [-h|--help] [--] clientName [command]
   Open an SSH session (or run a command) on a Procy client, through procy connect (no port on the server).
   On a Procy server too old for that, through a tunnel open to this computer's address only.
   PROCY_END_TO_END=1: only if encrypted from this computer to the device.
+  With your SSH keys stored in Procy, a session at a terminal offers to add them to a device that asks for a
+  password instead, as ssh-copy-id does, so that the password isn't asked again.
+  --copy-key     Only add your SSH keys stored in Procy to the device (asks for its password once).
   -v, --verbose  Show verbose diagnostics.
   -h, --help     Show this help message.
 `
 
 func (a *app) unixSSH(ctx context.Context, args []string) error {
 	s := &sshSession{app: a}
+	copyKey := false
 options:
 	for len(args) > 0 {
 		switch args[0] {
 		case "-v", "--verbose":
 			s.verbose = true
+		case "--copy-key":
+			copyKey = true
 		case "-h", "--help":
 			return a.peopleUsage(a.out, "ssh", usageUnixSSH, true)
 		case "--":
@@ -42,6 +48,9 @@ options:
 		return a.peopleUsage(a.out, "ssh", usageUnixSSH, false)
 	}
 	name, command := args[0], args[1:]
+	if copyKey && len(command) > 0 {
+		return a.peopleUsage(a.err, "ssh", usageUnixSSH, false)
+	}
 	options := append([]string{}, noHostKeys...)
 	if s.verbose {
 		options[len(options)-1] = "LogLevel=verbose"
@@ -62,9 +71,18 @@ options:
 	if v != nil {
 		s.tell("ProxyCommand: %s", v.proxy)
 		a.offerKeys(ctx, v, s.verbose)
+		if copyKey {
+			return a.copyKeyCommand(ctx, name, v, childEnv(c))
+		}
+		if len(command) == 0 && interactive() {
+			a.offerCopy(ctx, name, v, childEnv(c), s.verbose)
+		}
 		return a.runUnixSSH(ctx, name, v, join([]string{"ssh"}, v.options("-p"), options, []string{v.target()}, command), childEnv(c), len(command) > 0)
 	}
 
+	if copyKey {
+		return people.Failf("Your SSH keys stored in Procy can be added only through a connection of procy, not a tunnel.")
+	}
 	// A server too old for connections through a sign-in: a tunnel for this computer's address.
 	s.tell("Getting tunnel for client: %s", name)
 	// the first line is the one that release tooling looks for

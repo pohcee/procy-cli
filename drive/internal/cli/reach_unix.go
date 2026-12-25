@@ -98,6 +98,7 @@ var replaceSelf = func(args, env []string) error {
 type sshVia struct {
 	user, host string
 	proxy      string
+	quietProxy string // proxy without the line about the connection
 	port       int
 	// Through connect: the sign-in and the device, for the stored SSH keys; and their agent, when they are offered.
 	login *people.Login
@@ -113,11 +114,24 @@ func shQuote(s string) string {
 // sshProxyCommand is the ProxyCommand for SSH to a device. org is passed on if the device was found in another
 // organization of the session.
 func sshProxyCommand(program, org, scheme, id string) string {
+	return proxyCommandOf(program, org, scheme, id, false)
+}
+
+// quietProxyCommand is sshProxyCommand with connect's --quiet.
+func quietProxyCommand(program, org, scheme, id string) string {
+	return proxyCommandOf(program, org, scheme, id, true)
+}
+
+func proxyCommandOf(program, org, scheme, id string, quiet bool) string {
 	s := shQuote(program)
 	if org != "" {
 		s += " --org " + shQuote(org)
 	}
-	return s + " connect --stdio --scheme " + scheme + " -- " + shQuote(id) + " 22"
+	s += " connect"
+	if quiet {
+		s += " --quiet"
+	}
+	return s + " --stdio --scheme " + scheme + " -- " + shQuote(id) + " 22"
 }
 
 // viaConnect tells how SSH reaches a device through connect. scheme is ssh, scp, rsync or sshfs, for the activity.
@@ -252,7 +266,8 @@ func proxyVia(ctx context.Context, l *people.Login, program, org, scheme, id, na
 	if strings.ContainsFunc(id, unicode.IsControl) {
 		return nil, people.Failf("The id of %s has a control character: %s.", name, people.Printable(id))
 	}
-	return &sshVia{user: user, host: (&device{id: id}).hostAlias(), proxy: sshProxyCommand(program, org, scheme, id), login: l, id: id}, nil
+	return &sshVia{user: user, host: (&device{id: id}).hostAlias(), proxy: sshProxyCommand(program, org, scheme, id),
+		quietProxy: quietProxyCommand(program, org, scheme, id), login: l, id: id}, nil
 }
 
 // viaTunnel is the way through a tunnel.

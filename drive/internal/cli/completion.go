@@ -243,7 +243,7 @@ func profileNames() []string {
 // flags are the options of each command. One with a "=" has a value, which isn't completed.
 var flags = map[string][]string{
 	"login": {"--host=", "--lifetime=", "--no-browser"}, "orgs": {"--json"}, "status": {"--switches"},
-	"clients": {"--json", "--status=", "--online"}, "ssh": {"--verbose"}, "rdp": {"--user=", "-u="}, "rsync": {"-d"},
+	"clients": {"--json", "--status=", "--online"}, "ssh": {"--verbose", "--copy-key"}, "rdp": {"--user=", "-u="}, "rsync": {"-d"},
 	"credentials": {"--json"}, "forward": {"--end-to-end", "--local=", "--print-port"},
 	"connect": {"--stdio", "--check", "--end-to-end", "--scheme=", "--quiet"},
 	"mount":   {"--as=", "--read-only", "--at-login"}, "unmount": {"--all", "--now", "--forget"}, "mounts": {"--json"},
