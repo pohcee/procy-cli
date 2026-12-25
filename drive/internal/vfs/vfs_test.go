@@ -23,8 +23,8 @@ import (
 // computer is one with the drive.
 type computer struct {
 	t  *testing.T
-	s  *fakeserver.Server
-	r  *remote.Client
+	s  *server
+	r  Remote
 	v  *VFS
 	by string // the program
 
@@ -32,24 +32,33 @@ type computer struct {
 	notices []cache.Notice
 }
 
-func newComputer(t *testing.T, s *fakeserver.Server, name string, change func(*Options)) *computer {
+func newComputer(t *testing.T, s *server, name string, change func(*Options)) *computer {
 	t.Helper()
 	p := &computer{t: t, s: s}
-	p.r = remote.New(remote.Options{
-		URL: s.Socket(), Target: remote.Target{Kind: remote.KindSFTP, ClientID: "c1"},
-		Header: func(context.Context) (http.Header, error) { return nil, nil },
-	}.Quick())
-	ctx, cancel := context.WithCancel(context.Background())
-	over := make(chan struct{})
-	go func() { p.r.Run(ctx); close(over) }()
-	t.Cleanup(func() { cancel(); <-over })
+	foldCase := false
+	if s.bucket != nil {
+		p.r = remoteOf(t, s.bucket)
+	} else {
+		r := remote.New(remote.Options{
+			URL: s.Socket(), Target: remote.Target{Kind: remote.KindSFTP, ClientID: "c1"},
+			Header: func(context.Context) (http.Header, error) { return nil, nil },
+		}.Quick())
+		ctx, cancel := context.WithCancel(context.Background())
+		over := make(chan struct{})
+		go func() { r.Run(ctx); close(over) }()
+		t.Cleanup(func() { cancel(); <-over })
+		p.r, foldCase = r, s.Server.Storage.FoldCase
+	}
 	o := Options{Cache: cache.Options{
 		Dir: t.TempDir(), Computer: name, SaveAfter: 20 * time.Millisecond, IdleAfter: 200 * time.Millisecond,
-		Patience: 50 * time.Millisecond, Retry: 50 * time.Millisecond, FoldCase: s.Storage.FoldCase,
+		Patience: 50 * time.Millisecond, Retry: 50 * time.Millisecond, FoldCase: foldCase,
 		Notice: func(n cache.Notice) { p.mu.Lock(); p.notices = append(p.notices, n); p.mu.Unlock() },
 	}}
 	if change != nil {
 		change(&o)
+	}
+	if s.bucket != nil {
+		o.Cache.TimeStep = time.Second // what a bucket keeps
 	}
 	v, err := New(p.r, o)
 	p.must(err)
@@ -162,7 +171,7 @@ func (p *computer) told() []string {
 }
 
 // device returns what is on the device, with the names of copies cut after their kind.
-func device(s *fakeserver.Server) map[string]string {
+func device(s *server) map[string]string {
 	all := map[string]string{}
 	for _, name := range s.Storage.Names() {
 		data, _ := s.Storage.Read(name)
@@ -182,7 +191,7 @@ func (p *computer) device(want map[string]string) {
 }
 
 func TestTree(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("a.txt", "a")
 	s.Storage.Write("sub/deep/b.txt", "b")
 	p := newComputer(t, s, "pc", nil)
@@ -198,7 +207,7 @@ func TestTree(t *testing.T) {
 }
 
 func TestChangesInTheTree(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("old/f", "f")
 	p := newComputer(t, s, "pc", nil)
 	ctx := t.Context()
@@ -281,8 +290,8 @@ func TestWaysToSave(t *testing.T) {
 	for way, save := range ways {
 		t.Run(way, func(t *testing.T) {
 			t.Parallel()
-			s := fakeserver.New(t)
-			s.Storage.Precision = time.Second
+			s := fakeServer(t)
+			s.Server.Storage.Precision = time.Second
 			s.Storage.Write("doc.txt", "one")
 			p := newComputer(t, s, "pc", nil)
 			p.read("doc.txt")
@@ -310,7 +319,7 @@ func TestWaysToSaveAfterAChange(t *testing.T) {
 	for way, save := range ways {
 		t.Run(way, func(t *testing.T) {
 			t.Parallel()
-			s := fakeserver.New(t)
+			s := newServer(t)
 			s.Storage.Write("doc.txt", "one")
 			p := newComputer(t, s, "pc", nil)
 			p.read("doc.txt")
@@ -344,21 +353,25 @@ func TestWaysToSaveWithBreaks(t *testing.T) {
 
 func waysWithBreaks(t *testing.T, save func(p *computer, name, data string), inPlace bool) {
 	t.Parallel()
-	s := fakeserver.New(t)
-	s.InPlace = inPlace
+	s := newServer(t)
+	if s.Server != nil {
+		s.InPlace = inPlace
+	} else if inPlace {
+		t.Skip("a bucket has no saving in place")
+	}
 	s.Storage.Write("doc.txt", "0")
 	p := newComputer(t, s, "pc", nil)
 	p.read("doc.txt")
 	var mu sync.Mutex
 	calm := 0 // a request that breaks off four times in a row fails
-	s.Hook(func(fakeserver.Point, *fakeserver.Request, int64) error {
+	s.cutSome(func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		if calm--; calm < 0 && rand.N(20) == 0 { //nolint:gosec // G404: a test
 			calm = 6
-			return fakeserver.ErrCut
+			return true
 		}
-		return nil
+		return false
 	})
 	for i := range 8 {
 		save(p, "doc.txt", fmt.Sprint("version ", i))
@@ -374,7 +387,7 @@ func waysWithBreaks(t *testing.T, save func(p *computer, name, data string), inP
 }
 
 func TestTwoComputers(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	a, b := newComputer(t, s, "a", nil), newComputer(t, s, "b", func(o *Options) { o.Fresh = 50 * time.Millisecond })
 	a.write("f", "from a")
 	a.settle()
@@ -408,7 +421,7 @@ func TestTwoComputers(t *testing.T) {
 }
 
 func TestChangeBeforeOpenIsNoConflict(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("log", "one\n")
 	p := newComputer(t, s, "pc", nil)
 	p.names("")
@@ -429,7 +442,7 @@ func TestChangeBeforeOpenIsNoConflict(t *testing.T) {
 }
 
 func TestReadOnly(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("f", "x")
 	p := newComputer(t, s, "pc", func(o *Options) { o.ReadOnly = true })
 	p.read("f")
@@ -449,8 +462,8 @@ func TestReadOnly(t *testing.T) {
 }
 
 func TestOtherCase(t *testing.T) {
-	s := fakeserver.New(t)
-	s.Storage.FoldCase = true
+	s := fakeServer(t)
+	s.Server.Storage.FoldCase = true
 	s.Storage.Write("Folder/Report.TXT", "one")
 	p := newComputer(t, s, "pc", nil)
 	if got := p.read("folder/report.txt"); got != "one" {
@@ -467,7 +480,7 @@ func TestOtherCase(t *testing.T) {
 }
 
 func TestNames(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	p := newComputer(t, s, "pc", func(o *Options) { o.WindowsNames = true })
 	for _, name := range []string{"a:b", "a?", "end.", "end ", "a\x01", "..", "", "a\xff", strings.Repeat("x", 300)} {
 		if _, err := p.v.Root().Create(t.Context(), name, Mode{}); err == nil {
@@ -477,7 +490,7 @@ func TestNames(t *testing.T) {
 }
 
 func TestOffline(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("dir/f", "known")
 	s.Storage.Write("dir/g", "unknown")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Fresh = time.Millisecond })
@@ -507,7 +520,7 @@ func TestOffline(t *testing.T) {
 }
 
 func TestMayRemove(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("dir/f", "x")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Patience = 50 * time.Millisecond })
 	p.must(p.v.MayRemove(p.ctx(), "dir/f"))
@@ -534,7 +547,7 @@ func TestMayRemove(t *testing.T) {
 }
 
 func TestSlowLine(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.Delay = 30 * time.Millisecond
 	big := strings.Repeat("0123456789abcdef", 2<<20) // 32 MiB
 	s.Storage.Write("big", big)
@@ -561,7 +574,7 @@ func TestSlowLine(t *testing.T) {
 }
 
 func TestFolderThatCantBeListed(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	p := newComputer(t, s, "pc", nil)
 	s.Hook(func(at fakeserver.Point, r *fakeserver.Request, _ int64) error {
 		if at == fakeserver.Asked && r.Op == "list" {
@@ -583,7 +596,7 @@ func TestFolderThatCantBeListed(t *testing.T) {
 }
 
 func TestHostileServer(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("../../etc/passwd", "x")
 	s.Storage.Write("fine", "x")
 	p := newComputer(t, s, "pc", nil)
@@ -608,17 +621,15 @@ func coarseClock(t *testing.T) {
 }
 
 func manyAtOnce(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	p := newComputer(t, s, "pc", func(o *Options) { o.Fresh = 20 * time.Millisecond })
 	var mu sync.Mutex
 	n := 0
-	s.Hook(func(fakeserver.Point, *fakeserver.Request, int64) error {
+	s.cutSome(func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		if n++; n%400 == 0 {
-			return fakeserver.ErrCut
-		}
-		return nil
+		n++
+		return n%400 == 0
 	})
 	var wg sync.WaitGroup
 	want := make([]map[string]string, 8)

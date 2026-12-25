@@ -38,14 +38,6 @@ var ErrMounted = errors.New("the drive is mounted already")
 
 var errUnmounted = errors.New("the drive was unmounted before it was connected")
 
-// Keeping files on this computer.
-const (
-	cacheMax     = 10 << 30
-	cacheFree    = 1 << 30
-	cacheReserve = 128 << 20
-	cacheAge     = 7 * 24 * time.Hour
-)
-
 // For tests.
 var (
 	mountFS     = mount
@@ -300,14 +292,13 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 		return fmt.Errorf("the folder for unsaved files can't be used: %w", err)
 	}
 	others, _ := leftIn(m.dir, filepath.Base(own))
-	o := vfs.Options{
+	o := MountSettings().Options(vfs.Options{
 		Cache: cache.Options{
 			Dir: own, Computer: computer, FoldCase: !info.CaseSensitive, TimeStep: step,
-			SaveAfter: time.Second, MaxAge: cacheAge, MaxSize: cacheMax, MinFree: cacheFree, Reserve: cacheReserve,
 			Unsaved: m.client.SetUnsaved, Notice: m.notice,
 		},
 		FoldLookup: foldLookup, WindowsNames: m.spec.Target.Kind == remote.KindSMB, ReadOnly: readOnly, Log: m.log,
-	}
+	})
 	if m.o.Quick {
 		o.Cache.SaveAfter, o.Patience = 20*time.Millisecond, 500*time.Millisecond
 	}

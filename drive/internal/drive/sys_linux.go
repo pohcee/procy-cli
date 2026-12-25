@@ -173,3 +173,39 @@ func Place(typed string) string {
 	}
 	return path
 }
+
+// MountAt mounts a vfs at a folder, which is made if it isn't there, and else has to be empty. made tells that it was
+// made, so that it can go when the drive does.
+func MountAt(v *vfs.VFS, where string, o MountOptions) (gone <-chan error, unmount func() error, made bool, _ error) {
+	path, made, err := Prepare(where)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	gone, unmount, err = fuse.Mount(v, path, fuse.Options{Name: o.Name, ReadOnly: o.ReadOnly, AllowOther: o.AllUsers})
+	if err != nil {
+		if made {
+			_ = os.Remove(path)
+		}
+		return nil, nil, false, fmt.Errorf("can't mount at %s: %w", path, err)
+	}
+	return gone, unmount, made, nil
+}
+
+// MayAllowOther tells whether FUSE lets this program mount a drive for all accounts of the computer.
+func MayAllowOther() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	b, err := os.ReadFile(fuseConf)
+	if err != nil {
+		return false
+	}
+	for line := range strings.Lines(string(b)) {
+		if strings.TrimSpace(line) == "user_allow_other" {
+			return true
+		}
+	}
+	return false
+}
+
+var fuseConf = "/etc/fuse.conf"

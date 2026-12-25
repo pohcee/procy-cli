@@ -131,3 +131,32 @@ func Place(typed string) string {
 	}
 	return typed
 }
+
+// MountAt mounts a vfs as a drive letter ("Z:") or at a folder, which mustn't be there yet: WinFsp makes it. The drive
+// is a network drive, so that Windows Search doesn't index it. made is false: WinFsp takes the folder away itself.
+func MountAt(v *vfs.VFS, where string, o MountOptions) (gone <-chan error, unmount func() error, made bool, err error) {
+	point := where
+	if len(where) <= 3 {
+		if point, err = winfsp.Mountpoint(where); err != nil {
+			return nil, nil, false, err
+		}
+	} else {
+		if !filepath.IsAbs(where) {
+			return nil, nil, false, fmt.Errorf("%s isn't a drive letter or a full path", where)
+		}
+		if _, err := os.Lstat(where); err == nil {
+			return nil, nil, false, fmt.Errorf("%s is there already; WinFsp needs a folder that isn't there yet", where)
+		}
+		if st, err := os.Stat(filepath.Dir(where)); err != nil || !st.IsDir() {
+			return nil, nil, false, fmt.Errorf("the folder %s isn't there", filepath.Dir(where))
+		}
+	}
+	gone, unmount, err = winfsp.Mount(v, point, winfsp.Options{Name: o.Name, ReadOnly: o.ReadOnly})
+	if errors.Is(err, winfsp.ErrNoWinFsp) {
+		err = CheckSystem()
+	}
+	return gone, unmount, false, err
+}
+
+// MayAllowOther: on Windows the drives of Local System are for all, and those of a person for that one.
+func MayAllowOther() bool { return true }

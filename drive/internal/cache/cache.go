@@ -71,6 +71,7 @@ type Options struct {
 	MaxSize   int64         // of files that are only kept to be read again
 	MinFree   int64         // on the disk, for which those are given up
 	Reserve   int64         // on the disk, which programs can't fill, so that there is room to work with what they saved
+	// SaveAfter, MaxAge, MaxSize and MinFree can be changed later with SetLimits.
 
 	// The callbacks are called without any lock. They may be nil.
 	Saved   func(path string, e *remote.Entry) // a file is on the device now
@@ -90,6 +91,7 @@ type Cache struct {
 	stop context.CancelFunc
 	work sync.WaitGroup
 
+	limits   atomic.Pointer[Limits]
 	slots    chan struct{} // for saves
 	settling chan *settling
 	used     atomic.Int64 // bytes, about
@@ -142,6 +144,7 @@ func New(r Remote, o Options) (*Cache, error) {
 		items: map[string]*Item{}, seen: map[string]*seen{}, copies: map[string]string{}, withheld: map[string]withheld{},
 		unwritten: map[string]struct{}{}, hurry: make(chan struct{}), changing: map[string]chan struct{}{}, dirty: map[*Item]int64{}, write: make(chan struct{}, 1),
 	}
+	c.limits.Store(&Limits{SaveAfter: o.SaveAfter, MaxAge: o.MaxAge, MaxSize: o.MaxSize, MinFree: o.MinFree})
 	c.ctx, c.stop = context.WithCancel(context.Background())
 	if err := os.MkdirAll(c.dir, 0o700); err != nil {
 		return nil, err
@@ -161,6 +164,31 @@ func New(r Remote, o Options) (*Cache, error) {
 	c.work.Go(c.keepTidy)
 	return c, nil
 }
+
+// Limits are the options of a cache that can change while it is used.
+type Limits struct {
+	SaveAfter time.Duration
+	MaxAge    time.Duration
+	MaxSize   int64
+	MinFree   int64
+}
+
+// SetLimits changes them. Files that are kept longer or are more than they allow now go soon.
+func (c *Cache) SetLimits(l Limits) {
+	c.limits.Store(&l)
+	select {
+	case c.full <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Cache) lim() *Limits { return c.limits.Load() }
+
+// Limits returns those in use.
+func (c *Cache) Limits() Limits { return *c.lim() }
+
+// Used returns about how many bytes the files of the cache take on the disk, as last counted.
+func (c *Cache) Used() int64 { return c.used.Load() }
 
 // Left returns how many files in a folder of a cache, which no program uses now, aren't saved.
 func Left(dir string) (n int) {
@@ -357,7 +385,7 @@ func (c *Cache) loadItem(id string, crashed, marked bool) {
 			return
 		}
 		// After a power cut the contents may not be what the notes say.
-		if crashed || st == nil || st.Size() != i.Size || c.o.MaxAge > 0 && time.Since(i.Used) > c.o.MaxAge {
+		if crashed || st == nil || st.Size() != i.Size || c.lim().MaxAge > 0 && time.Since(i.Used) > c.lim().MaxAge {
 			c.drop(id)
 			return
 		}
@@ -749,7 +777,7 @@ func (c *Cache) Hold(names ...string) (release func()) {
 		for _, it := range held {
 			it.mu.Lock()
 			if it.held--; it.held == 0 && it.info.Dirty && !it.unqueued {
-				it.queue(c.o.SaveAfter)
+				it.queue(c.lim().SaveAfter)
 			}
 			it.mu.Unlock()
 		}
@@ -1041,9 +1069,10 @@ func (c *Cache) tidy(hard bool) (freed bool) {
 	c.used.Store(sum)
 	slices.SortFunc(all, func(a, b clean) int { return a.used.Compare(b.used) })
 	free := diskFree(c.dir)
+	l := c.lim()
 	for _, x := range all {
-		old := c.o.MaxAge > 0 && time.Since(x.used) > c.o.MaxAge
-		if !hard && !old && (c.o.MaxSize <= 0 || sum <= c.o.MaxSize) && free >= c.o.MinFree {
+		old := l.MaxAge > 0 && time.Since(x.used) > l.MaxAge
+		if !hard && !old && (l.MaxSize <= 0 || sum <= l.MaxSize) && free >= l.MinFree {
 			break
 		}
 		if x.size == 0 && !old {

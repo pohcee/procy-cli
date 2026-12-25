@@ -403,6 +403,44 @@ Windows shows those of an elevated one ("Run as administrator") only to elevated
 Drives on Windows use WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos:
 <https://github.com/winfsp/winfsp>
 
+### procy storage
+
+Copies of a device's folders or shared drives to a Google Cloud Storage bucket, and cloud drives: a bucket that is a
+drive on a device, so that its programs use it as a local one. Both are set up on the website (the device's Cloud
+storage tab) and run on the device. The files go straight between the device and the bucket, never through Procy.
+
+```
+$ procy storage locations          # the buckets of the organization, and how devices reach them
+$ procy storage list               # all copies and cloud drives, with their state
+$ procy storage list file-server   # those of one device
+$ procy storage run COPY           # start a copy now, not at its next check
+$ procy storage pause COPY
+$ procy storage resume COPY
+$ procy storage continue COPY      # let a copy go on that stopped because it would delete many files
+```
+
+`COPY` is the id that `procy storage list` shows. `--json` prints what the server answered. With a server that has no
+cloud storage, the commands say so.
+
+A cloud drive is like `procy mount`, with the bucket in place of a device: what programs save is kept in a cache on the
+device's disk and written to the bucket a few seconds later, also after a break in the connection or a restart; files
+that are read are kept in the cache too, up to a size set on the website (10 GB unless changed), and the oldest are
+dropped first. If a file was changed in the bucket after a program on the device read it, a save doesn't replace it but
+goes to a copy beside it, as in drives.
+
+Not for everything:
+
+- not for databases, disks of virtual machines, mail files such as `.pst`, or other files that several programs or
+  computers write at the same time: copy those with the program's own backup;
+- renaming a folder renames each file in it, one after another, so for a moment others may see a part of it under each
+  name;
+- if the bucket has a file and a folder of the same name (which other tools can make), the drive shows the file.
+
+Cloud drives work on Linux (amd64 and arm64, with FUSE 3) and Windows (with WinFsp, as a network drive). On Linux a drive
+for all accounts of the device needs the Procy client to run as root, or `user_allow_other` in `/etc/fuse.conf`;
+otherwise it is only visible to the Procy client's account, and the website says so. Copies run where the Procy client
+runs.
+
 ### procy-tunnel
 
 Create a tunnel to a client connected to the Procy server. The optional second argument sets the remote port (default: `22`).
@@ -516,6 +554,10 @@ The program is in [drive/](drive); the tests need Go, `bash` and `jq`.
   [test/bash](test/bash) to compare with. With `python3` and `openssl`, some also run the real `curl` against a local server
   that drops connections and cuts answers short (`test/flaky-server.py`).
 - `cd drive && go test ./...` runs the program's own tests. Those that map real drives need FUSE 3 or WinFsp.
+
+The drive tests run against Procy's fake server; `PROCY_TEST_BACKEND=gcs` runs them against a fake Google Cloud Storage
+bucket instead (`TestOnGCS` does that from a normal run), and `PROCY_TEST_TRACE=1` logs each request. `PROCY_TEST_MOUNT=1`
+maps a real cloud drive in `internal/clouddrive`, which needs FUSE 3.
 
 Some save files in random orders: `PROCY_TEST_SEEDS=5000 go test -run TestRandom ./internal/vfs` tries more of them, and
 `PROCY_TEST_SEED=12` only the one that failed.

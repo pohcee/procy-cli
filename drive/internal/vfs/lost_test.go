@@ -43,7 +43,7 @@ func TestTouchHidesNoChangeWithACoarseClock(t *testing.T) {
 }
 
 func touchHidesNoChange(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", nil)
 	p.read("doc")
@@ -60,7 +60,7 @@ func touchHidesNoChange(t *testing.T) {
 
 // What an open file is asked acts on that file, also when its name belongs to another one by now, or to none.
 func TestTruncateOfAReplacedFile(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "old")
 	p := newComputer(t, s, "pc", nil)
 	k := p.node("doc")
@@ -83,7 +83,7 @@ func TestTruncateOfAReplacedFile(t *testing.T) {
 }
 
 func TestTruncateOfADeletedFile(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	p := newComputer(t, s, "pc", nil)
 	h := p.create("tmpfile", Mode{})
 	p.remove("tmpfile")
@@ -102,7 +102,7 @@ func TestTruncateOfADeletedFile(t *testing.T) {
 }
 
 func TestNotEmptyAfterTheFirstSave(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	in, goOn := make(chan struct{}, 1), make(chan struct{})
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = 10 * time.Millisecond })
 	first := true
@@ -131,7 +131,7 @@ func TestNotEmptyAfterTheFirstSave(t *testing.T) {
 func TestAnotherProgramReadIt(t *testing.T) {
 	for way, save := range ways {
 		t.Run(way, func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			s.Storage.Write("doc", "v1")
 			p := newComputer(t, s, "pc", nil)
 			p.read("doc")
@@ -156,7 +156,7 @@ func TestAnotherProgramReadIt(t *testing.T) {
 
 // A handle of the old version never changes a part of the new one.
 func TestHandleOfAnOldVersion(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "AAAAAAAAAA")
 	p := newComputer(t, s, "pc", nil)
 	h, err := p.node("doc").Open(p.ctx(), Mode{Write: true})
@@ -178,7 +178,7 @@ func TestHandleOfAnOldVersion(t *testing.T) {
 
 // The old file stays on the device until the new one is there.
 func TestBackupStaysUntilTheSave(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour; o.Fresh = time.Millisecond })
 	p.read("doc")
@@ -198,7 +198,7 @@ func TestBackupStaysUntilTheSave(t *testing.T) {
 }
 
 func TestReadBeforeTheDriveWasMappedAgain(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	dir := t.TempDir()
 	same := func(o *Options) { o.Cache.Dir = dir }
@@ -218,7 +218,7 @@ func TestReadBeforeTheDriveWasMappedAgain(t *testing.T) {
 
 // A change stops the save of the one before, which may have begun to rewrite the file on the device.
 func TestChangeWhileRewriting(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.InPlace = true
 	s.Storage.Write("f", "one")
 	p := newComputer(t, s, "pc", nil)
@@ -243,7 +243,7 @@ func TestChangeWhileRewriting(t *testing.T) {
 }
 
 func TestFolderOverOneWithUnsavedFiles(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
 	for _, name := range []string{"a", "b"} {
 		_, err := p.v.Root().Mkdir(p.ctx(), name)
@@ -263,7 +263,7 @@ func TestFolderOverOneWithUnsavedFiles(t *testing.T) {
 
 // A file is opened in the moment in which its save ends. It must not be taken for the one that it was before.
 func TestOpenedWhileASaveEnds(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	p := newComputer(t, s, "pc", nil)
 	for i := range 300 {
 		name, data := fmt.Sprint("f", i), fmt.Sprint("data ", i)
@@ -292,7 +292,7 @@ func TestOpenedWhileASaveEnds(t *testing.T) {
 
 // A save arrives, but not its answer. Then the file gets another name there, and is written again.
 func TestRenamedAfterASaveWithoutAnswer(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.Storage.Write("a", "old")
 	p := newComputer(t, s, "pc", nil)
 	p.read("a")
@@ -357,7 +357,7 @@ func (p *computer) renameAsA(from, to string) {
 func TestRenameOverChangesOfWhoKnows(t *testing.T) {
 	for _, way := range []string{"nobody changes it", "new file saved before", "new file unsaved", "backup"} {
 		t.Run(way, func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			s.Storage.Write("doc", "v1")
 			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
 			p.readAs("a", "doc")
@@ -405,7 +405,7 @@ func TestRenameOverChangesOfWhoKnows(t *testing.T) {
 
 // Somebody merges by hand in the conflict copy, when the editor saves once more with a new file.
 func TestRenameBesideSparesChangesOfTheCopy(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
 	p.readAs("a", "doc")
@@ -436,7 +436,7 @@ func TestRenameBesideSparesChangesOfTheCopy(t *testing.T) {
 
 // Somebody else saves between our look at the file and the rename over it.
 func TestSavedWhileItIsReplaced(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", nil)
 	p.read("doc")
@@ -458,7 +458,7 @@ func TestSavedWhileItIsReplaced(t *testing.T) {
 // The changes of b wait, as the file is in use on the device, while the file that a saves over it goes to a conflict
 // copy. Then b goes on with the file.
 func TestGoOnAfterAnotherSavedBeside(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
 	p.readAs("a", "doc")
@@ -495,7 +495,7 @@ func TestGoOnAfterAnotherSavedBeside(t *testing.T) {
 
 // The device keeps the old file for one that is replaced itself before it is saved.
 func TestBackupGoesWithAnotherFile(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour; o.Fresh = time.Millisecond })
 	p.read("doc")
@@ -515,7 +515,7 @@ func TestBackupGoesWithAnotherFile(t *testing.T) {
 
 // A save ends while the device is asked what the file is. The answer doesn't count then.
 func TestOpenedWithAnOldAnswer(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.Storage.Write("doc", "one")
 	p := newComputer(t, s, "pc", nil)
 	p.write("doc", "two")
@@ -563,7 +563,7 @@ func TestOpenedWithAnOldAnswer(t *testing.T) {
 // The file that a program has deleted, and that the device keeps for a while, is changed there when another one gets its
 // name.
 func TestDeletedFileIsChangedWhileItIsReplaced(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
 	p.read("doc")
@@ -581,7 +581,7 @@ func TestDeletedFileIsChangedWhileItIsReplaced(t *testing.T) {
 
 // After a save to the conflict copy, the file looks as the device has it.
 func TestLooksAsOnTheDevice(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", nil)
 	p.read("doc")
@@ -601,8 +601,8 @@ func TestLooksAsOnTheDevice(t *testing.T) {
 
 // A change of case is no replacement, also where both names are the same file.
 func TestOnlyTheCaseChanges(t *testing.T) {
-	s := fakeserver.New(t)
-	s.Storage.FoldCase = true
+	s := fakeServer(t)
+	s.Server.Storage.FoldCase = true
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", nil)
 	p.read("doc")
@@ -618,7 +618,7 @@ func TestOnlyTheCaseChanges(t *testing.T) {
 
 // The copy is changed here just when a new file takes its place on the device.
 func TestCopyIsChangedWhileItIsReplaced(t *testing.T) {
-	s := fakeserver.New(t)
+	s := fakeServer(t)
 	s.Storage.Write("doc", "v1")
 	p := newComputer(t, s, "pc", func(o *Options) { o.Cache.IdleAfter = time.Hour })
 	p.read("doc")
@@ -658,7 +658,7 @@ func TestNoCopyOfWhatAProgramReplacedItself(t *testing.T) {
 				continue
 			}
 			t.Run(fmt.Sprint(way, known), func(t *testing.T) {
-				s := fakeserver.New(t)
+				s := newServer(t)
 				s.Storage.Write("doc", "v1")
 				p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
 				p.by = "editor"
@@ -690,7 +690,7 @@ func TestAnotherProgramEditsAfterAConflict(t *testing.T) {
 	for _, first := range []string{"backup", "old one aside"} {
 		for _, again := range wayNames[2:] {
 			t.Run(first+", "+again, func(t *testing.T) {
-				s := fakeserver.New(t)
+				s := newServer(t)
 				s.Storage.Write("doc", "v1")
 				p := newComputer(t, s, "pc", nil)
 				p.by = "word"
@@ -723,7 +723,7 @@ func TestAnotherProgramEditsAfterAConflict(t *testing.T) {
 func TestColleagueSavesBeforeOurFirstSaveIsThere(t *testing.T) {
 	for _, conflict := range []bool{false, true} {
 		t.Run(fmt.Sprint("conflict ", conflict), func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			p := newComputer(t, s, "pc", nil)
 			p.by = "word"
 			if conflict {
@@ -752,7 +752,7 @@ func TestColleagueSavesBeforeOurFirstSaveIsThere(t *testing.T) {
 func TestColleagueMakesTheFileAgain(t *testing.T) {
 	for _, how := range []string{"deleted", "moved away", "moved away, then a restart"} {
 		t.Run(how, func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			s.Storage.Write("doc", "v1")
 			dir := t.TempDir()
 			same := func(o *Options) { o.Cache.Dir = dir }
@@ -791,7 +791,7 @@ func TestColleagueMakesTheFileAgain(t *testing.T) {
 func TestRenameToANameJustTaken(t *testing.T) {
 	for _, saved := range []bool{true, false} {
 		t.Run(fmt.Sprint("saved ", saved), func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
 			p.write("tmp", "mine")
 			if saved {
@@ -812,7 +812,7 @@ func TestNameOfASaveWithoutAnswerIsUsedAgain(t *testing.T) {
 	for i := range 4 {
 		saved, listed := i < 2, i%2 == 0
 		t.Run(fmt.Sprint("saved ", saved, ", listed ", listed), func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := fakeServer(t)
 			p := newComputer(t, s, "pc", nil)
 			p.write("tmp", "second")
 			p.settle()
@@ -854,7 +854,7 @@ func TestNameOfASaveWithoutAnswerIsUsedAgain(t *testing.T) {
 func TestColleaguesFileShowsBetweenOurSaves(t *testing.T) {
 	for _, how := range []string{"moved away", "deleted"} {
 		t.Run(how, func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour; o.Fresh = time.Millisecond })
 			p.by = "word"
 			p.write("doc", "ours 1")
@@ -879,7 +879,7 @@ func TestColleaguesFileShowsBetweenOurSaves(t *testing.T) {
 
 // What went to a conflict copy is still known after the drive was mapped again, and the program started again.
 func TestConflictThenARestart(t *testing.T) {
-	s := fakeserver.New(t)
+	s := newServer(t)
 	s.Storage.Write("doc", "v1")
 	dir := t.TempDir()
 	same := func(o *Options) { o.Cache.Dir = dir }
@@ -901,7 +901,7 @@ func TestConflictThenARestart(t *testing.T) {
 func TestTwoProgramsChangeANewFile(t *testing.T) {
 	for _, way := range wayNames {
 		t.Run(way, func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			p := newComputer(t, s, "pc", func(o *Options) { o.Cache.SaveAfter = time.Hour })
 			change := func(data string) {
 				h, err := p.node("doc").Open(As(p.ctx(), "b"), Mode{Write: true})
@@ -934,7 +934,7 @@ func TestTwoProgramsChangeANewFile(t *testing.T) {
 func TestRenameUnsavedFileDeletedOnTheDevice(t *testing.T) {
 	for _, taken := range []bool{false, true} {
 		t.Run(fmt.Sprint("name taken ", taken), func(t *testing.T) {
-			s := fakeserver.New(t)
+			s := newServer(t)
 			s.Storage.Write("a", "old")
 			want := map[string]string{"b": "new"}
 			if taken {

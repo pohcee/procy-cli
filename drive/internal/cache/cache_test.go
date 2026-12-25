@@ -20,8 +20,8 @@ import (
 
 type world struct {
 	t   *testing.T
-	s   *fakeserver.Server
-	r   *remote.Client
+	s   *server
+	r   testRemote
 	c   *Cache
 	dir string
 	o   Options
@@ -33,8 +33,12 @@ type world struct {
 }
 
 func newWorld(t *testing.T, change func(*Options)) *world {
-	w := &world{t: t, s: fakeserver.New(t), dir: t.TempDir()}
-	w.r = connect(t, w.s)
+	w := &world{t: t, s: newServer(t), dir: t.TempDir()}
+	if w.s.bucket != nil {
+		w.r = w.s.bucket.Remote(t)
+	} else {
+		w.r = connect(t, w.s.Server)
+	}
 	w.o = Options{
 		Dir: w.dir, Computer: "office-pc", SaveAfter: 10 * time.Millisecond, IdleAfter: 200 * time.Millisecond,
 		Patience: 50 * time.Millisecond, Retry: 50 * time.Millisecond,
@@ -43,6 +47,9 @@ func newWorld(t *testing.T, change func(*Options)) *world {
 	}
 	if change != nil {
 		change(&w.o)
+	}
+	if w.s.bucket != nil {
+		w.o.TimeStep = time.Second // what a bucket keeps
 	}
 	w.start()
 	t.Cleanup(func() { w.c.Close() })
@@ -259,7 +266,7 @@ func TestReadsOnlyWhatIsNeeded(t *testing.T) {
 		must(t, err)
 	}
 	time.Sleep(50 * time.Millisecond)
-	if n := w.r.Stats().Read.Load(); n > 8<<20 {
+	if n := w.readBytes(); n > 8<<20 {
 		t.Fatalf("%d bytes for four small reads", n)
 	}
 }
@@ -340,6 +347,7 @@ func TestTwoNewFilesWithOneName(t *testing.T) {
 }
 
 func TestSaveBreaksOff(t *testing.T) {
+	fakeOnly(t)
 	for _, step := range []time.Duration{time.Second, 100} { // as times come back over SFTP and SMB
 		for _, p := range []fakeserver.Point{fakeserver.Asked, fakeserver.Data, fakeserver.Received, fakeserver.Done} {
 			for _, broken := range []error{fakeserver.ErrCut, fakeserver.ErrSilent} {
@@ -349,7 +357,7 @@ func TestSaveBreaksOff(t *testing.T) {
 						w := newWorld(t, nil)
 						w.s.InPlace = size < 0
 						size := max(size, -size)
-						w.s.Storage.Precision = step
+						w.s.Server.Storage.Precision = step
 						w.s.Storage.Write("f", "old")
 						w.read("f")
 						w.s.Once(p, "put", broken)
@@ -371,6 +379,7 @@ func TestSaveBreaksOff(t *testing.T) {
 // A file that is rewritten in place has one byte more than was announced, a zero, until everything is there. If the
 // connection breaks before, that tells whose it is. Its time tells nothing.
 func TestDamagedByUs(t *testing.T) {
+	fakeOnly(t)
 	const ours = "half of it isn't enough"
 	damaged := ours[:9] + strings.Repeat("\x00", len(ours)-9) + "\x00"
 	now := func(*fakeserver.Request) int64 { return time.Now().UnixNano() }
@@ -418,6 +427,7 @@ func TestDamagedByUs(t *testing.T) {
 
 // The server finishes a file that has arrived also without the computer, which meanwhile tries again.
 func TestSaveIsFinishedLate(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	w.s.Storage.Write("f", "old")
 	w.read("f")
@@ -445,8 +455,9 @@ func TestSaveIsFinishedLate(t *testing.T) {
 // Somebody else saves in the same second as we, where files have no finer times. The device's answer says that nothing of
 // ours was written, so the file isn't ours.
 func TestChangedInTheSameSecond(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
-	w.s.Storage.Precision = time.Second
+	w.s.Server.Storage.Precision = time.Second
 	w.s.Storage.Write("f", "old")
 	w.read("f")
 	w.s.Hook(func(p fakeserver.Point, r *fakeserver.Request, _ int64) error {
@@ -462,6 +473,7 @@ func TestChangedInTheSameSecond(t *testing.T) {
 }
 
 func TestChangedAfterASaveThatBrokeOff(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	w.s.Storage.Write("f", "old")
 	w.read("f")
@@ -481,6 +493,7 @@ func TestChangedAfterASaveThatBrokeOff(t *testing.T) {
 }
 
 func TestManyChangesWithBreaks(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	n := 0
 	var mu sync.Mutex
@@ -506,6 +519,7 @@ func TestManyChangesWithBreaks(t *testing.T) {
 }
 
 func TestCrash(t *testing.T) {
+	fakeOnly(t)
 	t.Run("before the save", func(t *testing.T) {
 		w := newWorld(t, nil)
 		w.s.Storage.Write("f", "old")
@@ -599,12 +613,12 @@ func TestCleanStartKeepsWhatWasRead(t *testing.T) {
 	w.s.Storage.Write("f", big(1<<20))
 	w.read("f")
 	w.c.Close()
-	before := w.r.Stats().Read.Load()
+	before := w.readBytes()
 	w.start()
 	if w.read("f") != big(1<<20) {
 		t.Fatal()
 	}
-	if w.r.Stats().Read.Load() != before {
+	if w.readBytes() != before {
 		t.Fatal("it was read again")
 	}
 	w.s.Storage.Write("f", "other")
@@ -614,6 +628,7 @@ func TestCleanStartKeepsWhatWasRead(t *testing.T) {
 }
 
 func TestRefusedSaveIsKeptAndTriedAgain(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	var mu sync.Mutex
 	refuse := true
@@ -810,6 +825,7 @@ func TestThousandsOfFiles(t *testing.T) {
 
 // A save that got no answer is replaced by a new file of the same size. What the device has then isn't the new one.
 func TestReplacedAfterASaveWithoutAnswer(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	w.s.Storage.Write("doc", "old")
 	w.read("doc")
@@ -831,6 +847,7 @@ func TestReplacedAfterASaveWithoutAnswer(t *testing.T) {
 
 // What an earlier save left under an old name is cleaned up while another file is saved with that name.
 func TestCleanUpSparesANewSave(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	hit := w.s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
 	w.write("a", "left")
@@ -866,6 +883,7 @@ func TestCleanUpSparesANewSave(t *testing.T) {
 
 // Somebody else replaces what an earlier save left under an old name, after the clean-up has looked at it.
 func TestCleanUpSparesWhatOthersSave(t *testing.T) {
+	fakeOnly(t)
 	w := newWorld(t, nil)
 	hit := w.s.Once(fakeserver.Done, "put", fakeserver.ErrSilent)
 	w.write("a", "left")
