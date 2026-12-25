@@ -33,6 +33,7 @@ const envSSHKeys = "PROCY_SSH_KEYS"
 
 // keyAgent is the agent of the stored keys while ssh runs.
 type keyAgent struct {
+	list     []sshkeys.Key
 	running  *sshkeys.Running
 	upstream net.Conn
 }
@@ -94,7 +95,7 @@ func (a *app) offerKeys(ctx context.Context, v *sshVia, verbose bool) {
 		tell("SSH keys stored in Procy: none for the CLI")
 		return
 	}
-	k := &keyAgent{}
+	k := &keyAgent{list: keys}
 	ag := &sshkeys.Agent{
 		Keys: keys, Log: tell, Prompt: askPassphrase, Context: context.WithoutCancel(ctx),
 		SignWith: func(ctx context.Context, key sshkeys.Key, data []byte, flags uint32, passphrase string) (*ssh.Signature, error) {

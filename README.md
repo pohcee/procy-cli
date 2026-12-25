@@ -266,6 +266,12 @@ through an agent of procy that `ssh` gets as its `IdentityAgent`. The server sig
 with a passphrase asks for it on the terminal, once per command. `PROCY_SSH_KEYS=0` turns this off; `procy ssh -v` says
 what happens. (Not `procy sshfs`, which stays after procy has ended, and not yet on Windows.)
 
+When a device doesn't accept those keys and asks for a password, `procy ssh` at a terminal offers to add them to the
+user's `~/.ssh/authorized_keys` there, as `ssh-copy-id` does: you type the password once more, and then the key signs you
+in. It tries the keys alone first (one short connection, once per device), and remembers in `ssh-keys-on-devices.json`
+of its config folder a device that accepts them, or that you didn't want them added to. `procy ssh --copy-key client-01`
+adds them at any time.
+
 ### procy-rdp
 
 Open this computer's own remote desktop program on a client connected to the Procy server.

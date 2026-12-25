@@ -157,6 +157,16 @@ func (p reachCall) run(t *testing.T, command, program string) reachResult {
 	return r
 }
 
+// goOnly are what the help of the Go commands says of what they do and the Bash commands of 1.9.0 didn't.
+var goOnly = strings.NewReplacer(
+	" [--copy-key]", "",
+	"  With your SSH keys stored in Procy, a session at a terminal offers to add them to a device that asks for a\n", "",
+	"  password instead, as ssh-copy-id does, so that the password isn't asked again.\n", "",
+	"  --copy-key     Only add your SSH keys stored in Procy to the device (asks for its password once).\n", "",
+)
+
+func withoutGoOnly(s string) string { return goOnly.Replace(s) }
+
 // same runs all calls with both, and returns what Bash did.
 func same(t *testing.T, command string, calls map[string]reachCall) {
 	if runtime.GOOS != "linux" {
@@ -174,6 +184,7 @@ func same(t *testing.T, command string, calls map[string]reachCall) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			want, got := p.run(t, command, ""), p.run(t, command, program)
+			got.Out = withoutGoOnly(got.Out)
 			if p.odd { // this program writes the id in an address as it has to be
 				want.Curl, got.Curl = "", ""
 			}
