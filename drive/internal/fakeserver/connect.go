@@ -184,6 +184,8 @@ type Connect struct {
 	Old bool
 	// Foreign answers every request with this status and without Procy-Connect, as a proxy or a portal.
 	Foreign int
+	// ForeignAnswers counts them.
+	ForeignAnswers int
 	// Refuse refuses the preflight with this code (403).
 	Refuse string
 	// RefuseSocket refuses the websocket before the upgrade (HTTPStatus, or 403) or in the answer.
@@ -654,6 +656,7 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.Foreign != 0 {
+		c.ForeignAnswers++
 		w.WriteHeader(c.Foreign)
 		return
 	}
@@ -688,6 +691,7 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	if foreign := c.Foreign; foreign != 0 {
+		c.ForeignAnswers++
 		c.mu.Unlock()
 		w.WriteHeader(foreign)
 		return

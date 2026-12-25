@@ -95,13 +95,35 @@ func TestWaitOff(t *testing.T) {
 	require.Equal(t, 1, status)
 }
 
+// afterAnswer makes change a moment after the server gave the next answer that count counts, however long procy takes
+// to get there: a change at a fixed time may come before procy's first try on a slow computer.
+func afterAnswer(t *testing.T, c *fakeserver.Connect, count func() int, change func()) {
+	t.Helper()
+	now := func() (n int) {
+		c.Change(func() { n = count() })
+		return n
+	}
+	before, done := now(), t.Context().Done()
+	go func() {
+		for now() == before {
+			select {
+			case <-done:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		c.Change(change)
+	}()
+}
+
 // connect --check waits when PROCY_CONNECT_WAIT is set, as procy ssh, scp, rsync and sshfs set it.
 func TestWaitCheck(t *testing.T) {
 	_, c, _ := connectServer(t)
 	useSession(t)
 	t.Setenv("PROCY_CONNECT_WAIT", "5")
 	c.Change(func() { c.Foreign = 503 })
-	time.AfterFunc(300*time.Millisecond, func() { c.Change(func() { c.Foreign = 0 }) })
+	afterAnswer(t, c, func() int { return c.ForeignAnswers }, func() { c.Foreign = 0 })
 	out, errs, status := procyIn(nil, "connect", "--check", "erp-gateway", "22")
 	require.Equal(t, 0, status, errs)
 	require.Contains(t, out, `"client_id":"p1"`)
@@ -141,7 +163,7 @@ func TestWaitPassingCodes(t *testing.T) {
 			useSession(t)
 			t.Setenv("PROCY_CONNECT_WAIT", "5")
 			c.Change(func() { c.RefuseSocket = code })
-			time.AfterFunc(300*time.Millisecond, func() { c.Change(func() { c.RefuseSocket = "" }) })
+			afterAnswer(t, c, func() int { return c.Sockets }, func() { c.RefuseSocket = "" })
 			out, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 			require.Equal(t, 0, status, errs)
 			require.Equal(t, "x", out)
@@ -158,7 +180,7 @@ func TestWaitEndToEndRollingUpdate(t *testing.T) {
 	t.Setenv("PROCY_CONNECT_WAIT", "5")
 	d := c.Devices["p1"]
 	c.Change(func() { d.Encrypted, c.PreflightReason = false, "node_old" })
-	time.AfterFunc(300*time.Millisecond, func() { c.Change(func() { d.Encrypted, c.PreflightReason = true, "" }) })
+	afterAnswer(t, c, func() int { return c.Preflights }, func() { d.Encrypted, c.PreflightReason = true, "" })
 	out, errs, status := procyIn(nil, "connect", "--check", "--end-to-end", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Contains(t, out, `"encrypted":true`)
@@ -208,7 +230,7 @@ func TestWaitOfflineDevice(t *testing.T) {
 
 	recent := time.Now().Add(-10 * time.Second)
 	c.Change(func() { d.DisconnectedAt = &recent })
-	time.AfterFunc(300*time.Millisecond, func() { c.Change(func() { d.Online, d.DisconnectedAt = true, nil }) })
+	afterAnswer(t, c, func() int { return c.Preflights }, func() { d.Online, d.DisconnectedAt = true, nil })
 	out, errs, status := procyIn(strings.NewReader("x"), "connect", "--stdio", "erp-gateway", strconv.Itoa(port))
 	require.Equal(t, 0, status, errs)
 	require.Equal(t, "x", out)
@@ -318,7 +340,7 @@ func TestForwardHoldsWhileAway(t *testing.T) {
 	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
 	c.Change(func() { c.Foreign = 503 })
-	time.AfterFunc(400*time.Millisecond, func() { c.Change(func() { c.Foreign = 0 }) })
+	afterAnswer(t, c, func() int { return c.ForeignAnswers }, func() { c.Foreign = 0 })
 	conns := make(chan error, 3)
 	for i := range 3 {
 		go func() {
@@ -372,7 +394,7 @@ func TestForwardStartWaits(t *testing.T) {
 	useSession(t)
 	t.Setenv("PROCY_CONNECT_WAIT", "5")
 	c.Change(func() { c.Foreign = 503 })
-	time.AfterFunc(300*time.Millisecond, func() { c.Change(func() { c.Foreign = 0 }) })
+	afterAnswer(t, c, func() int { return c.ForeignAnswers }, func() { c.Foreign = 0 })
 	local := freePort(t)
 	r := start(t, "forward", "--local", strconv.Itoa(local), "erp-gateway", strconv.Itoa(port))
 	r.lines(t, 2)
