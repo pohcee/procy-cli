@@ -42,7 +42,7 @@ type Item struct {
 	lastWrite time.Time
 	lastErr   error
 	failedAt  time.Time // of lastErr
-	told      bool // a person knows that it can't be saved
+	told      bool      // a person knows that it can't be saved
 	job       *job
 
 	streams []*stream
