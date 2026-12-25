@@ -38,9 +38,9 @@ func TestStorageCommands(t *testing.T) {
 	})
 	s.Mux.HandleFunc("/api/v1/storage", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, `{"copies":[{"id":"cp1","client_id":"c1","client_name":"nas","location_name":"Archive","prefix":"nas/exports/",
-			"source_path":"D:\\Exports","direction":"upload","status":{"state":"held","held_reason":"too_many_deletes"}}],
+			"source_path":"D:\\Exports","direction":"upload","status":{"state":"held","copy":{"state":"held","held_reason":"too_many_deletes"}}}],
 			"drives":[{"id":"dr1","client_id":"c1","client_name":"nas","location_name":"Archive","mount":"Z:",
-			"status":{"state":"mounted","unsaved_files":3}}]}`)
+			"status":{"state":"mounted","drive":{"state":"mounted","unsaved_files":3}}}]}`)
 	})
 	s.Mux.HandleFunc("/api/v1/clients/c1/storage/copies", func(w http.ResponseWriter, _ *http.Request) {
 		answer(w, `[{"id":"cp1","location_id":"l1","direction":"both","source_path":"/srv/data"}]`)

@@ -304,16 +304,25 @@ func storageState(x any) string {
 	if state == "" {
 		state = "unknown"
 	}
-	if why := field(st, "held_reason"); why != "" {
+	// The device's own report is under "copy" or "drive" (server API, ItemStatus).
+	cp, dr := people.Field(st, "copy"), people.Field(st, "drive")
+	if why := field(cp, "held_reason"); why != "" {
 		state += " (" + strings.ReplaceAll(why, "_", " ") + ")"
 	}
-	if n := field(st, "pending_files"); n != "" && n != "0" {
+	if n := field(cp, "pending_files"); n != "" && n != "0" {
 		state += fmt.Sprintf(", %s files left", n)
 	}
-	if n := field(st, "unsaved_files"); n != "" && n != "0" {
+	if n := field(dr, "unsaved_files"); n != "" && n != "0" {
 		state += fmt.Sprintf(", %s files to upload", n)
 	}
-	if msg := field(st, "message"); msg != "" {
+	msg := field(st, "message")
+	if msg == "" {
+		msg = field(cp, "message")
+	}
+	if msg == "" {
+		msg = field(dr, "message")
+	}
+	if msg != "" {
 		state += ": " + msg
 	}
 	return state
