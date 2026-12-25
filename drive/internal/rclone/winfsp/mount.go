@@ -53,8 +53,11 @@ func Mount(v *vfs.VFS, mountpoint string, o Options) (done <-chan error, unmount
 	host.SetCapReaddirPlus(true)
 	host.SetCapCaseInsensitive(true)
 	host.SetCapDeleteAccess(true)
-	options := []string{
-		"-o", "attr_timeout=1", "-o", "uid=-1", "-o", "gid=-1", "--FileSystemName=procy", `--VolumePrefix=\procy\` + o.Name,
+	options := []string{"-o", "attr_timeout=1", "-o", "uid=-1", "-o", "gid=-1", "--FileSystemName=procy"}
+	if len(mountpoint) <= 3 {
+		// A drive letter shows as a network drive. WinFsp mounts a network file system only at a letter: a folder
+		// gets a disk file system (with the prefix it refuses the folder, STATUS_NETWORK_ACCESS_DENIED).
+		options = append(options, `--VolumePrefix=\procy\`+o.Name)
 	}
 
 	// Serve the mount point in the background returning error to errChan
