@@ -29,6 +29,25 @@ func (rs Rules) Readable(path string) bool {
 	return slices.ContainsFunc(rs, func(r Rule) bool { return in(path, r.Folder) })
 }
 
+// Only tells whether path is the folder of a rule, and no rule is for a folder around it: the person's token reaches
+// what is in it ("path/..."), but not the folder's own name in the bucket, so the folder is there for them whether the
+// bucket has anything in it or not.
+func (rs Rules) Only(path string) bool {
+	if path == "" {
+		return false
+	}
+	exact := false
+	for _, r := range rs {
+		switch {
+		case r.Folder == path+"/":
+			exact = true
+		case in(path, r.Folder):
+			return false
+		}
+	}
+	return exact
+}
+
 // Writable tells whether a rule lets the person change path.
 func (rs Rules) Writable(path string) bool {
 	return slices.ContainsFunc(rs, func(r Rule) bool { return r.Write && in(path, r.Folder) })

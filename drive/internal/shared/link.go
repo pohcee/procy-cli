@@ -73,13 +73,15 @@ type Link struct {
 	retry chan struct{}
 	ended chan struct{} // closed when the server ended the session, or access did: the drive goes
 
-	mu      sync.Mutex
-	state   remote.State
-	changed chan struct{}
-	session string
-	tok     token
-	r       *gcsremote.Remote
-	born    int64
+	mu       sync.Mutex
+	state    remote.State
+	changed  chan struct{}
+	session  string
+	baseUp   int64 // what was transferred before the session began (an earlier one that the server forgot)
+	baseDown int64
+	tok      token
+	r        *gcsremote.Remote
+	born     int64
 }
 
 // New makes a Link; Run connects it.
@@ -228,12 +230,13 @@ func (l *Link) failed(err error) {
 func (l *Link) refresh(ctx context.Context) (time.Duration, error) {
 	s, err := l.o.Server(ctx)
 	if err != nil {
-		err = &remote.ConnectError{Code: remote.CodeUnauthorized, Message: sentence(err.Error()), Stop: true}
+		// Signed out is a ConnectError that stops (drive.mounted.header); anything else, such as no network when the
+		// organization's token is renewed, passes.
 		l.failed(err)
 		return 0, err
 	}
 	l.mu.Lock()
-	id, r := l.session, l.r
+	id := l.session
 	l.mu.Unlock()
 	if id == "" {
 		var opened struct {
@@ -248,19 +251,22 @@ func (l *Link) refresh(ctx context.Context) (time.Duration, error) {
 			return 0, l.refused(err)
 		}
 		id = opened.ID
+		up, down := l.Transferred()
 		l.mu.Lock()
-		l.session = id
+		l.session, l.baseUp, l.baseDown = id, up, down
 		l.mu.Unlock()
 		l.log.Info("shared storage: session opened", "id", id)
 	} else {
-		up, down := int64(0), int64(0)
-		if r != nil {
-			up, down = r.Transferred()
+		err = l.report(ctx, s, id)
+		if api.Status(err) == http.StatusNotFound && !routeMissing(err) {
+			// The server forgot the session (it heard nothing for long): a new one, which counts from now on.
+			l.mu.Lock()
+			l.session = ""
+			l.mu.Unlock()
+			l.log.Warn("shared storage: the server doesn't know the session any more; a new one is opened", "id", id)
+			l.Retry(nil)
+			return 0, err
 		}
-		// What was transferred since the session began, not since the last report: a report that is sent twice
-		// counts once.
-		err = s.Do(ctx, http.MethodPut, "/shared-storage/sessions/"+url.PathEscape(id),
-			map[string]any{"bytes_written": up, "bytes_read": down}, nil)
 		if err != nil {
 			return 0, l.refused(err)
 		}
@@ -291,7 +297,7 @@ func (l *Link) refused(err error) error {
 		l.end(&remote.ConnectError{Code: CodeEnded, Message: msgEnded})
 	case e.Status == http.StatusForbidden && e.Code == CodeNoAccess:
 		l.end(&remote.ConnectError{Code: CodeNoAccess, Message: msgNoAccess})
-	case e.Status == http.StatusNotFound && e.Code == "" && e.Message == "":
+	case e.Status == http.StatusNotFound && routeMissing(e):
 		l.end(&remote.ConnectError{Code: "update", Message: msgOld})
 	case e.Status == http.StatusForbidden || e.Status == http.StatusNotFound || e.Status == http.StatusConflict:
 		// shared storage is off, or another refusal that only the server's message explains
@@ -309,6 +315,11 @@ func (l *Link) take(t token) error {
 		err := fmt.Errorf("the server's answer about shared storage can't be used (bucket %q, folder %q)", t.Bucket, t.Root)
 		l.failed(err)
 		return err
+	}
+	// The time is the server's: a clock here that is off would make a good token look run out, or the other way.
+	if left := time.Until(t.ExpiresAt); left < 2*ahead || left > time.Hour {
+		l.log.Warn("shared storage: the token's expiry doesn't fit this computer's clock; it is taken as 14 minutes", "expires_at", t.ExpiresAt)
+		t.ExpiresAt = time.Now().Add(14 * time.Minute)
 	}
 	info := remote.Info{
 		Account: "gs://" + t.Bucket + "/" + t.Root, Encrypted: true, CaseSensitive: true,
@@ -363,6 +374,10 @@ func (l *Link) close() {
 	defer cancel()
 	s, err := l.o.Server(ctx)
 	if err == nil {
+		// the last totals first: a short session is counted too
+		if err := l.report(ctx, s, id); err != nil {
+			l.log.Warn("shared storage: the last report of the session failed", "err", err)
+		}
 		err = s.Do(ctx, http.MethodDelete, "/shared-storage/sessions/"+url.PathEscape(id), nil, nil)
 	}
 	if err != nil && api.Status(err) != http.StatusGone && api.Status(err) != http.StatusNotFound {
@@ -370,6 +385,23 @@ func (l *Link) close() {
 		return
 	}
 	l.log.Info("shared storage: session closed", "id", id)
+}
+
+// report tells the server what was transferred since the session began, not since the last report: a report that is
+// sent twice counts once.
+func (l *Link) report(ctx context.Context, s *api.Server, id string) error {
+	up, down := l.Transferred()
+	l.mu.Lock()
+	up, down = up-l.baseUp, down-l.baseDown
+	l.mu.Unlock()
+	return s.Do(ctx, http.MethodPut, "/shared-storage/sessions/"+url.PathEscape(id),
+		map[string]any{"bytes_written": up, "bytes_read": down}, nil)
+}
+
+// routeMissing tells whether err is the 404 of a server that doesn't have the route (an older one).
+func routeMissing(err error) bool {
+	var e *api.Error
+	return errors.As(err, &e) && e.Status == http.StatusNotFound && e.Code == "" && e.Message == ""
 }
 
 func isCode(err error, code string) bool {
@@ -470,6 +502,9 @@ func (l *Link) Stat(ctx context.Context, path string) (*remote.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if t.Rules.Only(path) { // the token reaches what is in it, not the name of the folder itself
+		return &remote.Entry{Name: base(path), Dir: true, MTime: l.born, ReadOnly: l.mayChange(t, child(path, "x")) != nil && !t.Full}, nil
+	}
 	if t.Rules.Readable(path) {
 		e, err := r.Stat(ctx, path)
 		if e != nil {
@@ -492,6 +527,9 @@ func (l *Link) List(ctx context.Context, path string) ([]remote.Entry, error) {
 	}
 	if t.Rules.Readable(path) {
 		all, err := r.List(ctx, path)
+		if remote.Code(err) == remote.CodeNotFound && t.Rules.Only(path) {
+			return []remote.Entry{}, nil // a folder of a rule that has nothing yet
+		}
 		for i := range all {
 			all[i].ReadOnly = all[i].ReadOnly || l.mayChange(t, child(path, all[i].Name)) != nil && !t.Full
 		}
@@ -503,7 +541,8 @@ func (l *Link) List(ctx context.Context, path string) ([]remote.Entry, error) {
 	}
 	all := make([]remote.Entry, 0, len(names))
 	for _, name := range names {
-		all = append(all, remote.Entry{Name: name, Dir: true, MTime: l.born, ReadOnly: true})
+		ro := !t.Rules.Readable(child(path, name)) || l.mayChange(t, child(path, name)+"/x") != nil && !t.Full
+		all = append(all, remote.Entry{Name: name, Dir: true, MTime: l.born, ReadOnly: ro})
 	}
 	return all, nil
 }
@@ -552,6 +591,9 @@ func (l *Link) Mkdir(ctx context.Context, path string) error {
 	}
 	if err := l.mayChange(t, path); err != nil {
 		return err
+	}
+	if t.Rules.Only(path) {
+		return &remote.Error{Code: remote.CodeExists, Message: "It is there."} // as Stat says
 	}
 	return r.Mkdir(ctx, path)
 }

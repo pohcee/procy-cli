@@ -115,12 +115,10 @@ func (a *app) operator(ctx context.Context, p *params) error {
 	return people.Failf("Unknown command: procy operator %s (see procy help operator)", people.Printable(w[0]))
 }
 
-// operatorLogin signs in to the organization of the operators, unless --org says another one.
+// operatorLogin signs in to the organization of the operators.
 func (a *app) operatorLogin(ctx context.Context) (*people.Login, error) {
 	choice := a.choice
-	if choice.Org == "" {
-		choice.Org = "_system"
-	}
+	choice.Org = "_system" // the operator API is only there; --org names the organization in the command instead
 	l, err := people.Resolve(ctx, choice, a.err)
 	var f *people.Fail
 	if errors.As(err, &f) && strings.Contains(f.Message, "not a member of an organization") {

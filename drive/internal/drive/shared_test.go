@@ -226,6 +226,12 @@ func TestMountSharedLeadingFolders(t *testing.T) {
 	require.Equal(t, []string{"teams"}, names(""))
 	require.Equal(t, []string{"sales"}, names("teams"))
 	require.Equal(t, []string{"s.txt"}, names("teams/sales"))
+	sales, err := v.Lookup(t.Context(), "teams/sales")
+	require.NoError(t, err)
+	_, err = v.Root().Mkdir(t.Context(), "teams")
+	require.ErrorIs(t, err, syscall.EROFS)
+	_, err = sales.Mkdir(t.Context(), "sub")
+	require.NoError(t, err)
 	require.ErrorIs(t, create(t, v, "teams/x.txt", "no"), syscall.EROFS)
 	require.NoError(t, create(t, v, "teams/sales/y.txt", "yes"))
 	b.has("shared/teams/sales/y.txt", "yes")
@@ -352,4 +358,31 @@ func TestTokenReadOnlyAsked(t *testing.T) {
 	require.True(t, st.ReadOnly)
 	require.True(t, b.session().ReadOnly)
 	require.ErrorIs(t, create(t, v, "x.txt", "no"), syscall.EROFS)
+}
+
+// A rule's folder that the bucket has nothing in yet is there, empty, and can be used.
+func TestMountSharedEmptyRuleFolder(t *testing.T) {
+	b := sharedSetup(t, fakeserver.SharedRule{Folder: "teams/sales/", Write: true})
+	v, _ := b.run()
+	n, err := v.Lookup(t.Context(), "teams/sales")
+	require.NoError(t, err)
+	require.True(t, n.IsDir())
+	list, err := n.List(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, list)
+	require.NoError(t, create(t, v, "teams/sales/first.txt", "1"))
+	b.has("shared/teams/sales/first.txt", "1")
+}
+
+// What a short session transferred is reported when it ends, before it is closed.
+func TestSharedSessionLastReport(t *testing.T) {
+	b := sharedSetup(t)
+	v, over := b.run()
+	require.NoError(t, create(t, v, "a.txt", "12345"))
+	b.has("shared/a.txt", "12345")
+	require.NoError(t, Unmount(t.Context(), b.key, false, func(*Status) {}))
+	require.NoError(t, <-over)
+	s := b.session()
+	require.True(t, s.Closed)
+	require.Equal(t, int64(5), s.Written)
 }

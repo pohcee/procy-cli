@@ -33,3 +33,13 @@ func TestRulesLeading(t *testing.T) {
 	require.False(t, ok)
 	require.False(t, Rules{{Folder: "x/"}}.AnyWrite())
 }
+
+func TestRulesOnly(t *testing.T) {
+	rs := Rules{{Folder: "teams/sales/", Write: true}, {Folder: "public/"}, {Folder: "public/x/", Write: true}}
+	require.True(t, rs.Only("teams/sales"))
+	require.False(t, rs.Only("teams"))
+	require.False(t, rs.Only("teams/sales/a"))
+	require.True(t, rs.Only("public"))
+	require.False(t, rs.Only("public/x"), "public/ is around it")
+	require.False(t, Rules{{Folder: ""}}.Only(""))
+}
