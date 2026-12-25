@@ -393,9 +393,9 @@ func (r *Remote) SetTime(ctx context.Context, path string, mtime int64, x *remot
 		r.note(o)
 		return nil, changed()
 	}
-	// SetMTime's precondition is the metageneration only, which a new generation also starts at: a write by somebody
-	// else between the Stat and this gets our time (it is noticed below). TODO: ifGenerationMatch, once gcs has it.
-	n, err := r.c.SetMTime(sure(ctx), name, o.Metageneration, time.Unix(0, mtime))
+	// Both the generation and the metageneration must still be the ones just read, so a write by somebody else
+	// between the Stat and this never gets our time.
+	n, err := r.c.SetMTimeIf(sure(ctx), name, o.Generation, o.Metageneration, time.Unix(0, mtime))
 	if err != nil {
 		return nil, fail(err)
 	}

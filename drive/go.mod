@@ -23,4 +23,4 @@ require (
 require github.com/pohcee/procy-server/share/storage v0.1.0
 
 // TEMP: until share/storage is tagged
-replace github.com/pohcee/procy-server/share/storage => /home/jason/code/procy/.worktrees/storage-gcs/share/storage
+replace github.com/pohcee/procy-server/share/storage => /home/jason/code/procy/.worktrees/gcs-server/share/storage
