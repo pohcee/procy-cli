@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -202,6 +203,14 @@ func answer(ctx context.Context, asker remote.Asker, m *message) (*message, erro
 	return a, nil
 }
 
+// ErrNoAnswer is Unmount's answer when the drive's program says nothing for long: it is stuck, and the command doesn't
+// wait for it forever.
+var ErrNoAnswer = errors.New("the drive's program doesn't answer")
+
+// unmountSilence is how long Unmount waits for a word of the drive's program: while it saves it tells how much is left
+// every 700ms, and an unmount takes some seconds at most.
+var unmountSilence = 2 * time.Minute
+
 // Unmount ends a drive. Unless now is set it first waits for all to be saved; tell hears how much is left.
 func Unmount(ctx context.Context, key string, now bool, tell func(*Status)) error {
 	l, err := dial(key)
@@ -216,9 +225,13 @@ func Unmount(ctx context.Context, key string, now bool, tell func(*Status)) erro
 	}
 	for {
 		var m message
+		_ = l.c.SetReadDeadline(time.Now().Add(unmountSilence))
 		if err := l.dec.Decode(&m); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return ErrNoAnswer
 			}
 			return nil // it ended, as it should
 		}

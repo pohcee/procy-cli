@@ -386,3 +386,56 @@ func TestSharedSessionLastReport(t *testing.T) {
 	require.True(t, s.Closed)
 	require.Equal(t, int64(5), s.Written)
 }
+
+// An unmount that waits for the saves doesn't wait for a file that the person may not save any more (a rule was removed
+// after it was written): the drive is unmounted, and the file stays on this computer.
+func TestUnmountDoesntWaitForRefusedSaves(t *testing.T) {
+	b := sharedSetup(t)
+	v, over := b.run()
+	h, err := v.Root().Create(t.Context(), "open.txt", vfs.Mode{Write: true})
+	require.NoError(t, err)
+	b.change(func(sh *fakeserver.Shared) { sh.Rules = []fakeserver.SharedRule{{Folder: "", Write: false}} })
+	b.tokens()
+	_, err = h.WriteAt(t.Context(), []byte("written"), 0)
+	require.NoError(t, err)
+	h.Close()
+	b.screen.has(t, "open.txt", "Read only")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, Unmount(ctx, b.key, false, func(*Status) {}))
+	require.NoError(t, <-over)
+	require.True(t, b.session().Closed)
+	require.Equal(t, 1, Left(b.key), "what wasn't saved stays")
+}
+
+// A drive's program that is stuck doesn't hold up procy unmount for ever.
+func TestUnmountOfAStuckDrive(t *testing.T) {
+	dir, err := os.MkdirTemp("", "procy")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("PROCY_DRIVES_DIR", dir)
+	key := "0123456789ab"
+	at, err := Dir(key)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(at, 0o700))
+	l, err := listen(at)
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+	heard := make(chan struct{})
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = c.Read(make([]byte, 100)) // the request, and then nothing
+		close(heard)
+		<-t.Context().Done()
+	}()
+	was := unmountSilence
+	unmountSilence = 300 * time.Millisecond
+	t.Cleanup(func() { unmountSilence = was })
+	require.ErrorIs(t, Unmount(t.Context(), key, false, func(*Status) {}), ErrNoAnswer)
+	<-heard
+}

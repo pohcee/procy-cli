@@ -439,6 +439,13 @@ func (m *mounted) flush(e *ending) (now *ending, _ error) {
 	for {
 		select {
 		case err := <-over:
+			if errors.Is(err, cache.ErrRefused) {
+				// Waiting doesn't save them (the person may only read their folder now): they stay on this computer, and
+				// the command says so.
+				n, _ := m.v.Cache().Unsaved()
+				m.log.Warn("files that are refused aren't waited for", "files", n)
+				return nil, nil
+			}
 			return nil, err
 		case <-tick.C:
 			e.tell(m.status())

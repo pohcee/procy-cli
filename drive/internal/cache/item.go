@@ -41,6 +41,7 @@ type Item struct {
 	unqueued  bool // has changes, and no save is planned as a program is still writing
 	lastWrite time.Time
 	lastErr   error
+	failedAt  time.Time // of lastErr
 	told      bool // a person knows that it can't be saved
 	job       *job
 
@@ -79,6 +80,9 @@ var (
 
 	// ErrSaved: the file has no changes any more that the device doesn't have.
 	ErrSaved = errors.New("the file was saved just now")
+	// ErrRefused is Flush's answer when the files that aren't saved are refused by the device for good, such as in a folder
+	// that the person may only read now: waiting doesn't save them.
+	ErrRefused = errors.New("the files that aren't saved are refused")
 
 	errStopped = errors.New("not needed any more")
 	errUnsafe  = fmt.Errorf("the disk didn't take all of the file: %w", syscall.EIO)

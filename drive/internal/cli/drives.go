@@ -455,6 +455,9 @@ func (a *app) unmountOne(ctx context.Context, k *drive.Known, now, forget bool) 
 		if ctx.Err() != nil {
 			a.note("It stays mapped. To unmap it at once: procy unmount --now %s", k.Spec.Mount)
 		}
+		if errors.Is(err, drive.ErrNoAnswer) {
+			return fmt.Errorf("%w for long. It may still end by itself: see procy mounts", err)
+		}
 		if err != nil {
 			return err
 		}
