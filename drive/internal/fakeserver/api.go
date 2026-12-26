@@ -12,7 +12,8 @@ import (
 // API is the part of the server that isn't about drives.
 type API struct {
 	mu sync.Mutex
-	// Tokens are those that are good, with the organization each is for.
+	// Tokens are those that are good, with the organization each is for: bearer tokens, and "user:secret" of HTTP
+	// basic (an API token, bound to one organization).
 	Tokens      map[string]string
 	Orgs        []map[string]string
 	Devices     map[string][]map[string]string // by organization
@@ -55,6 +56,9 @@ func (s *Server) API() *API {
 		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []any{map[string]string{"code": code, "title": title}}})
 	}
 	org := func(r *http.Request) string {
+		if user, secret, ok := r.BasicAuth(); ok {
+			return a.Tokens[user+":"+secret]
+		}
 		return a.Tokens[strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")]
 	}
 	handle := func(path string, public bool, f func(w http.ResponseWriter, r *http.Request, org string)) {
