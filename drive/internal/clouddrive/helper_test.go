@@ -98,7 +98,10 @@ func start(t *testing.T, change func(*Env)) *run {
 		for sc.Scan() {
 			var m storage.HelperMessage
 			if json.Unmarshal(sc.Bytes(), &m) == nil && m.Type == storage.HelperStatus && m.Status != nil {
-				r.status <- *m.Status
+				select {
+				case r.status <- *m.Status:
+				default: // nobody waits for statuses: the helper mustn't stop at its next line
+				}
 			}
 		}
 	}()
@@ -108,7 +111,7 @@ func start(t *testing.T, change func(*Env)) *run {
 		select {
 		case <-r.done:
 		case <-time.After(20 * time.Second):
-			t.Error("the helper didn't end")
+			t.Errorf("the helper didn't end; its goroutines:\n%s", dump(t))
 		}
 	})
 	return r

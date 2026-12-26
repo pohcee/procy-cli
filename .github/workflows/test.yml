@@ -38,9 +38,37 @@ jobs:
         run: go vet ./... && GOOS=windows go vet ./... && GOOS=darwin go vet ./... && GOOS=freebsd go vet ./...
       - name: Drives, also real ones
         working-directory: drive
-        run: go test -race -v ./...
+        timeout-minutes: 20
+        # A test process that serves a FUSE mount and waits for it itself can't even end: go test then waits for ever,
+        # and shows nothing of it (the output of each package comes when it is over). -timeout makes the process print
+        # its goroutines; if it still can't end a minute later, the FUSE connections are cut, so that it can, and go
+        # test shows what it printed. Tests with real mounts write their dumps to PROCY_TEST_DUMPS.
+        run: |
+          go test -race -v -timeout 15m ./... &
+          tests=$!
+          (
+            sleep 1020
+            echo "::error::the tests still run after 17 minutes; the FUSE connections are cut"
+            for c in /sys/fs/fuse/connections/*/abort; do if [ -e "$c" ]; then echo 1 | sudo tee "$c" >/dev/null; fi; done
+          ) &
+          cut=$!
+          status=0
+          wait "$tests" || status=$?
+          kill "$cut" 2>/dev/null || true
+          exit "$status"
         env:
           PROCY_TEST_MOUNT: '1'
+          PROCY_TEST_DUMPS: ${{ runner.temp }}/dumps
+      - name: What hung
+        if: failure() || cancelled()
+        working-directory: drive
+        run: |
+          mount | grep -i fuse || true
+          for d in "$RUNNER_TEMP"/dumps/*.txt; do if [ -e "$d" ]; then echo "==== $d"; cat "$d"; fi; done
+          for p in $(pgrep -f '\.test( |$)' || true); do
+            echo "==== $p $(tr '\0' ' ' < "/proc/$p/cmdline")"
+            sudo sh -c "for t in /proc/$p/task/*; do echo \$t; cat \$t/stack; done" || true
+          done
       - name: Files of a release
         run: drive/build.sh 0.0.0-test "$RUNNER_TEMP/release"
 
