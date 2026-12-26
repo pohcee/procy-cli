@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -202,4 +203,40 @@ func TestDriveDeviceRefuses(t *testing.T) {
 	}
 	other := errors.New("there is no folder /data")
 	require.Equal(t, other, driveRefusal(other, "nas", "linux"))
+}
+
+// A drive of shared storage that ended (an administrator ended it, or moved shared storage) says why in procy mounts,
+// for a day, also when nothing of it is left.
+func TestMountsTellWhySharedEnded(t *testing.T) {
+	s, _ := setup(t)
+	signIn(t, s)
+	spec := &drive.Spec{Auth: auth.Auth{Host: s.URL}, Mount: "here"}
+	spec.SetShared()
+	require.NoError(t, spec.Save())
+	dir, err := drive.Dir(spec.Key())
+	require.NoError(t, err)
+	why := "The drive here was unmapped. An administrator moved shared storage to another place. Mount it again: procy mount shared"
+	write := func(at time.Time) {
+		b, err := json.Marshal([]cache.Notice{{Kind: "ended", Path: "here",
+			Err: "An administrator moved shared storage to another place. Mount it again: procy mount shared", At: at}})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "notices.json"), b, 0o600))
+	}
+	write(time.Now().Add(-time.Hour))
+	out := ok(t, "mounts")
+	require.Contains(t, out, "not mapped")
+	require.Contains(t, out, why)
+	write(time.Now().Add(-48 * time.Hour))
+	require.Equal(t, "No drives are mapped.\n", ok(t, "mounts"))
+}
+
+// procy mounts says that shared storage is full while it is.
+func TestMountsTellFull(t *testing.T) {
+	var out bytes.Buffer
+	a := &app{out: &out}
+	spec := &drive.Spec{Mount: "/home/me/shared"}
+	spec.SetShared()
+	a.mountDetails(&drive.Known{Spec: spec, Running: true, Status: &drive.Status{State: remote.Connected,
+		Note: "Shared storage is full: it is over its size limit."}})
+	require.Contains(t, out.String(), "/home/me/shared: Shared storage is full: it is over its size limit.")
 }

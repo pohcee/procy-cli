@@ -33,6 +33,13 @@ type Login struct {
 	Notice   io.Writer
 }
 
+// APIToken tells whether Resolve signs in with an API token (PROCY_CREDENTIALS, PROCY_TOKEN or a profile), which is
+// bound to one organization, rather than with the session of procy login.
+func APIToken(c auth.Choice) bool {
+	token, _ := auth.EnvToken()
+	return auth.Credentials() != "" || token != "" || cmp.Or(c.Profile, os.Getenv("PROCY_PROFILE")) != ""
+}
+
 // Resolve finds the sign-in. stderr gets warnings, and what is said while requests are tried again.
 func Resolve(ctx context.Context, c auth.Choice, stderr io.Writer) (*Login, error) {
 	hostArg := cmp.Or(c.Host, os.Getenv("PROCY_HOST_ARG"))

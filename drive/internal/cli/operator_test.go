@@ -3,9 +3,11 @@ package cli
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pohcee/procy-cli/drive/internal/auth"
 	"github.com/pohcee/procy-cli/drive/internal/fakeserver"
 )
 
@@ -87,4 +89,50 @@ func TestOperatorNotOperator(t *testing.T) {
 	fails(t, "needs a newer Procy server", "operator", "requests")
 	require.Contains(t, ok(t, "help", "operator"), "desktop-recordings on|off")
 	require.True(t, strings.Contains(ok(t, "help"), "operator org show"))
+}
+
+// An operator signed in with procy login: the session is the organization _system's.
+func TestOperatorSessionInSystem(t *testing.T) {
+	s, api := setup(t)
+	_, err := auth.SaveSession(&auth.Session{Host: s.URL, Token: "operator-session", Username: "op", Org: "_system", Default: "_system",
+		Expires: time.Now().Add(time.Hour).Unix()})
+	require.NoError(t, err)
+	api.Change(func() {
+		api.Tokens["operator-session"] = "_system"
+		api.Orgs = []map[string]string{{"id": "_system", "name": "_system"}}
+		api.Operator = fakeserver.NewOperator()
+	})
+	require.Contains(t, ok(t, "operator", "requests"), "No open requests.")
+	t.Setenv("PROCY_ORG", "First") // the operator API is _system's whatever organization is chosen
+	require.Contains(t, ok(t, "operator", "requests"), "No open requests.")
+}
+
+// An API token of an operator (made in _system) is bound to _system: PROCY_CREDENTIALS, PROCY_TOKEN and a profile
+// work, without a session.
+func TestOperatorAPIToken(t *testing.T) {
+	s, api := setup(t)
+	api.Change(func() {
+		api.Tokens["op:secret"] = "_system" // HTTP basic
+		api.Tokens["op-bearer"] = "_system"
+		api.Tokens["user:secret"] = "o1"
+		api.Operator = fakeserver.NewOperator()
+	})
+	t.Setenv("PROCY_HOST", s.URL)
+	t.Setenv("PROCY_CREDENTIALS", "op:secret")
+	require.Contains(t, ok(t, "operator", "requests"), "No open requests.")
+	require.Contains(t, ok(t, "operator", "org", "set", "o1", "desktop-recordings", "off"), "desktop-recordings is off for First.")
+
+	// a token of another organization isn't an operator's
+	t.Setenv("PROCY_CREDENTIALS", "user:secret")
+	fails(t, "Only Procy's operators", "operator", "requests")
+	fails(t, "Only Procy's operators", "operator", "org", "show", "o1")
+	// PROCY_ORG with an API token is refused, as for every command
+	t.Setenv("PROCY_CREDENTIALS", "op:secret")
+	t.Setenv("PROCY_ORG", "o1")
+	fails(t, "needs a session", "operator", "requests")
+	t.Setenv("PROCY_ORG", "")
+
+	t.Setenv("PROCY_CREDENTIALS", "")
+	t.Setenv("PROCY_TOKEN", "op-bearer")
+	require.Contains(t, ok(t, "operator", "requests"), "No open requests.")
 }

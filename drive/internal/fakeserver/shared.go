@@ -4,20 +4,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 )
 
 // Shared is the organization's shared storage of the fake server (the routes /shared-storage...). A test changes it
 // with API.Change.
 type Shared struct {
-	Enabled  bool
-	Name     string
-	Place    string // "procy" or "location"
-	Access   string // my_access: write, read or none
-	Bucket   string
-	Root     string
-	Rules    []SharedRule
-	Full     bool
+	Enabled bool
+	Name    string
+	Place   string // "procy" or "location"
+	Access  string // my_access: write, read or none
+	Bucket  string
+	Root    string
+	Rules   []SharedRule
+	Full    bool // Procy storage is over its limit
+	// Old is a server before storage_full (procy-server 0.45.0): while Full, every token is read only, and the answer
+	// has no storage_full.
+	Old      bool
 	Lifetime time.Duration // of tokens; default 15 minutes
 	// Refuse answers POST /shared-storage/token with this status and code, such as 403 no_access.
 	Refuse     int
@@ -39,11 +43,13 @@ type SharedSession struct {
 	Computer string `json:"computer"`
 	Mount    string `json:"mount"`
 	ReadOnly bool   `json:"read_only"`
-	Written  int64  `json:"bytes_written"`
-	Read     int64  `json:"bytes_read"`
-	Reports  int    `json:"-"` // heartbeats
-	Ended    bool   `json:"-"` // an administrator disconnected it: 410
-	Closed   bool   `json:"-"` // the computer closed it
+	// Capabilities are what the computer said it can do, such as storage_full.
+	Capabilities []string `json:"capabilities"`
+	Written      int64    `json:"bytes_written"`
+	Read         int64    `json:"bytes_read"`
+	Reports      int      `json:"-"` // heartbeats
+	Ended        bool     `json:"-"` // an administrator disconnected it: 410
+	Closed       bool     `json:"-"` // the computer closed it
 }
 
 // NewShared is shared storage that is on, where the person may change everything.
@@ -139,15 +145,21 @@ func (a *API) sharedRoutes(handle func(path string, public bool, f func(w http.R
 		if lifetime == 0 {
 			lifetime = 15 * time.Minute
 		}
+		// while full, a session that refuses new data itself (storage_full) keeps write access, so that files can be deleted
+		readOnly := in.ReadOnly || sh.Full && (sh.Old || !slices.Contains(s.Capabilities, "storage_full"))
 		rules := []SharedRule{}
 		for _, x := range sh.Rules {
-			x.Write = x.Write && !in.ReadOnly && !sh.Full
+			x.Write = x.Write && !readOnly
 			rules = append(rules, x)
 		}
 		sh.Tokens++
-		answer(w, map[string]any{
+		out := map[string]any{
 			"bucket": sh.Bucket, "root": sh.Root, "token": fmt.Sprintf("shared-token-%d", sh.Tokens),
 			"expires_at": time.Now().Add(lifetime).UTC().Format(time.RFC3339Nano), "rules": rules, "full": sh.Full,
-		})
+		}
+		if !sh.Old {
+			out["storage_full"] = sh.Full
+		}
+		answer(w, out)
 	})
 }

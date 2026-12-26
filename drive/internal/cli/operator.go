@@ -118,7 +118,13 @@ func (a *app) operator(ctx context.Context, p *params) error {
 // operatorLogin signs in to the organization of the operators.
 func (a *app) operatorLogin(ctx context.Context) (*people.Login, error) {
 	choice := a.choice
-	choice.Org = "_system" // the operator API is only there; --org names the organization in the command instead
+	// The operator API is only in _system: a session switches there (--org names the organization in the command
+	// instead). An API token is bound to its organization, so it is sent as it is: the server refuses one that isn't an
+	// operator's (errNotOperator), as it refuses a session of a member of _system who isn't an administrator.
+	choice.Org = "_system"
+	if people.APIToken(choice) {
+		choice.Org = ""
+	}
 	l, err := people.Resolve(ctx, choice, a.err)
 	var f *people.Fail
 	if errors.As(err, &f) && strings.Contains(f.Message, "not a member of an organization") {
@@ -141,8 +147,8 @@ func (a *app) operatorCall(ctx context.Context, l *people.Login, method, endpoin
 	switch {
 	case answer.Status == http.StatusForbidden:
 		return nil, errNotOperator
-	case answer.Status == http.StatusNotFound && strings.HasPrefix(endpoint, "/operator/organizations") && answer.ErrorText() == "not found":
-		return nil, errNotOperator // outside _system the operator API isn't there
+	case answer.Status == http.StatusNotFound && strings.HasPrefix(endpoint, "/operator/") && answer.ErrorText() == "not found":
+		return nil, errNotOperator // outside _system the operator API isn't there (an API token of another organization)
 	case answer.RouteMissing():
 		return nil, people.Failf("%s has no features that operators turn on (it needs a newer Procy server).", l.Host)
 	}
