@@ -540,7 +540,7 @@ func (a *app) mounts(_ context.Context, p *params) error {
 	}
 	shown := all[:0]
 	for _, k := range all {
-		if k.Running || k.Left > 0 || k.Spec.AtLogin || drive.Dead(k.Spec) {
+		if k.Running || k.Left > 0 || k.Spec.AtLogin || drive.Dead(k.Spec) || drive.EndedLately(&k) {
 			shown = append(shown, k)
 		}
 	}
@@ -559,21 +559,29 @@ func (a *app) mounts(_ context.Context, p *params) error {
 	if err := w.Flush(); err != nil {
 		return err
 	}
-	for _, k := range shown {
-		if k.Status != nil && k.Status.Error != "" {
-			a.say("\n%s: %s", k.Spec.Mount, remote.Plain(k.Status.Error))
-			if k.Status.State == remote.Stopped {
-				a.say("To connect it: procy mount %s %s", quote(k.Spec.Source), quote(k.Spec.Mount))
-			}
-		}
-		a.others(k.Others, k.Spec)
-		for _, n := range k.Notices {
-			if time.Since(n.At) < 7*24*time.Hour {
-				a.say("\n%s, %s: %s", k.Spec.Mount, n.At.Local().Format("2006-01-02 15:04"), drive.Explain(n))
-			}
-		}
+	for i := range shown {
+		a.mountDetails(&shown[i])
 	}
 	return nil
+}
+
+// mountDetails says what there is to know about a drive of procy mounts, below the table.
+func (a *app) mountDetails(k *drive.Known) {
+	if k.Status != nil && k.Status.Error != "" {
+		a.say("\n%s: %s", k.Spec.Mount, remote.Plain(k.Status.Error))
+		if k.Status.State == remote.Stopped {
+			a.say("To connect it: procy mount %s %s", quote(k.Spec.Source), quote(k.Spec.Mount))
+		}
+	}
+	if k.Status != nil && k.Status.Note != "" {
+		a.say("\n%s: %s", k.Spec.Mount, remote.Plain(k.Status.Note))
+	}
+	a.others(k.Others, k.Spec)
+	for _, n := range k.Notices {
+		if time.Since(n.At) < 7*24*time.Hour {
+			a.say("\n%s, %s: %s", k.Spec.Mount, n.At.Local().Format("2006-01-02 15:04"), drive.Explain(n))
+		}
+	}
 }
 
 func (a *app) mountsJSON(all []drive.Known) error {

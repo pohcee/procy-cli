@@ -222,6 +222,16 @@ func look(key string, spec *Spec) Known {
 	return k
 }
 
+// EndedLately tells whether a drive of shared storage that doesn't run ended in the last day (an administrator ended
+// it, or moved shared storage), as its last notice says. Nobody may have seen the notice when it came.
+func EndedLately(k *Known) bool {
+	if k.Running || len(k.Notices) == 0 {
+		return false
+	}
+	n := k.Notices[len(k.Notices)-1]
+	return n.Kind == noticeEnded && time.Since(n.At) < 24*time.Hour
+}
+
 // Running tells whether the program of a drive runs.
 func Running(key string) bool {
 	dir, err := Dir(key)
