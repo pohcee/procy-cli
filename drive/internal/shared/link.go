@@ -19,6 +19,7 @@ import (
 	"github.com/pohcee/procy-cli/drive/internal/api"
 	"github.com/pohcee/procy-cli/drive/internal/gcsremote"
 	"github.com/pohcee/procy-cli/drive/internal/remote"
+	"github.com/pohcee/procy-cli/drive/internal/vfs"
 )
 
 // Options of New.
@@ -61,8 +62,18 @@ type token struct {
 	Token     string    `json:"token"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Rules     Rules     `json:"rules"`
-	Full      bool      `json:"full"`
+	Full      bool      `json:"full"` // Procy storage is over its limit
+	// StorageFull (procy-server 0.45.0, for a session with the capability storage_full): Procy storage is full, and the
+	// token can still delete. New data is refused here. Without it (an older server) a token of full storage is read only.
+	StorageFull bool `json:"storage_full"`
 }
+
+// full tells whether nothing new may be written.
+func (t token) full() bool { return t.Full || t.StorageFull }
+
+// fullReadOnly tells whether the token is read only because storage is full (an older server): the drive says that it
+// is full, not read only.
+func (t token) fullReadOnly() bool { return t.Full && !t.StorageFull }
 
 // Link is shared storage for the drive: the remote of its vfs, and how it is connected, as remote.Client is for a
 // device's folder. Its tokens come from the server, with the person's rules; it opens a session there, reports with
@@ -146,7 +157,7 @@ func (l *Link) next(t token) time.Duration {
 	if l.o.Quick {
 		return 200 * time.Millisecond
 	}
-	if t.Full {
+	if t.full() {
 		return 2 * time.Minute
 	}
 	return max(time.Until(t.ExpiresAt)-3*time.Minute, 30*time.Second)
@@ -243,7 +254,8 @@ func (l *Link) refresh(ctx context.Context) (time.Duration, error) {
 			ID string `json:"id"`
 		}
 		err = s.Do(ctx, http.MethodPost, "/shared-storage/sessions",
-			map[string]any{"computer": l.o.Computer, "mount": l.o.Mount, "read_only": l.o.ReadOnly}, &opened)
+			map[string]any{"computer": l.o.Computer, "mount": l.o.Mount, "read_only": l.o.ReadOnly,
+				"capabilities": []string{"storage_full"}}, &opened)
 		if err == nil && opened.ID == "" {
 			err = errors.New("the server answered no session")
 		}
@@ -323,7 +335,7 @@ func (l *Link) take(t token) error {
 	}
 	info := remote.Info{
 		Account: "gs://" + t.Bucket + "/" + t.Root, Encrypted: true, CaseSensitive: true,
-		ReadOnly: l.o.ReadOnly || !t.Full && !t.Rules.AnyWrite(),
+		ReadOnly: l.o.ReadOnly || !t.fullReadOnly() && !t.Rules.AnyWrite(),
 	}
 	if l.o.Check != nil {
 		if err := l.o.Check(&info); err != nil {
@@ -458,27 +470,48 @@ func (l *Link) now() (*gcsremote.Remote, token, error) {
 	return l.r, l.tok, nil
 }
 
-// mayChange is nil if the person may change path now; else what a program is told.
-func (l *Link) mayChange(t token, path string) error {
+// mayChange is nil if the person may change path now as c does; else what a program is told. While storage is full,
+// only new data is refused, so that people can delete files to make room; with an older server everything is.
+func (l *Link) mayChange(t token, path string, c vfs.Change) error {
 	switch {
 	case l.o.ReadOnly:
 		return &remote.Error{Code: remote.CodeReadOnly, Message: "Read only: shared storage was mounted read only."}
-	case t.Full:
+	case t.fullReadOnly():
 		return &remote.Error{Code: remote.CodeNoSpace, Message: msgFull}
 	case !t.Rules.Writable(path):
 		return &remote.Error{Code: remote.CodeReadOnly, Message: msgReadOnly}
+	case t.StorageFull && c == vfs.ChangeWrite:
+		return &remote.Error{Code: remote.CodeNoSpace, Message: msgFull}
 	}
 	return nil
 }
 
+// readOnly is how path is shown: read only if the person may not change it, but for full storage, which is told
+// otherwise.
+func (l *Link) readOnly(t token, path string) bool {
+	return !t.fullReadOnly() && l.mayChange(t, path, vfs.ChangeRemove) != nil
+}
+
+// Note says that shared storage is full, or is "".
+func (l *Link) Note() string {
+	_, t, err := l.now()
+	switch {
+	case err != nil || !t.full():
+		return ""
+	case t.StorageFull && !l.o.ReadOnly && t.Rules.AnyWrite():
+		return msgFull + " Deleting files makes room."
+	}
+	return msgFull
+}
+
 // WriteCheck tells programs at once that they may not change a path: syscall.EROFS for a folder that the person may
-// only read, syscall.ENOSPC while shared storage is full.
-func (l *Link) WriteCheck(path string) error {
+// only read, syscall.ENOSPC for new data while shared storage is full.
+func (l *Link) WriteCheck(path string, c vfs.Change) error {
 	_, t, err := l.now()
 	if err != nil {
 		return nil //nolint:nilerr // not known yet: the save says it
 	}
-	switch remote.Code(l.mayChange(t, path)) {
+	switch remote.Code(l.mayChange(t, path, c)) {
 	case remote.CodeNoSpace:
 		return syscall.ENOSPC
 	case remote.CodeReadOnly:
@@ -503,12 +536,12 @@ func (l *Link) Stat(ctx context.Context, path string) (*remote.Entry, error) {
 		return nil, err
 	}
 	if t.Rules.Only(path) { // the token reaches what is in it, not the name of the folder itself
-		return &remote.Entry{Name: base(path), Dir: true, MTime: l.born, ReadOnly: l.mayChange(t, child(path, "x")) != nil && !t.Full}, nil
+		return &remote.Entry{Name: base(path), Dir: true, MTime: l.born, ReadOnly: l.readOnly(t, child(path, "x"))}, nil
 	}
 	if t.Rules.Readable(path) {
 		e, err := r.Stat(ctx, path)
 		if e != nil {
-			e.ReadOnly = e.ReadOnly || l.mayChange(t, path) != nil && !t.Full
+			e.ReadOnly = e.ReadOnly || l.readOnly(t, path)
 		}
 		return e, err
 	}
@@ -531,7 +564,7 @@ func (l *Link) List(ctx context.Context, path string) ([]remote.Entry, error) {
 			return []remote.Entry{}, nil // a folder of a rule that has nothing yet
 		}
 		for i := range all {
-			all[i].ReadOnly = all[i].ReadOnly || l.mayChange(t, child(path, all[i].Name)) != nil && !t.Full
+			all[i].ReadOnly = all[i].ReadOnly || l.readOnly(t, child(path, all[i].Name))
 		}
 		return all, err
 	}
@@ -541,7 +574,7 @@ func (l *Link) List(ctx context.Context, path string) ([]remote.Entry, error) {
 	}
 	all := make([]remote.Entry, 0, len(names))
 	for _, name := range names {
-		ro := !t.Rules.Readable(child(path, name)) || l.mayChange(t, child(path, name)+"/x") != nil && !t.Full
+		ro := !t.Rules.Readable(child(path, name)) || l.readOnly(t, child(path, name)+"/x")
 		all = append(all, remote.Entry{Name: name, Dir: true, MTime: l.born, ReadOnly: ro})
 	}
 	return all, nil
@@ -565,7 +598,7 @@ func (l *Link) Put(ctx context.Context, path string, size, mtime int64, x *remot
 	if err != nil {
 		return nil, err
 	}
-	if err := l.mayChange(t, path); err != nil {
+	if err := l.mayChange(t, path, vfs.ChangeWrite); err != nil {
 		return nil, err
 	}
 	return r.Put(ctx, path, size, mtime, x, from)
@@ -577,7 +610,7 @@ func (l *Link) SetTime(ctx context.Context, path string, mtime int64, x *remote.
 	if err != nil {
 		return nil, err
 	}
-	if err := l.mayChange(t, path); err != nil {
+	if err := l.mayChange(t, path, vfs.ChangeWrite); err != nil {
 		return nil, err
 	}
 	return r.SetTime(ctx, path, mtime, x)
@@ -589,7 +622,7 @@ func (l *Link) Mkdir(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	if err := l.mayChange(t, path); err != nil {
+	if err := l.mayChange(t, path, vfs.ChangeWrite); err != nil {
 		return err
 	}
 	if t.Rules.Only(path) {
@@ -604,7 +637,7 @@ func (l *Link) Remove(ctx context.Context, path string, dir bool) error {
 	if err != nil {
 		return err
 	}
-	if err := l.mayChange(t, path); err != nil {
+	if err := l.mayChange(t, path, vfs.ChangeRemove); err != nil {
 		return err
 	}
 	return r.Remove(ctx, path, dir)
@@ -616,7 +649,7 @@ func (l *Link) RemoveIf(ctx context.Context, path string, x *remote.Expect) erro
 	if err != nil {
 		return err
 	}
-	if err := l.mayChange(t, path); err != nil {
+	if err := l.mayChange(t, path, vfs.ChangeRemove); err != nil {
 		return err
 	}
 	return r.RemoveIf(ctx, path, x)
@@ -628,7 +661,7 @@ func (l *Link) Rename(ctx context.Context, from, to string, replace bool, x *rem
 	if err != nil {
 		return nil, err
 	}
-	if err := cmpErr(l.mayChange(t, from), l.mayChange(t, to)); err != nil {
+	if err := cmpErr(l.mayChange(t, from, vfs.ChangeRename), l.mayChange(t, to, vfs.ChangeRename)); err != nil {
 		return nil, err
 	}
 	return r.Rename(ctx, from, to, replace, x)

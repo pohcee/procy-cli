@@ -64,7 +64,12 @@ type link interface {
 type ender interface{ Ended() <-chan struct{} }
 
 // writeChecker is a link that refuses some changes at once (shared storage: folders that may only be read).
-type writeChecker interface{ WriteCheck(path string) error }
+type writeChecker interface {
+	WriteCheck(path string, c vfs.Change) error
+}
+
+// noter is a client that says how it is while connected, such as shared storage that is full.
+type noter interface{ Note() string }
 
 type mounted struct {
 	spec   *Spec
@@ -342,7 +347,7 @@ func (m *mounted) serve(ctx context.Context, info *remote.Info) error {
 	if m.spec.CacheMax > 0 {
 		settings.MaxSize = m.spec.CacheMax
 	}
-	var check func(string) error
+	var check func(string, vfs.Change) error
 	if c, ok := m.client.(writeChecker); ok {
 		check = c.WriteCheck
 	}
@@ -511,6 +516,9 @@ func (m *mounted) status() *Status {
 		st.ReadOnly, st.Encrypted = s.Info.ReadOnly, s.Info.Encrypted
 		if s.Err != nil && s.Phase != remote.Connected {
 			st.Error = remote.Plain(m.words(s.Err).Error())
+		}
+		if n, ok := m.client.(noter); ok && s.Phase == remote.Connected {
+			st.Note = n.Note()
 		}
 	}
 	if m.v != nil {

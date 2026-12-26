@@ -23,6 +23,7 @@ type Status struct {
 	ReadOnly     bool            `json:"read_only"`
 	Encrypted    bool            `json:"encrypted"`
 	Error        string          `json:"error,omitempty"`
+	Note         string          `json:"note,omitempty"` // how it is while connected, such as shared storage that is full
 	UnsavedFiles int             `json:"unsaved_files"`
 	UnsavedBytes int64           `json:"unsaved_bytes"`
 	Pending      []cache.Pending `json:"pending,omitempty"` // the first of them

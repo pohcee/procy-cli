@@ -24,6 +24,16 @@ type Remote interface {
 	Space(ctx context.Context) (total, free int64, err error)
 }
 
+// Change is what a change of a path is, for Options.WriteCheck.
+type Change int
+
+// The changes.
+const (
+	ChangeWrite  Change = iota // new data: a file is made, opened to write, or its time set; a folder is made
+	ChangeRemove               // a file or folder is deleted
+	ChangeRename               // a file or folder is moved, or gets another name (asked for both paths)
+)
+
 // Options of New.
 type Options struct {
 	Cache cache.Options // its callbacks are called too
@@ -33,8 +43,9 @@ type Options struct {
 	WindowsNames bool
 	ReadOnly     bool
 	// WriteCheck may refuse a change of a path at once, with what programs get (such as syscall.EROFS for a folder
-	// that may only be read). It is asked each time, so it may change its mind.
-	WriteCheck func(path string) error
+	// that may only be read, or syscall.ENOSPC for new data while storage is full). It is asked each time, so it may
+	// change its mind.
+	WriteCheck func(path string, c Change) error
 	Fresh      time.Duration // how long a folder is believed to be as it was listed
 	Patience   time.Duration // how long MayRemove waits for a connection
 	Log        *slog.Logger

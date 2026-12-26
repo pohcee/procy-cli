@@ -68,6 +68,21 @@ func TestRealSharedDrive(t *testing.T) {
 	c.write("new.txt", "from here")
 	require.Eventually(t, func() bool { b, _, ok := f.Object("org/new.txt"); return ok && string(b) == "from here" }, 20*time.Second, 20*time.Millisecond)
 
+	// full: new data is refused, deleting makes room
+	c.api.Change(func() { c.api.Shared.Full = true })
+	require.Eventually(t, func() bool {
+		return os.WriteFile(c.path("full.txt"), []byte("no"), 0o600) != nil
+	}, 20*time.Second, 50*time.Millisecond, "new files are refused while full")
+	require.Contains(t, ok(t, "mounts"), "Shared storage is full")
+	require.NoError(t, os.Remove(c.path("new.txt")))
+	require.Eventually(t, func() bool { _, _, ok := f.Object("org/new.txt"); return !ok }, 20*time.Second, 20*time.Millisecond)
+	c.api.Change(func() { c.api.Shared.Full = false })
+	require.Eventually(t, func() bool {
+		return os.WriteFile(c.path("room.txt"), []byte("room again"), 0o600) == nil
+	}, 20*time.Second, 50*time.Millisecond, "writes work again")
+	require.Eventually(t, func() bool { b, _, ok := f.Object("org/room.txt"); return ok && string(b) == "room again" }, 20*time.Second, 20*time.Millisecond)
+	require.NotContains(t, ok(t, "mounts"), "Shared storage is full")
+
 	c.api.Change(func() { c.api.Shared.Rules = []fakeserver.SharedRule{{Folder: "", Write: false}} })
 	require.Eventually(t, func() bool {
 		err := os.WriteFile(c.path("later.txt"), []byte("no"), 0o600)

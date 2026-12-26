@@ -439,3 +439,73 @@ func TestUnmountOfAStuckDrive(t *testing.T) {
 	require.ErrorIs(t, Unmount(t.Context(), key, false, func(*Status) {}), ErrNoAnswer)
 	<-heard
 }
+
+// While Procy storage is full, a server that knows the capability storage_full keeps write access: files and folders
+// can be deleted, and renamed, to make room; new data is refused with "disk full". When there is room again, writes work
+// without a new mount.
+func TestStorageFullDeletes(t *testing.T) {
+	b := sharedSetup(t)
+	b.f.PutObject("shared/old.bin", []byte("old data"), time.Now())
+	b.f.PutObject("shared/keep.txt", []byte("keep"), time.Now())
+	b.f.PutObject("shared/dir/inner.txt", []byte("inner"), time.Now())
+	v, _ := b.run()
+	require.Equal(t, []string{"storage_full"}, b.session().Capabilities)
+	b.change(func(sh *fakeserver.Shared) { sh.Full = true })
+	b.tokens()
+
+	st, err := Ask(b.key)
+	require.NoError(t, err)
+	require.False(t, st.ReadOnly)
+	require.Contains(t, st.Note, "Shared storage is full")
+
+	require.ErrorIs(t, create(t, v, "new.txt", "x"), syscall.ENOSPC)
+	_, err = v.Root().Mkdir(t.Context(), "newdir")
+	require.ErrorIs(t, err, syscall.ENOSPC)
+	keep, err := v.Lookup(t.Context(), "keep.txt")
+	require.NoError(t, err)
+	require.False(t, keep.Attr().ReadOnly)
+	_, err = keep.Open(t.Context(), vfs.Mode{Write: true})
+	require.ErrorIs(t, err, syscall.ENOSPC)
+
+	require.NoError(t, v.Root().Remove(t.Context(), "old.bin"))
+	require.Eventually(t, func() bool { _, _, ok := b.f.Object("shared/old.bin"); return !ok }, 5*time.Second, 10*time.Millisecond)
+	dir, err := v.Lookup(t.Context(), "dir")
+	require.NoError(t, err)
+	require.NoError(t, dir.Remove(t.Context(), "inner.txt"))
+	require.NoError(t, v.Root().Remove(t.Context(), "dir"))
+	require.NoError(t, v.Root().Rename(t.Context(), "keep.txt", v.Root(), "kept.txt", false))
+	b.has("shared/kept.txt", "keep")
+
+	b.change(func(sh *fakeserver.Shared) { sh.Full = false })
+	b.tokens()
+	require.NoError(t, create(t, v, "new.txt", "room again"))
+	b.has("shared/new.txt", "room again")
+	st, err = Ask(b.key)
+	require.NoError(t, err)
+	require.Empty(t, st.Note)
+}
+
+// An older server, without storage_full, gives read-only tokens while Procy storage is full: nothing changes, as
+// before.
+func TestStorageFullOldServer(t *testing.T) {
+	b := sharedSetup(t)
+	b.f.PutObject("shared/old.bin", []byte("old data"), time.Now())
+	b.api.Shared.Old = true
+	v, _ := b.run()
+	b.change(func(sh *fakeserver.Shared) { sh.Full = true })
+	b.tokens()
+	st, err := Ask(b.key)
+	require.NoError(t, err)
+	require.False(t, st.ReadOnly)
+	require.Contains(t, st.Note, "Shared storage is full")
+	require.ErrorIs(t, create(t, v, "new.txt", "x"), syscall.ENOSPC)
+	require.ErrorIs(t, v.Root().Remove(t.Context(), "old.bin"), syscall.ENOSPC)
+	_, _, ok := b.f.Object("shared/old.bin")
+	require.True(t, ok)
+
+	b.change(func(sh *fakeserver.Shared) { sh.Full = false })
+	b.tokens()
+	require.NoError(t, v.Root().Remove(t.Context(), "old.bin"))
+	require.NoError(t, create(t, v, "new.txt", "room again"))
+	b.has("shared/new.txt", "room again")
+}
