@@ -4,6 +4,7 @@ package fuse
 
 import (
 	"context"
+	"syscall"
 
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
@@ -68,3 +69,10 @@ var _ fusefs.NodeFsyncer = (*File)(nil)
 
 // Fsync the file. It is safe on this computer then; the device gets it soon.
 func (f *File) Fsync(context.Context, *fuse.FsyncRequest) error { return translateError(f.n.Sync()) }
+
+var _ fusefs.NodePoller = (*File)(nil)
+
+// Poll: as FileHandle.Poll.
+func (f *File) Poll(context.Context, *fuse.PollRequest, *fuse.PollResponse) error {
+	return syscall.ENOSYS
+}

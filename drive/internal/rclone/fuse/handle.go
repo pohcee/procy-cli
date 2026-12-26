@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"syscall"
 
 	"bazil.org/fuse"
 	fusefs "bazil.org/fuse/fs"
@@ -54,4 +55,14 @@ var _ fusefs.HandleReleaser = (*FileHandle)(nil)
 func (fh *FileHandle) Release(context.Context, *fuse.ReleaseRequest) error {
 	fh.h.Close()
 	return nil
+}
+
+var _ fusefs.HandlePoller = (*FileHandle)(nil)
+
+// Poll says that the files of the mount can't be polled: the kernel then doesn't ask again (it takes them as always
+// ready). Without it, bazil answers each poll, and Go's runtime polls the files it opens (epoll, even for regular
+// files): every wait of a Go program that has a file of the mount open asks this program. A Go program that reads
+// its own mount (a test) can even stop for good: the thread that waits in epoll waits for this program's answer.
+func (fh *FileHandle) Poll(context.Context, *fuse.PollRequest, *fuse.PollResponse) error {
+	return syscall.ENOSYS
 }
