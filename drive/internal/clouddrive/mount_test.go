@@ -27,11 +27,12 @@ func TestRealMount(t *testing.T) {
 	r.f.PutObject("procy/there.txt", []byte("from the bucket"), time.Now())
 	r.config(storage.Drive{ID: "d1", Mount: where, SaveAfterS: 1}, storage.AccessDevice)
 	r.until("mounted", mounted)
-	b, err := os.ReadFile(filepath.Join(where, "there.txt"))
+	// Not os.ReadFile and os.WriteFile: see ownFile.
+	b, err := readOwn(filepath.Join(where, "there.txt"))
 	require.NoError(t, err)
 	require.Equal(t, "from the bucket", string(b))
 	require.NoError(t, os.MkdirAll(filepath.Join(where, "sub"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(where, "sub", "here.txt"), []byte("from this computer"), 0o644))
+	require.NoError(t, writeOwn(filepath.Join(where, "sub", "here.txt"), "from this computer"))
 	r.until("uploaded", func(s storage.DriveStatus) bool { return s.UnsavedN == 0 && s.UploadedB > 0 })
 	data, _, ok := r.f.Object("procy/sub/here.txt")
 	require.True(t, ok)
@@ -45,16 +46,18 @@ func TestRealMount(t *testing.T) {
 	}
 	r.done <- nil
 	require.False(t, isMounted(where), "unmounted")
-	_, err = os.ReadFile(filepath.Join(where, "there.txt"))
+	_, err = readOwn(filepath.Join(where, "there.txt"))
 	require.Error(t, err, "unmounted")
 }
 
 // guard keeps a test with a real mount from hanging the test run. This process serves the mount, so a request of its
 // own that isn't answered stops it for good: not even the end of the process gets past it (the kernel waits for an
 // answer that this process would give). If the test isn't over in time, the goroutines are logged, and the
-// connection to the kernel is cut: what waits gets an error then. At the end of the test, a mount that is still there
-// is taken away, before the cleanup that waits for the helper.
+// connection to the kernel is cut: what waits gets an error then. Another process cuts it too, a little later, in
+// case this one can't run any more. At the end of the test, a mount that is still there is taken away, before the
+// cleanup that waits for the helper.
 func guard(t *testing.T, where string, limit time.Duration) {
+	stopCutter := cutLater(t, where, limit+10*time.Second)
 	var mu sync.Mutex
 	over := false
 	timer := time.AfterFunc(limit, func() {
@@ -68,6 +71,7 @@ func guard(t *testing.T, where string, limit time.Duration) {
 	})
 	t.Cleanup(func() {
 		timer.Stop()
+		stopCutter()
 		mu.Lock()
 		over = true
 		mu.Unlock()

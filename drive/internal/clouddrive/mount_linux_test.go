@@ -4,12 +4,71 @@ package clouddrive
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
+
+// ownFile opens a file of the mount that this process serves, outside Go's netpoller. os.Open puts each file in the
+// runtime's epoll set, and epoll_ctl asks a FUSE file whether it is ready (a POLL request) while the goroutine still
+// holds its P: when the runtime then stops the world (the GC), nothing runs any more, not even the goroutines that
+// would answer, and the process is stuck for good. The helper says ENOSYS to the first POLL, after which the kernel
+// doesn't ask again, but that first one is enough. A blocking descriptor given to os.NewFile isn't polled.
+func ownFile(name string, flag int) (*os.File, error) {
+	fd, err := syscall.Open(name, flag|syscall.O_CLOEXEC, 0o644)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+func readOwn(name string) ([]byte, error) {
+	f, err := ownFile(name, syscall.O_RDONLY)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close() //nolint:errcheck // read only
+	return io.ReadAll(f)
+}
+
+func writeOwn(name, data string) error {
+	f, err := ownFile(name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_TRUNC)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// cutLater starts a process that cuts the FUSE connection of the mount at where after a while, unless it is stopped
+// first: it does so even if this process can't run any more.
+func cutLater(t *testing.T, where string, after time.Duration) (stop func()) {
+	const script = `sleep "$1"
+dev=$(awk -v w="$2" '$5 == w {d = $3} END {print d}' /proc/self/mountinfo)
+[ -n "$dev" ] || exit 0
+echo "the test still runs after $1 s: the FUSE connection $dev of $2 is cut" >&2
+echo 1 >"/sys/fs/fuse/connections/${dev#*:}/abort"
+fusermount3 -u -z -- "$2"`
+	cmd := exec.Command("sh", "-c", script, "cutter", strconv.Itoa(int(after.Seconds())), filepath.Clean(where)) //nolint:gosec // G204: a test
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Logf("no cutter: %v", err)
+		return func() {}
+	}
+	return func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+}
 
 // mountInfo returns the device ("0:123") of the mount at where, from /proc/self/mountinfo: nothing of the mount is
 // asked, as it may not answer.
@@ -94,4 +153,18 @@ func TestMountInfo(t *testing.T) {
 	if got := unescape(`/a\040b\134c\12`); got != `/a b\c\12` {
 		t.Errorf("unescape: %q", got)
 	}
+}
+
+func TestOwnFilesAndCutter(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "f")
+	if err := writeOwn(name, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readOwn(name); err != nil || string(b) != "x" {
+		t.Fatalf("%q %v", b, err)
+	}
+	cutLater(t, filepath.Dir(name), time.Second)() // stopped at once
+	stop := cutLater(t, filepath.Dir(name), 0)     // nothing mounted there: it ends by itself
+	time.Sleep(200 * time.Millisecond)
+	stop()
 }
