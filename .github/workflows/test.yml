@@ -49,11 +49,7 @@ jobs:
           (
             sleep 1020
             echo "::error::the tests still run after 17 minutes; the FUSE connections are cut"
-            for p in $(pgrep -f '\.test( |$)' || true); do
-              echo "==== $p $(tr '\0' ' ' < "/proc/$p/cmdline")"
-              sudo sh -c "for t in /proc/$p/task/*; do echo \$t \$(cat \$t/comm) \$(cat \$t/wchan); grep State \$t/status; cat \$t/stack; done" || true
-            done
-            for p in $(pgrep -x fusermount3 || true); do echo "==== fusermount3 $p"; sudo cat "/proc/$p/stack" || true; done
+            bash ../test/hung-stacks.sh
             for c in /sys/fs/fuse/connections/*/abort; do if [ -e "$c" ]; then echo 1 | sudo tee "$c" >/dev/null; fi; done
           ) &
           cut=$!
@@ -70,10 +66,7 @@ jobs:
         run: |
           mount | grep -i fuse || true
           for d in "$RUNNER_TEMP"/dumps/*.txt; do if [ -e "$d" ]; then echo "==== $d"; cat "$d"; fi; done
-          for p in $(pgrep -f '\.test( |$)' || true); do
-            echo "==== $p $(tr '\0' ' ' < "/proc/$p/cmdline")"
-            sudo sh -c "for t in /proc/$p/task/*; do echo \$t; cat \$t/stack; done" || true
-          done
+          bash ../test/hung-stacks.sh
       - name: Files of a release
         run: drive/build.sh 0.0.0-test "$RUNNER_TEMP/release"
 
