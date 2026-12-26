@@ -366,6 +366,9 @@ func TestResumeManyStreams(t *testing.T) {
 		t.Cleanup(func() { _ = s.Close() })
 		streams = append(streams, s)
 	}
+	// The device's side takes a stream as resumable a moment after it opened: until then the server ends it instead
+	// of pausing it.
+	require.Eventually(t, func() bool { return r.c.Resumable() == 12 }, 5*time.Second, 10*time.Millisecond)
 	r.c.Change(func() { r.c.ResumeRefuse = "server_error" })
 	r.c.PauseAll("server_stopping")
 	time.Sleep(300 * time.Millisecond)

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,4 +61,10 @@ func TestOpenFileWasReplaced(t *testing.T) {
 	now, err := v.Lookup(ctx, "a.txt")
 	require.NoError(t, err)
 	require.Equal(t, int64(13), now.Attr().Size)
+}
+
+// The kernel is told that files can't be polled, so it stops asking: Go's runtime polls the files it opens.
+func TestNoPoll(t *testing.T) {
+	require.ErrorIs(t, (&FileHandle{}).Poll(t.Context(), &fuse.PollRequest{}, &fuse.PollResponse{}), syscall.ENOSYS)
+	require.ErrorIs(t, (&File{}).Poll(t.Context(), &fuse.PollRequest{}, &fuse.PollResponse{}), syscall.ENOSYS)
 }

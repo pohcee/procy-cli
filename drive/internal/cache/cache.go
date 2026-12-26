@@ -96,6 +96,7 @@ type Cache struct {
 	settling chan *settling
 	used     atomic.Int64 // bytes, about
 	seq      atomic.Int64
+	failures atomic.Int64 // failed saves: Flush counts those after it began (the clock of Windows is too coarse for that)
 	tell     chan struct{}
 	full     chan struct{} // too much is here
 
@@ -550,7 +551,7 @@ func (c *Cache) Flush(ctx context.Context) error {
 	close(c.hurry)
 	c.hurry = make(chan struct{})
 	c.mu.Unlock()
-	begin := time.Now()
+	begin := c.failures.Load()
 	for {
 		all, refused := c.unsavedItems(), 0
 		for _, it := range all {
@@ -558,7 +559,7 @@ func (c *Cache) Flush(ctx context.Context) error {
 			if it.writers == 0 || !it.unqueued {
 				it.queue(0)
 			}
-			if it.lastErr != nil && refusal(it.lastErr) && !it.failedAt.Before(begin) {
+			if it.lastErr != nil && refusal(it.lastErr) && it.failedN > begin {
 				refused++
 			}
 			it.mu.Unlock()
