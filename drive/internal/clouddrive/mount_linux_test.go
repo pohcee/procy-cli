@@ -55,17 +55,18 @@ func cutLater(t *testing.T, where string, after time.Duration) (stop func()) {
 	const script = `sleep "$1"
 dev=$(awk -v w="$2" '$5 == w {d = $3} END {print d}' /proc/self/mountinfo)
 [ -n "$dev" ] || exit 0
-echo "the test still runs after $1 s: the FUSE connection $dev of $2 is cut" >&2
 echo 1 >"/sys/fs/fuse/connections/${dev#*:}/abort"
 fusermount3 -u -z -- "$2"`
+	// Its output isn't this test's: a sleep that outlived the test would keep go test waiting for it. It is a group of
+	// its own, so that the sleep ends with it.
 	cmd := exec.Command("sh", "-c", script, "cutter", strconv.Itoa(int(after.Seconds())), filepath.Clean(where)) //nolint:gosec // G204: a test
-	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Logf("no cutter: %v", err)
 		return func() {}
 	}
 	return func() {
-		_ = cmd.Process.Kill()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		_ = cmd.Wait()
 	}
 }
