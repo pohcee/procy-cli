@@ -509,3 +509,22 @@ func TestStorageFullOldServer(t *testing.T) {
 	require.NoError(t, create(t, v, "new.txt", "room again"))
 	b.has("shared/new.txt", "room again")
 }
+
+// A session opened before the server knew storage_full (it was upgraded meanwhile) gets read-only tokens while full,
+// with storage_full: the drive says full, as with an older server, not read only.
+func TestStorageFullSessionOfOlderServer(t *testing.T) {
+	b := sharedSetup(t)
+	v, _ := b.run()
+	b.change(func(sh *fakeserver.Shared) {
+		for _, s := range sh.Sessions {
+			s.Capabilities = nil
+		}
+		sh.Full = true
+	})
+	b.tokens()
+	st, err := Ask(b.key)
+	require.NoError(t, err)
+	require.False(t, st.ReadOnly)
+	require.Contains(t, st.Note, "Shared storage is full")
+	require.ErrorIs(t, create(t, v, "new.txt", "x"), syscall.ENOSPC)
+}

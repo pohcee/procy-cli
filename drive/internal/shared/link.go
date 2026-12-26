@@ -71,9 +71,11 @@ type token struct {
 // full tells whether nothing new may be written.
 func (t token) full() bool { return t.Full || t.StorageFull }
 
-// fullReadOnly tells whether the token is read only because storage is full (an older server): the drive says that it
-// is full, not read only.
-func (t token) fullReadOnly() bool { return t.Full && !t.StorageFull }
+// fullReadOnly tells whether the token is read only because storage is full: an older server, or a session that was
+// opened before the server knew storage_full. The drive says that it is full, not read only.
+func (t token) fullReadOnly() bool {
+	return (t.Full || t.StorageFull) && (!t.StorageFull || !t.Rules.AnyWrite())
+}
 
 // Link is shared storage for the drive: the remote of its vfs, and how it is connected, as remote.Client is for a
 // device's folder. Its tokens come from the server, with the person's rules; it opens a session there, reports with
