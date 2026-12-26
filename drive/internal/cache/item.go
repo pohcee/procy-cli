@@ -41,8 +41,8 @@ type Item struct {
 	unqueued  bool // has changes, and no save is planned as a program is still writing
 	lastWrite time.Time
 	lastErr   error
-	failedAt  time.Time // of lastErr
-	told      bool      // a person knows that it can't be saved
+	failedN   int64 // Cache.failures when lastErr came
+	told      bool  // a person knows that it can't be saved
 	job       *job
 
 	streams []*stream

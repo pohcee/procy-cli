@@ -132,7 +132,7 @@ func passes(err error) bool {
 
 func (it *Item) failed(err error) {
 	it.mu.Lock()
-	it.lastErr, it.failedAt = err, time.Now()
+	it.lastErr, it.failedN = err, it.c.failures.Add(1)
 	tell := !it.told && !passes(err)
 	it.told = it.told || tell
 	path := it.info.target()
