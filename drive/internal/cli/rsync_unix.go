@@ -10,6 +10,7 @@ import (
 const usageRsync = `Usage: $0 [-d] <source> <destination>
   Sync files between local and a remote Procy client using rsync over SSH.
   -d  Delete files in destination that do not exist in source.
+  --path PATH How the connection goes, first of the options: relay, direct-first or direct (see procy help connect).
   -h, --help  Show this help message.
   Remote path must be specified as <client_name>:<path>
   Example: $0 ./local-dir/ client-1:/remote/dir/

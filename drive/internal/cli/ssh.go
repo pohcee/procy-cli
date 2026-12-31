@@ -31,6 +31,7 @@ const usageSSH = `Usage: NAME ssh [--] DEVICE [COMMAND...]
 Opens an SSH session on a device, or runs COMMAND there, with the OpenSSH client of this computer. The connection goes
 through your sign-in to Procy: no port is opened on the server. The username is the device's SSH credential.
 PROCY_END_TO_END=1: only if the connection is encrypted from this computer to the device.
+NAME ssh --path direct-first DEVICE goes straight to the device when the networks allow it (see NAME help connect).
 
 While connecting, it waits up to 60 s for a server or device that is away for a moment. A short break of the way
 is a pause, and the session goes on, where the server and the device's Procy client can (PROCY_RESUME=0 turns it
@@ -44,6 +45,7 @@ Copies files and folders between this computer and a device. One of them is DEVI
 
   NAME scp report.pdf web-01:/tmp/
   NAME scp web-01:/var/log/syslog .
+  NAME scp --path direct-first backup.tar web-01:/srv/     straight to the device when the networks allow it
 
 A short break of the way is a pause, and the copy goes on, where the server and the device's Procy client can. Else,
 after a lost connection, it copies again from the start (3 times at most), unless a side is a pipe or a special file.
@@ -70,9 +72,8 @@ var (
 
 // Exit statuses of connect and forward (I-6).
 const (
-	exitServerOld     = 3
-	msgServerTooOld   = "This Procy server can't connect through a sign-in yet."
-	msgEndToEndTunnel = "PROCY_END_TO_END is set, so no tunnel is used."
+	exitServerOld   = 3
+	msgServerTooOld = "This Procy server can't connect through a sign-in yet."
 )
 
 // globals are the options of this program's call, for the programs it starts.
@@ -214,7 +215,7 @@ func childError(status int, said string) error {
 	}
 	last = strings.TrimSuffix(last, ".")
 	switch status {
-	case connect.ExitRefused, connect.ExitNotE2E: // keeps the status of connect, as ssh and scp of the Bash commands do
+	case connect.ExitRefused, connect.ExitNotE2E, connect.ExitNoDirect: // keeps the status of connect, as ssh and scp of the Bash commands do
 		return &connect.Error{Exit: status, Code: "child", Message: last}
 	}
 	return errors.New(last)
@@ -247,8 +248,8 @@ func (a *app) reach(ctx context.Context, d *device, scheme string) (*way, error)
 		args = append(args, "connect", "--stdio", "--scheme", scheme, "--", d.id, "22")
 		return &way{proxy: proxyCommand(osName(), args)}, nil
 	case exitServerOld:
-		if connect.EnvEndToEnd() {
-			return nil, &connect.Error{Exit: connect.ExitNotE2E, Code: connect.CodeOldServer, Message: msgServerTooOld + " " + msgEndToEndTunnel}
+		if no := connect.NoTunnel(); no != "" {
+			return nil, &connect.Error{Exit: connect.ExitNotE2E, Code: connect.CodeOldServer, Message: msgServerTooOld + " " + no}
 		}
 		a.note("%s", strings.TrimSuffix(msgServerTooOld, ".")+"; using a tunnel.")
 		f, err := a.startForward(ctx, scheme, d.id, "22")
@@ -263,7 +264,7 @@ func (a *app) reach(ctx context.Context, d *device, scheme string) (*way, error)
 // statusError keeps the exit status of connect or forward that says what the caller may do: 2 refused, 4 not
 // encrypted to the device with end to end. Others are 1.
 func statusError(status int, err error) error {
-	if status != connect.ExitRefused && status != connect.ExitNotE2E {
+	if status != connect.ExitRefused && status != connect.ExitNotE2E && status != connect.ExitNoDirect {
 		return err
 	}
 	return &connect.Error{Exit: status, Code: "child", Message: err.Error()}

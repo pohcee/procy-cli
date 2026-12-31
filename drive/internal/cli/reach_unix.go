@@ -169,7 +169,7 @@ func (a *app) viaConnect(ctx context.Context, to said, name, scheme string) (*ss
 			return v, c, err
 		case connect.ExitOldServer:
 			return nil, withOrg(c, org), useTunnel(to, msgServerTooOld, connect.ExitNotE2E)
-		case connect.ExitRefused, connect.ExitNotE2E:
+		case connect.ExitRefused, connect.ExitNotE2E, connect.ExitNoDirect:
 		default: // an error: never another way either
 			status = 1
 		}
@@ -199,8 +199,8 @@ func otherOrg(l *people.Login) (string, error) {
 
 // useTunnel says that a tunnel is used, and why. It is an error if the connection has to be encrypted to the device.
 func useTunnel(to said, why string, status int) error {
-	if connect.EnvEndToEnd() {
-		return people.FailWith(status, "%s %s", why, msgEndToEndTunnel)
+	if no := connect.NoTunnel(); no != "" {
+		return people.FailWith(status, "%s %s", why, no)
 	}
 	_, err := fmt.Fprintf(to.errs, "%s; using a tunnel.\n", strings.TrimSuffix(why, "."))
 	return err

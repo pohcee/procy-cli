@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/pohcee/procy-server/share/session"
+
 	"github.com/pohcee/procy-cli/drive/internal/plain"
 )
 
@@ -129,6 +131,10 @@ func Fatal(err *Error) bool {
 }
 
 func oldServer(endToEnd bool, device string) *Error {
+	if mustDirect() {
+		return &Error{Exit: ExitNoDirect, Code: CodeOldServer, Message: "This Procy server can't connect through a sign-in yet, " +
+			"so there is no direct connection to " + device + ". Nothing was opened."}
+	}
 	if endToEnd {
 		return &Error{Exit: ExitNotE2E, Code: CodeOldServer, Message: "This Procy server can't connect through a sign-in yet, " +
 			"so the connection can't be encrypted to " + device + ". Nothing was opened."}
@@ -154,7 +160,18 @@ func foreign(host string, status int) *Error {
 func Sentence(i Info) string {
 	switch {
 	case i.Encrypted:
-		return "Encrypted from this computer to " + plain.Text(i.ClientName) + "."
+		s := "Encrypted from this computer to " + plain.Text(i.ClientName) + "."
+		switch {
+		case i.Path == session.PathDirect:
+			s += " Direct, not through the Procy server."
+		case i.NoDirect == session.CodeDirectUnsupported:
+			s += " Through the Procy server: the device's Procy client is too old for a direct connection."
+		case i.NoDirect == session.CodeDirectRefused, i.NoDirect == session.CodeDirectBusy:
+			s += " Through the Procy server: the device takes no direct connection now."
+		case i.NoDirect != "":
+			s += " Through the Procy server: the networks don't allow a direct connection."
+		}
+		return s
 	case i.Plain:
 		return "Not encrypted between this computer and Procy."
 	}

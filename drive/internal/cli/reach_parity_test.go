@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -165,7 +166,9 @@ var goOnly = strings.NewReplacer(
 	"  --copy-key     Only add your SSH keys stored in Procy to the device (asks for its password once).\n", "",
 )
 
-func withoutGoOnly(s string) string { return goOnly.Replace(s) }
+var pathLine = regexp.MustCompile(`(?m)^  --path PATH .*\n`)
+
+func withoutGoOnly(s string) string { return goOnly.Replace(pathLine.ReplaceAllString(s, "")) }
 
 // same runs all calls with both, and returns what Bash did.
 func same(t *testing.T, command string, calls map[string]reachCall) {
@@ -184,7 +187,7 @@ func same(t *testing.T, command string, calls map[string]reachCall) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			want, got := p.run(t, command, ""), p.run(t, command, program)
-			got.Out = withoutGoOnly(got.Out)
+			got.Out, got.Err = withoutGoOnly(got.Out), withoutGoOnly(got.Err)
 			if p.odd { // this program writes the id in an address as it has to be
 				want.Curl, got.Curl = "", ""
 			}

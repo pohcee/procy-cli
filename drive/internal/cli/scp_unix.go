@@ -6,6 +6,7 @@ import "context"
 
 const usageUnixSCP = `Usage: $0 <source> <destination>
   Copy files between local and a remote Procy client.
+  --path PATH How the connection goes, first of the options: relay, direct-first or direct (see procy help connect).
   -h, --help  Show this help message.
   Remote path must be specified as <client_name>:<path>
   Example: $0 local.txt client-1:/remote/path/local.txt

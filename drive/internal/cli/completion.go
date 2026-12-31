@@ -160,7 +160,7 @@ type completer struct{ a *app }
 func commandsOf() []string {
 	all := []string{"login", "logout", "whoami", "orgs", "org", "help", "version", "clients", "ssh", "rdp", "scp", "rsync",
 		"sshfs", "forward", "connect", "service", "tunnel", "mount", "unmount", "mounts", "status", "metadata", "credentials",
-		"storage", "operator", "completion", "licenses", "upgrade"}
+		"storage", "direct", "operator", "completion", "licenses", "upgrade"}
 	return slices.DeleteFunc(all, func(c string) bool {
 		return !drivesBuilt && slices.Contains([]string{"mount", "unmount", "mounts"}, c) ||
 			osName() == "windows" && (c == "rsync" || c == "sshfs")
@@ -177,7 +177,8 @@ func (c *completer) line(ctx context.Context, words []string) (kind string, offe
 	if last < 0 {
 		return completeWords, nil
 	}
-	options := map[string]*string{"--org": &c.a.choice.Org, "--profile": &c.a.choice.Profile, "--host": &c.a.choice.Host}
+	path := "" // completed only
+	options := map[string]*string{"--org": &c.a.choice.Org, "--profile": &c.a.choice.Profile, "--host": &c.a.choice.Host, "--path": &path}
 	for i := 0; i < last; i++ {
 		name, value, stuck := strings.Cut(words[i], "=")
 		to := options[name]
@@ -199,7 +200,7 @@ func (c *completer) line(ctx context.Context, words []string) (kind string, offe
 		}
 	}
 	if strings.HasPrefix(words[last], "-") {
-		return completeWords, []string{"--org", "--profile", "--host", "--help", "--version"}
+		return completeWords, []string{"--org", "--profile", "--host", "--path", "--help", "--version"}
 	}
 	return completeWords, commandsOf()
 }
@@ -210,9 +211,13 @@ func (c *completer) option(name string) []string {
 		return orgWords()
 	case "--profile":
 		return profileNames()
+	case "--path":
+		return pathWords
 	}
 	return nil
 }
+
+var pathWords = []string{"relay", "direct-first", "direct"}
 
 func orgWords() []string {
 	s, err := auth.Load()
@@ -244,10 +249,10 @@ func profileNames() []string {
 var flags = map[string][]string{
 	"login": {"--host=", "--lifetime=", "--no-browser"}, "orgs": {"--json"}, "status": {"--switches"},
 	"clients": {"--json", "--status=", "--online"}, "ssh": {"--verbose", "--copy-key"}, "rdp": {"--user=", "-u="}, "rsync": {"-d"},
-	"credentials": {"--json"}, "forward": {"--end-to-end", "--local=", "--print-port"},
-	"connect": {"--stdio", "--check", "--end-to-end", "--scheme=", "--quiet"},
+	"credentials": {"--json"}, "forward": {"--end-to-end", "--path=", "--local=", "--print-port"},
+	"connect": {"--stdio", "--check", "--end-to-end", "--path=", "--scheme=", "--quiet"},
 	"mount":   {"--as=", "--read-only", "--at-login", "--cache-size="}, "unmount": {"--all", "--now", "--forget"}, "mounts": {"--json"},
-	"storage": {"--json"}, "operator": {"--json", "--limit=", "--decline=", "--answer="},
+	"storage": {"--json"}, "direct": {"--json", "--name=", "--group="}, "operator": {"--json", "--limit=", "--decline=", "--answer="},
 }
 
 // command completes the last of the words after a command.
@@ -267,7 +272,7 @@ func (c *completer) command(ctx context.Context, command string, words []string)
 	for i := 0; i < last; i++ {
 		if slices.Contains(options, words[i]+"=") {
 			if i++; i == last {
-				return completeWords, nil
+				return completeWords, c.option(words[i-1])
 			}
 			continue
 		}
@@ -300,6 +305,14 @@ func (c *completer) command(ctx context.Context, command string, words []string)
 		if len(before) == 1 && before[0] == "list" {
 			return completeWords, c.clients(ctx)
 		}
+	case "direct":
+		if len(before) == 3 && before[0] == "key" && before[1] == "add" {
+			return completeFiles, nil // the key may be a file
+		}
+		if len(before) == 1 && slices.Contains([]string{"device", "tunnel", "port", "check"}, before[0]) {
+			return completeWords, c.clients(ctx)
+		}
+		return completeWords, directWords(before)
 	case "operator":
 		return completeWords, operatorWords(before)
 	case "completion":
@@ -418,6 +431,21 @@ func operatorWords(before []string) []string {
 		return []string{"procy-storage", "desktop-recordings"}
 	case len(before) == 4 && before[0] == "org" && before[1] == "set":
 		return []string{"on", "off"}
+	}
+	return nil
+}
+
+// directWords are the words of procy direct after before.
+func directWords(before []string) []string {
+	switch {
+	case len(before) == 0:
+		return []string{"show", "path", "key", "page", "devices", "device", "tunnel", "port", "check"}
+	case len(before) == 1 && before[0] == "path":
+		return pathWords
+	case len(before) == 2 && before[0] == "tunnel":
+		return []string{"on", "off", "remove"}
+	case len(before) == 1 && (before[0] == "key" || before[0] == "page"):
+		return []string{"add", "remove"}
 	}
 	return nil
 }
