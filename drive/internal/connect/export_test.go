@@ -57,3 +57,17 @@ func BudgetUsed() int64 { return dialBudget.Used() }
 
 // ExitNow closes the stream's websocket at once, as the end of the process does.
 func ExitNow(s *Stream) { _ = s.keep.current().ws.NetConn().Close() }
+
+// ForgetLinks makes this program one that has no direct links yet, as a new procy.
+func ForgetLinks(t testing.TB) {
+	forget := func() {
+		directs.Lock()
+		defer directs.Unlock()
+		for k, l := range directs.links {
+			l.Close()
+			delete(directs.links, k)
+		}
+	}
+	forget()
+	t.Cleanup(forget)
+}

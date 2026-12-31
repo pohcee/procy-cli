@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
@@ -39,6 +40,7 @@ const usageUnixRDP = `Usage: $0 [-u USER] <client_name> [remote_port] [remote_ho
 
   -u, --user USER  Sign in as USER (DOMAIN\USER works too). Default: the username of the client's default remote
                    desktop credential. The remote desktop program asks for the password.
+  --path PATH      How the connection goes, first of the options: relay, direct-first or direct (see procy help connect).
   -h, --help       Show this help message.
 
   Uses the first one found: Remote Desktop Connection (Windows, also from WSL), FreeRDP, Remmina, KRDC, rdesktop, or
@@ -259,6 +261,12 @@ func (a *app) openRDP(ctx context.Context, program, user, address string, env []
 	cmd := exec.Command(args[0], args[1:]...) //nolint:gosec // G204: no shell
 	cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = env, os.Stdin, a.out, a.err
 	err = cmd.Run() // Ctrl+C is for the program too: this one waits until it has ended
+	if err != nil {
+		select { // the program may end on Ctrl+C before this one has read the same signal
+		case <-ctx.Done():
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 	switch {
 	case ctx.Err() != nil:
 		return ctx.Err()

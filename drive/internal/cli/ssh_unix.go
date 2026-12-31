@@ -20,6 +20,7 @@ const usageUnixSSH = `Usage: $0 [-v|--verbose] [--copy-key] [-h|--help] [--] cli
   With your SSH keys stored in Procy, a session at a terminal offers to add them to a device that asks for a
   password instead, as ssh-copy-id does, so that the password isn't asked again.
   --copy-key     Only add your SSH keys stored in Procy to the device (asks for its password once).
+  --path PATH    How the connection goes, first of the options: relay, direct-first or direct (see procy help connect).
   -v, --verbose  Show verbose diagnostics.
   -h, --help     Show this help message.
 `

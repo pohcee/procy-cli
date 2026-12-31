@@ -481,6 +481,29 @@ otherwise it is only visible to the Procy client's account, and the website says
 are seen by all accounts of the device, and the website says so too. Copies run where the Procy client
 runs.
 
+### Direct connections
+
+`ssh`, `scp`, `rsync`, `sshfs`, `rdp`, `forward` and `connect` go through the Procy server, encrypted to the device, or
+straight to the device (point to point). It is a choice of your organization, or of a command:
+
+```bash
+procy scp --path direct-first backup.tar web-01:/srv/   # straight when the networks allow it, else through the server
+procy --path direct forward web-01 8443                 # only straight; exit status 5 if that isn't possible
+export PROCY_PATH=direct-first                          # for all commands of this shell
+```
+
+No port has to be open on either side: both networks have to let UDP out, and the Procy server introduces the two ends
+(WebRTC with STUN; no traffic is relayed). The connection is encrypted between this computer and the device with the same
+keys as always, and the server still ends it when your access ends. The device's Procy client must be 0.52.0 or later. The
+first line of a command says which way it took. When a direct connection to a device failed, `direct-first` goes through the
+server for two minutes without trying again.
+
+`procy mount` isn't among them: the server signs in to the device for it.
+
+`procy direct` is for administrators: how the organization's connections go by default (`procy direct path`), the web
+applications that may reach a program on a device, and the devices they reach, with a check of whether a browser can get
+through (`procy direct check DEVICE`). All of it is kept in Procy, not in files on the devices. See `procy help direct`.
+
 ### procy-tunnel
 
 Create a tunnel to a client connected to the Procy server. The optional second argument sets the remote port (default: `22`).

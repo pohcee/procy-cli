@@ -154,6 +154,8 @@ type ConnectDevice struct {
 	Resume        bool
 	HolderOptions session.HolderOptions
 	holder        *session.Holder
+	// Links takes direct connections; nil refuses them.
+	Links session.Links
 }
 
 // NewTLS starts a server with TLS, at https://127.0.0.1:PORT; CAFile has its certificate.
@@ -257,6 +259,10 @@ type Connect struct {
 	// ResumeQueries and ResumeAuth are the queries and Authorization headers of the attempts to attach.
 	ResumeQueries []url.Values
 	ResumeAuth    []string
+	// Direct is the organization's path for connections, in the answers; "" is a server from before direct connections.
+	Direct string
+	// Paths are what the devices reported of connections that asked to be direct, without the regular reports.
+	Paths []session.PathReport
 	// Offers counts the hellos that offered resuming; Hellos all hellos the devices read.
 	Offers, Hellos int
 	thaw           chan struct{}
@@ -653,6 +659,11 @@ func (c *Connect) refusePorts(w http.ResponseWriter, acl string) bool {
 	return true
 }
 
+// direct is the direct part of an answer; without STUN servers, both ends are on this computer.
+func (c *Connect) direct() map[string]any {
+	return map[string]any{"path": c.Direct, "stun": []string{}}
+}
+
 func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -682,6 +693,9 @@ func (c *Connect) preflight(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"version": 1, "client_id": cmpStr(c.PreflightID, d.ID), "client_name": d.Name + c.LieText, "user": "user" + c.LieText, "encrypted": d.Encrypted,
 		"device_key": key, "online": d.Online,
+	}
+	if c.Direct != "" {
+		data["direct"] = c.direct()
 	}
 	if !d.Encrypted && c.PreflightReason != "" {
 		data["reason"] = c.PreflightReason
@@ -765,6 +779,11 @@ func (c *Connect) socket(w http.ResponseWriter, r *http.Request) {
 	var closeDevice func()
 	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "client_id": cmpStr(lieID, d.ID), "client_name": d.Name + lieText,
 		"user": "user" + lieText, "connection_id": "conn-" + strconv.Itoa(connNumber)}
+	c.mu.Lock()
+	if c.Direct != "" {
+		answer["direct"] = c.direct()
+	}
+	c.mu.Unlock()
 	if device {
 		answer["mode"], answer["device_key"] = "device", cmpStr(lieKey, d.Key)
 		if resume {
@@ -947,7 +966,12 @@ func (c *Connect) wait(l *live) {
 // acceptOptions are the device's side of a connection for the person's key, to target.
 func (c *Connect) acceptOptions(d *ConnectDevice, personKey, target string, reach func(string) string) session.AcceptOptions {
 	return session.AcceptOptions{
-		Key: d.key, ALPN: session.ALPNPerson,
+		Key: d.key, ALPN: session.ALPNPerson, Links: d.Links,
+		Report: func(r session.PathReport) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.Paths = append(c.Paths, r)
+		},
 		Check: func(fp string, h session.Hello) *session.Refused {
 			c.mu.Lock()
 			c.Hellos++
@@ -1064,6 +1088,11 @@ func (c *Connect) resume(w http.ResponseWriter, r *http.Request) {
 	l.resumable.Store(true)
 	answer := map[string]any{"type": "answer", "v": 1, "ok": true, "mode": "device", "client_id": d.ID, "client_name": d.Name,
 		"user": "user", "device_key": cmpStr(lieKey, d.Key), "connection_id": connectionID, "resume": 1, "resume_of": resumeOf}
+	c.mu.Lock()
+	if c.Direct != "" {
+		answer["direct"] = c.direct()
+	}
+	c.mu.Unlock()
 	if sendJSON(answer) != nil {
 		return
 	}

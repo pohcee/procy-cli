@@ -17,6 +17,7 @@ it is open: no port is opened on the server.
 
   -u, --user USER  Sign in as USER (DOMAIN\user works too). Else the username of the device's default Remote Desktop
                    credential, if it has one. Remote Desktop asks for the password.
+  --path PATH      How the connection goes, first of the options: relay, direct-first or direct (see NAME help connect).
 `
 
 // rdpProgram runs the remote desktop program on an address and returns when it has ended (rdp_windows.go).

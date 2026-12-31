@@ -10,6 +10,7 @@ import (
 
 const usageSSHFS = `Usage: $0 <remote> <local_mount_point>
   Mount a remote Procy client directory locally via SSHFS.
+  --path PATH How the connection goes, first of the options: relay, direct-first or direct (see procy help connect).
   -h, --help  Show this help message.
   Remote must be specified as <client_name>:/remote/path
   Example: $0 client-1:/home/user /mnt/remote

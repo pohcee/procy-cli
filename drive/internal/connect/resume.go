@@ -563,10 +563,26 @@ func (d *Device) resume(ctx context.Context, k *keeper) error {
 		_ = c.Close()
 		return &Error{Exit: ExitError, Code: codeResumeUnsupported, Message: "The Procy server can't continue connections now."}
 	}
-	c.start()
-	err = k.rs.Reattach(ctx, c, session.DialOptions{Key: d.key, PeerKey: k.peerKey, ALPN: session.ALPNPerson})
+	way, err := path(ans.Direct)
+	if err == nil && way == session.PathDirect && ans.Direct == nil {
+		err = noDirect(name, codeServerDirect)
+	}
 	if err != nil {
 		_ = c.Close()
+		return err
+	}
+	c.start()
+	so := session.DialOptions{Key: d.key, PeerKey: k.peerKey, ALPN: session.ALPNPerson}
+	d.directOptions(&so, way, ans.Direct)
+	err = k.rs.Reattach(ctx, c, so)
+	if err != nil {
+		_ = c.Close()
+		var nd *session.NoDirectError
+		if errors.As(err, &nd) { // the network may allow it again in a moment
+			e := noDirect(name, nd.Code)
+			e.Passing = true
+			return e
+		}
 		var wk *session.WrongKeyError
 		if errors.As(err, &wk) {
 			// Whatever answered didn't prove the key of the first connection. Nothing was sent to it; whoever relays

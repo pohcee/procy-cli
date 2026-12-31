@@ -44,6 +44,8 @@ type answer struct {
 	Resume int `json:"resume"`
 	// ResumeOf, of /ws/resume: the stream's first connection.
 	ResumeOf string `json:"resume_of"`
+	// Direct is left out by a server that can't introduce direct connections.
+	Direct *Direct `json:"direct"`
 }
 
 // wsConn carries the bytes of a connection in binary frames, and its end and the server's messages in text frames.

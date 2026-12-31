@@ -55,13 +55,19 @@ type Info struct {
 	// Reason says why it isn't encrypted to the device: device_old, device_key_missing, node_old (of a connection
 	// also no_person_key). A server before it says none in the preflight.
 	Reason string `json:"reason,omitempty"`
+	// Direct is nil of a server that can't introduce direct connections.
+	Direct *Direct `json:"direct,omitempty"`
+	// Of a connection only.
+	// Path is how its bytes go (session.PathRelay or PathDirect), and NoDirect why not directly, if that was tried.
+	Path     string `json:"-"`
+	NoDirect string `json:"-"`
 	// Of a connection only.
 	ConnectionID string `json:"-"`
 	Plain        bool   `json:"-"` // the server is reached without TLS (http://)
 }
 
-// EndToEnd tells whether o asks for it, or the environment does.
-func (o Options) endToEnd() bool { return o.EndToEnd || EnvEndToEnd() }
+// endToEnd tells whether o asks for it, or the environment does. A direct connection is always encrypted to the device.
+func (o Options) endToEnd() bool { return o.EndToEnd || EnvEndToEnd() || mustDirect() }
 
 // EnvEndToEnd tells whether PROCY_END_TO_END (legacy name: RPORT_END_TO_END) asks for connections encrypted to the
 // device only. procy_end_to_end of the Bash commands (test/bash/procy-utils.sh) read them the same way.
@@ -127,10 +133,30 @@ func Check(ctx context.Context, a *auth.Auth, o Options) (Info, error) {
 	if err != nil {
 		return info, err
 	}
+	if err := mustBeDirect(info); err != nil {
+		return info, err
+	}
 	if o.endToEnd() && !info.Encrypted {
 		return info, NotEncrypted(info)
 	}
 	return info, nil
+}
+
+// mustBeDirect refuses a connection that has to be direct and can't, as far as the server knows.
+func mustBeDirect(i Info) error {
+	way, err := path(i.Direct)
+	switch {
+	case err != nil:
+		return err
+	case way != session.PathDirect:
+	case i.Direct == nil:
+		return noDirect(i.ClientName, codeServerDirect)
+	case !i.Encrypted && i.Reason == "node_old":
+		return NotEncrypted(i) // the server is being updated: try again
+	case !i.Encrypted:
+		return noDirect(i.ClientName, session.CodeDirectUnsupported)
+	}
+	return nil
 }
 
 // NotEncrypted is the refusal, with end to end, of a connection that the preflight says wouldn't be encrypted to the
@@ -162,6 +188,9 @@ func Prepare(ctx context.Context, a *auth.Auth, o Options) (*Device, error) {
 	key, fp, err := personKey()
 	if err != nil {
 		return nil, &Error{Exit: ExitError, Code: "person_key", Message: err.Error()}
+	}
+	if err := mustBeDirect(info); err != nil {
+		return nil, err
 	}
 	d := &Device{a: a, o: o, id: id, info: info, key: key, keyFP: fp, gate: newGate()}
 	if info.Online {
@@ -491,10 +520,20 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 	}
 	info := Info{
 		Version: ans.V, ClientID: ans.ClientID, ClientName: plain.Text(ans.ClientName), User: plain.Text(ans.User), Online: true,
-		Reason: ans.Reason, ConnectionID: ans.ConnectionID, Plain: d.info.Plain,
+		Reason: ans.Reason, ConnectionID: ans.ConnectionID, Plain: d.info.Plain, Direct: ans.Direct, Path: session.PathRelay,
 	}
 	if info.ClientName == "" {
 		info.ClientName = d.info.ClientName
+	}
+	way, err := path(ans.Direct)
+	if err == nil {
+		info.Encrypted = ans.Mode == "device"
+		err = mustBeDirect(info) // before a byte is sent
+	}
+	if err != nil {
+		stop()
+		_ = c.Close()
+		return nil, err
 	}
 	switch ans.Mode {
 	case "server":
@@ -524,19 +563,25 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 			" than before. Nothing was sent to it.", false)
 	}
 	stop() // session.Dial closes raw itself when ctx ends during the setup
-	info.Encrypted, info.DeviceKey = true, ans.DeviceKey
+	info.DeviceKey = ans.DeviceKey
 	// Resuming is offered only when the server routes it for this connection; an old server or device never sees
 	// anything of it.
 	offer := ans.Resume >= session.ResumeVersion && ans.ConnectionID != "" && resumeOn()
 	c.resumable(offer)
 	c.start()
 	_, dial := sessionFuncs()
-	inner, err := dial(ctx, c, session.DialOptions{
+	so := session.DialOptions{
 		Key: d.key, PeerKey: ans.DeviceKey, ALPN: session.ALPNPerson, Hello: session.Hello{Target: o.Target()}, Resume: offer,
 		Budget: dialBudget,
-	}, d.keyFP)
+	}
+	why := d.directOptions(&so, way, ans.Direct)
+	inner, err := dial(ctx, c, so, d.keyFP)
 	if err != nil {
 		_ = c.Close()
+		var nd *session.NoDirectError
+		if errors.As(err, &nd) {
+			return nil, noDirect(info.ClientName, nd.Code)
+		}
 		var r *session.Refused
 		if errors.As(err, &r) {
 			return nil, refusal(r.Code, r.Message, false)
@@ -554,6 +599,11 @@ func (d *Device) Open(ctx context.Context) (*Stream, error) {
 		broke = broke || errors.As(err, &ne)
 		return nil, &Error{Exit: ExitError, Code: CodeNetwork, Passing: broke, Message: "The encrypted connection to " + info.ClientName +
 			" didn't open: " + err.Error()}
+	}
+	if session.TrafficOf(inner).Path == session.PathDirect {
+		info.Path = session.PathDirect
+	} else {
+		info.NoDirect = why()
 	}
 	s := &Stream{Info: info, ws: c, conn: inner}
 	if rs, ok := inner.(*session.Stream); ok {

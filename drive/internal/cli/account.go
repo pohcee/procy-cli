@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pohcee/procy-cli/drive/internal/auth"
+	"github.com/pohcee/procy-cli/drive/internal/connect"
 	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
@@ -158,6 +159,12 @@ func (a *app) whoami(ctx context.Context, args []string) error {
 func (a *app) globalOptions(args []string) (rest []string, done bool, err error) {
 	for len(args) > 0 {
 		name, value, stuck := strings.Cut(args[0], "=")
+		if name == "--path" {
+			if args, err = takePath(args); err != nil {
+				return nil, true, err
+			}
+			continue
+		}
 		var to *string
 		env := ""
 		switch name {
@@ -194,4 +201,26 @@ func (a *app) globalOptions(args []string) (rest []string, done bool, err error)
 		args = args[1:]
 	}
 	return nil, false, nil
+}
+
+// takePath takes --path PATH from the beginning of args, if it is there: it is for the connections of this program and of
+// those that it starts.
+func takePath(args []string) ([]string, error) {
+	for len(args) > 0 {
+		name, value, stuck := strings.Cut(args[0], "=")
+		if name != "--path" {
+			break
+		}
+		if !stuck {
+			if len(args) < 2 {
+				return nil, people.Failf("--path needs a value.")
+			}
+			value, args = args[1], args[1:]
+		}
+		if err := connect.SetPath(value); err != nil {
+			return nil, people.Failf("%s", err)
+		}
+		args = args[1:]
+	}
+	return args, nil
 }

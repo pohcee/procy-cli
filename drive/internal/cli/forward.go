@@ -24,6 +24,9 @@ DEVICE is a name or an id in Procy; HOST is 127.0.0.1 unless you give one.
 Options:
   --local PORT    The port on this computer; else the same as the device's. 0: one that is free.
   --end-to-end    Only connect if it is encrypted from this computer to the device (also PROCY_END_TO_END=1).
+  --path PATH     How the connections go: relay (through the Procy server, encrypted to the device), direct-first (from
+                  this computer straight to the device when the networks allow it, else relay) or direct (only
+                  straight). Default: PROCY_PATH, else what your organization chose.
   --print-port    Write the port alone on the first line of standard output, and the rest on standard error.
   --scheme S      What the connections are for, as Tunnel Activity shows them: ssh, rdp, scp, rsync, sshfs or forward.
   --wait SECONDS  How long to wait when the server or the device is away for a moment (a restart, an update): 60
@@ -33,7 +36,8 @@ The forward stays until Ctrl+C, your sign-out, the loss of your access, or a ref
 When the server or the device is away for a moment, open connections pause and go on where the server and the
 device's Procy client can (else they end), and new ones wait for it (up to --wait). PROCY_RESUME=0: no pauses.
 
-Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
+Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end,
+5 no direct connection with --path direct.
 `
 
 func (a *app) forward(ctx context.Context, p *params) error {

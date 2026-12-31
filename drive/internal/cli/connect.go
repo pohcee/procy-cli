@@ -28,18 +28,26 @@ Options:
   --stdio         Use standard input and output.
   --check         Only ask the server whether you may connect, and print its answer as JSON.
   --end-to-end    Only connect if it is encrypted from this computer to the device (also PROCY_END_TO_END=1).
+  --path PATH     How the connection goes: relay (through the Procy server, encrypted to the device), direct-first (from
+                  this computer straight to the device when the networks allow it, else relay) or direct (only
+                  straight). Default: PROCY_PATH, else what your organization chose.
   --scheme S      What the connection is for, as Tunnel Activity shows it: ssh, rdp, scp, rsync, sshfs or forward.
   --quiet         Say nothing about the connection, unless it isn't encrypted to the device.
   --wait SECONDS  How long to wait while connecting when the server or the device is away for a moment (a restart,
                   an update): 60 unless PROCY_CONNECT_WAIT says another time; 0 doesn't wait. A device that has
                   been offline for longer isn't waited for. --check waits only with --wait or PROCY_CONNECT_WAIT.
 
+A direct connection needs UDP out of both networks, and no open port on either side. The server introduces the two ends
+and still ends the connection when your access ends; it doesn't see or carry the bytes. When a direct connection to a
+device failed, direct-first doesn't wait for one again for two minutes.
+
 A connection encrypted to the device goes on after a short break of its way (a server restart, the network, this
 computer sleeping) when the server and the device's Procy client can: the device holds it for a while (90 s unless its
 settings say otherwise), and procy connects again by itself. Pauses over 3 s are said on standard error.
 PROCY_RESUME=0 turns this off; PROCY_CONNECT_WAIT doesn't change it.
 
-Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end.
+Exit status: 0 done, 1 error, 2 refused, 3 the server can't do this yet, 4 not encrypted to the device with --end-to-end,
+5 no direct connection with --path direct.
 `
 
 // connectArgs reads DEVICE [HOST:]PORT.

@@ -71,8 +71,9 @@ Commands (the procy-* commands, same arguments):
   storage locations|list [DEVICE]|run|pause|resume|continue COPY [--json]
                      Cloud storage: copies of devices' folders to Google Cloud Storage, and cloud drives
                      (see procy help storage).
-  direct [show] | direct key|page add|remove ...
-                     Direct connections: the web applications that may connect to devices (see procy help direct).
+  direct [show] | direct path|key|page|devices|device|tunnel|port|check ...
+                     Direct connections: how procy connects, and the web applications that may reach devices
+                     (see procy help direct).
   operator org show|set ORG ... | operator requests
                      For Procy's operators: features they turn on per organization (see procy help operator).
   status             Server status.
@@ -91,10 +92,14 @@ Options:
   --org ORG          Organization (id or name) for this command; needs a session (procy login).
                      Default: PROCY_ORG, else your default organization.
   --profile NAME     Use profile NAME from ~/.config/procy/credentials (default: PROCY_PROFILE).
+  --path PATH        How connections to devices go: relay (through the Procy server), direct-first (directly
+                     when the networks allow it) or direct (only directly). Default: PROCY_PATH, else what
+                     your organization chose.
   --host HOST        The Procy server (default: PROCY_HOST, the profile's or the session's host).
 
 Connections (forward, connect, and ssh, scp, rsync, sshfs and rdp built on them) are encrypted from this computer
 to the device when its Procy client is up to date; --end-to-end or PROCY_END_TO_END=1 refuses any other.
+Their bytes go through the Procy server or directly to the device, as --path says (see procy help connect).
 
 Credentials, first match wins: PROCY_CREDENTIALS (user:token, HTTP basic), PROCY_TOKEN (bearer),
 --profile / PROCY_PROFILE, then the session of 'procy login'.
@@ -223,6 +228,12 @@ func (a *app) global(p *params, name string) (bool, error) {
 		to = &a.choice.Profile
 	case "--host":
 		to = &a.choice.Host
+	case "--path": // for this program and those that it starts
+		v, err := p.value(name)
+		if err != nil {
+			return true, err
+		}
+		return true, connect.SetPath(v)
 	default:
 		return false, nil
 	}
@@ -361,6 +372,12 @@ func (a *app) run(ctx context.Context, args []string) error {
 			return unknownCommand("")
 		}
 		return a.help(rest[0])
+	}
+	switch command { // those that read their options themselves
+	case "ssh", "scp", "rsync", "sshfs", "rdp":
+		if rest, err = takePath(rest); err != nil {
+			return err
+		}
 	}
 	if do, ok := a.peopleCommands()[command]; ok { // people.go
 		return do(ctx, rest)
