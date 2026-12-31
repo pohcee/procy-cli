@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	bazil.org/fuse v0.0.0-20230120002735-62a210ff1fd5
 	github.com/gorilla/websocket v1.5.3
-	github.com/pohcee/procy-server/share/session v0.2.1-0.20261231112416-32409402aff2
+	github.com/pohcee/procy-server/share/session v0.3.0
 	github.com/stretchr/testify v1.12.1
 	github.com/winfsp/cgofuse v1.6.1-0.20260531120352-2fa812d1bdc7
 	golang.org/x/crypto v0.58.0
@@ -43,8 +43,8 @@ require (
 )
 
 require (
-	github.com/pohcee/procy-server/share/direct v0.0.0-20261231112416-32409402aff2
+	github.com/pohcee/procy-server/share/direct v0.1.0
 	github.com/pohcee/procy-server/share/storage v0.1.0
 )
 
-replace github.com/pion/sctp => github.com/pohcee/procy-server/third_party/sctp v0.0.0-20261231112416-32409402aff2
+replace github.com/pion/sctp => github.com/pohcee/procy-server/third_party/sctp v0.1.0
