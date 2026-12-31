@@ -71,6 +71,8 @@ Commands (the procy-* commands, same arguments):
   storage locations|list [DEVICE]|run|pause|resume|continue COPY [--json]
                      Cloud storage: copies of devices' folders to Google Cloud Storage, and cloud drives
                      (see procy help storage).
+  direct [show] | direct key|page add|remove ...
+                     Direct connections: the web applications that may connect to devices (see procy help direct).
   operator org show|set ORG ... | operator requests
                      For Procy's operators: features they turn on per organization (see procy help operator).
   status             Server status.
@@ -306,7 +308,7 @@ func usage() string {
 
 func (a *app) help(command string) error {
 	helps := map[string]string{"": usage(), "connect": usageConnect, "forward": usageForward, "service": usageService,
-		"upgrade": usageUpgrade, "storage": usageStorage, "operator": usageOperator}
+		"upgrade": usageUpgrade, "storage": usageStorage, "operator": usageOperator, "direct": usageDirect}
 	if drivesBuilt {
 		helps["mount"], helps["unmount"], helps["mounts"] = usageMount, usageUnmount, usageMounts
 	}
@@ -371,7 +373,7 @@ func (a *app) run(ctx context.Context, args []string) error {
 		return err
 	}
 	commands := map[string]func(context.Context, *params) error{"connect": a.connect, "forward": a.forward, "service": a.service,
-		"upgrade": a.upgrade, "storage": a.storage, "operator": a.operator}
+		"upgrade": a.upgrade, "storage": a.storage, "operator": a.operator, "direct": a.direct}
 	for name, do := range a.driveCommands() {
 		commands[name] = do
 	}

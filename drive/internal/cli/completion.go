@@ -160,7 +160,7 @@ type completer struct{ a *app }
 func commandsOf() []string {
 	all := []string{"login", "logout", "whoami", "orgs", "org", "help", "version", "clients", "ssh", "rdp", "scp", "rsync",
 		"sshfs", "forward", "connect", "service", "tunnel", "mount", "unmount", "mounts", "status", "metadata", "credentials",
-		"storage", "operator", "completion", "licenses", "upgrade"}
+		"storage", "direct", "operator", "completion", "licenses", "upgrade"}
 	return slices.DeleteFunc(all, func(c string) bool {
 		return !drivesBuilt && slices.Contains([]string{"mount", "unmount", "mounts"}, c) ||
 			osName() == "windows" && (c == "rsync" || c == "sshfs")
@@ -247,7 +247,7 @@ var flags = map[string][]string{
 	"credentials": {"--json"}, "forward": {"--end-to-end", "--local=", "--print-port"},
 	"connect": {"--stdio", "--check", "--end-to-end", "--scheme=", "--quiet"},
 	"mount":   {"--as=", "--read-only", "--at-login", "--cache-size="}, "unmount": {"--all", "--now", "--forget"}, "mounts": {"--json"},
-	"storage": {"--json"}, "operator": {"--json", "--limit=", "--decline=", "--answer="},
+	"storage": {"--json"}, "direct": {"--json"}, "operator": {"--json", "--limit=", "--decline=", "--answer="},
 }
 
 // command completes the last of the words after a command.
@@ -300,6 +300,11 @@ func (c *completer) command(ctx context.Context, command string, words []string)
 		if len(before) == 1 && before[0] == "list" {
 			return completeWords, c.clients(ctx)
 		}
+	case "direct":
+		if len(before) == 3 && before[0] == "key" && before[1] == "add" {
+			return completeFiles, nil // the key may be a file
+		}
+		return completeWords, directWords(before)
 	case "operator":
 		return completeWords, operatorWords(before)
 	case "completion":
@@ -418,6 +423,17 @@ func operatorWords(before []string) []string {
 		return []string{"procy-storage", "desktop-recordings"}
 	case len(before) == 4 && before[0] == "org" && before[1] == "set":
 		return []string{"on", "off"}
+	}
+	return nil
+}
+
+// directWords are the words of procy direct after before.
+func directWords(before []string) []string {
+	switch {
+	case len(before) == 0:
+		return []string{"show", "key", "page"}
+	case len(before) == 1 && (before[0] == "key" || before[0] == "page"):
+		return []string{"add", "remove"}
 	}
 	return nil
 }
