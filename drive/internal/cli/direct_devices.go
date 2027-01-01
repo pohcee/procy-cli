@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pohcee/procy-server/share/session"
+
 	"github.com/pohcee/procy-cli/drive/internal/people"
 )
 
@@ -19,6 +21,8 @@ type directTunnel struct {
 	Target       string `json:"target"`
 	Enabled      bool   `json:"enabled"`
 	ProgramGroup string `json:"program_group,omitempty"`
+	Path         string `json:"path,omitempty"`        // a session.Path constant; "": an older server, only directly
+	Application  string `json:"application,omitempty"` // the one that made it
 }
 
 type directForwarded struct {
@@ -40,7 +44,12 @@ type directDevice struct {
 	Tunnel    *directTunnel    `json:"tunnel"`
 	Forwarded *directForwarded `json:"forwarded"`
 	Check     directCheck      `json:"check"`
-	State     *struct {
+	Outlook   *struct {
+		State      string `json:"state"`
+		Reason     string `json:"reason"`
+		LastDirect string `json:"last_direct_at"`
+	} `json:"outlook"`
+	State *struct {
 		State       string `json:"state"`
 		Detail      string `json:"detail"`
 		ProgramFile string `json:"program_file"`
@@ -61,7 +70,17 @@ var directReasons = map[string]string{
 	"no_answer":         "The device didn't answer the check.",
 	"device_udp":        "No STUN server answers the device: its network probably blocks UDP to the outside.",
 	"port_not_reached":  "The forwarded UDP port can't be reached from the Procy server.",
+	"failed":            "The last direct connection couldn't be made.",
+	"mixed":             "Some of the last connections were made directly, others weren't.",
 	"network":           "The device's router uses, or may use, another port for each destination. A forwarded UDP port helps: procy direct port DEVICE PORT.",
+}
+
+// What to expect of direct connections with a device, whatever they are for.
+var directStates = map[string]string{
+	"works":    "Direct connections work.",
+	"depends":  "Direct connections work with some networks.",
+	"unlikely": "Connections go through Procy.",
+	"unknown":  "Not known.",
 }
 
 var directResults = map[string]string{
@@ -147,13 +166,16 @@ func (a *app) directTunnelSet(ctx context.Context, device, what string, o direct
 	if err != nil {
 		return err
 	}
-	t := directTunnel{Name: "Web pages"}
+	t := directTunnel{Name: "Web pages", Path: session.PathDirectFirst}
 	if d.Tunnel != nil {
 		t = *d.Tunnel
 	}
 	t.Target, t.Enabled = target, true
 	if o.name != "" {
 		t.Name = o.name
+	}
+	if o.path != "" {
+		t.Path = o.path
 	}
 	if o.groupGiven {
 		t.ProgramGroup = o.group
@@ -263,6 +285,12 @@ func (a *app) directDeviceShow(d *directDevice) {
 			state = "off"
 		}
 		rows = append(rows, []string{"WEB PAGES", t.Name + ": " + t.Target + " (" + state + ")"})
+		if way := pathText[t.Path]; way != "" {
+			rows = append(rows, []string{"PATH", strings.TrimSuffix(way, ", unless a command says otherwise.")})
+		}
+		if t.Application != "" {
+			rows = append(rows, []string{"SET UP BY", "the application " + t.Application})
+		}
 		if t.ProgramGroup != "" {
 			rows = append(rows, []string{"PROGRAM'S GROUP", t.ProgramGroup})
 		}
@@ -289,6 +317,19 @@ func (a *app) directDeviceShow(d *directDevice) {
 			check += " Checked " + d.Check.CheckedAt
 		}
 		rows = append(rows, []string{"CHECK", check})
+	}
+	if o := d.Outlook; o != nil {
+		s := directStates[o.State]
+		if s == "" {
+			s = o.State + "."
+		}
+		if why := directReasons[o.Reason]; why != "" {
+			s += " " + why
+		}
+		if o.LastDirect != "" {
+			s += " Last made directly " + o.LastDirect
+		}
+		rows = append(rows, []string{"DIRECT CONNECTIONS", s})
 	}
 	for i := range rows {
 		rows[i] = printable(rows[i]...)

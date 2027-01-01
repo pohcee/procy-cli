@@ -26,11 +26,12 @@ const usageDirect = `Usage: NAME direct [show] [--json]
        NAME direct key add ID KEY | key remove ID
        NAME direct page add ADDRESS | page remove ADDRESS
        NAME direct devices | device DEVICE | check DEVICE [--json]
-       NAME direct tunnel DEVICE ADDRESS [--name NAME] [--group GROUP]
+       NAME direct tunnel DEVICE ADDRESS [--path PATH] [--name NAME] [--group GROUP]
        NAME direct tunnel DEVICE on|off|remove
        NAME direct port DEVICE PORT[:OUTSIDE_PORT] [SITE_ADDRESS...] | port DEVICE remove
 
-Direct connections go straight between two ends; Procy introduces them, and doesn't see or carry the bytes. People's
+Direct connections go straight between two ends; Procy introduces them, and doesn't see or carry the bytes. Where the
+networks don't allow one, the data can go through Procy instead, encrypted between the two ends as well. People's
 connections with procy (ssh, rdp, forward...) and tunnels between devices can be direct, and pages of your organization's
 own web application can exchange data with a program on a device. All settings are kept in Procy: nothing has to be
 written on a device. Changes are for administrators.
@@ -58,6 +59,8 @@ For a device:
                          known.
 
 Options:
+  --path PATH            How the data of a tunnel for web pages goes: direct-first (directly when the networks allow it,
+                         else through Procy; what new tunnels do), direct (only directly) or relay (through Procy).
   --name NAME            The tunnel's name in Procy.
   --group GROUP          The group on the device that may read the secret of the program behind the tunnel.
   --json                 Print what the server answered, as JSON.
@@ -82,8 +85,8 @@ type directSetting struct {
 
 // directOptions are the options of procy direct.
 type directOptions struct {
-	json, groupGiven bool
-	name, group      string
+	json, groupGiven  bool
+	name, group, path string
 }
 
 func (a *app) direct(ctx context.Context, p *params) error {
@@ -96,6 +99,12 @@ func (a *app) direct(ctx context.Context, p *params) error {
 			o.json = true
 		case "--name":
 			o.name, err = p.value(name)
+		case "--path":
+			if o.path, err = p.value(name); err == nil {
+				if o.path, err = connect.ParsePath(o.path); err != nil {
+					err = people.Failf("%s", err)
+				}
+			}
 		case "--group":
 			o.groupGiven = true
 			o.group, err = p.value(name)
@@ -219,12 +228,14 @@ func (a *app) directDo(ctx context.Context, asJSON bool, change func(*directSett
 	case change == nil:
 		var s struct {
 			directSetting
-			Path string `json:"path"`
+			Path         string              `json:"path"`
+			Applications []directApplication `json:"applications"`
 		}
 		if err := answer.Data(&s); err != nil {
 			return l.Unexpected(directEndpoint)
 		}
 		a.directShow(l.Host, s.Path, s.directSetting)
+		a.directApplications(s.Applications)
 	}
 	return nil
 }
@@ -259,6 +270,30 @@ var pathText = map[string]string{
 	session.PathRelay:       "through the Procy server, unless a command says otherwise.",
 	session.PathDirectFirst: "directly when the networks allow it, else through the Procy server.",
 	session.PathDirect:      "only directly, unless a command says otherwise.",
+}
+
+// directApplication is one that an administrator approved on the website; it sets up its tunnels itself.
+type directApplication struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	Targets []string `json:"targets"`
+	Enabled bool     `json:"enabled"`
+}
+
+func (a *app) directApplications(apps []directApplication) {
+	if len(apps) == 0 {
+		return
+	}
+	rows := [][]string{{"APPLICATION", "NAME", "PORTS ON DEVICES", "STATE"}}
+	for _, p := range apps {
+		state := "on"
+		if !p.Enabled {
+			state = "off"
+		}
+		rows = append(rows, printable(p.ID, p.Name, strings.Join(p.Targets, ", "), state))
+	}
+	a.say("")
+	a.printTable(rows)
 }
 
 func (a *app) directShow(host, path string, s directSetting) {

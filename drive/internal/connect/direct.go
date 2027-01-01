@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,8 @@ const ExitNoDirect = 5
 type Direct struct {
 	Path string   `json:"path"` // the organization's choice: a session.Path constant
 	STUN []string `json:"stun"` // host:port
+	// Unlikely: nobody reached the device directly lately.
+	Unlikely bool `json:"unlikely"`
 }
 
 // ParsePath reads a way as people write it: relay, direct-first or direct.
@@ -142,6 +145,9 @@ func (d *Device) directOptions(o *session.DialOptions, way string, offered *Dire
 		return why
 	}
 	o.Path, o.Links = way, links
+	if offered.Unlikely && way == session.PathDirectFirst {
+		o.DirectWait = session.ShortDirectWait
+	}
 	o.Report = func(r session.PathReport) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -169,6 +175,9 @@ func linksFor(stun []string) (*links, error) {
 	urls := make([]string, len(stun))
 	for i, s := range stun {
 		urls[i] = "stun:" + s
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(400) // many small packets and little that lives: a fast connection gains a quarter
 	}
 	n, err := direct.NewNet(urls, direct.Port{}, nil)
 	if err != nil {
